@@ -100,6 +100,7 @@ class ExportWriter:
         if unknown or not files:
             raise ValueError("files: name one or more of metrics.csv, properties.csv, objects.csv")
         _walk_for_secrets(run_info or {})
+        json.dumps(run_info or {}, ensure_ascii=False, allow_nan=False)
         self.directory = directory
         self.stem = stem
         self.share_safe = share_safe

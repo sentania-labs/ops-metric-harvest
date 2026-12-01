@@ -486,6 +486,13 @@ def test_a_failed_copy_leaves_nothing_under_the_deliverable_name(tmp_path, monke
     assert not (tmp_path / "metrics.csv.part").exists()
 
 
+@pytest.mark.parametrize("bad", [{"range": T0}, {"n": float("nan")}, {"s": {1, 2}}])
+def test_run_info_that_cannot_be_json_is_refused_up_front(tmp_path, bad):
+    with pytest.raises((TypeError, ValueError)):
+        ExportWriter(str(tmp_path), "export", files=["metrics.csv"], manifest=True, run_info=bad)
+    assert os.listdir(tmp_path) == []
+
+
 def test_a_second_zip_export_into_the_same_folder_is_refused_up_front(tmp_path):
     build_full(tmp_path, "COMPLETE").finish("COMPLETE")
     with pytest.raises(FileExistsError):
