@@ -217,6 +217,9 @@ def test_column_order_is_the_contract_order_whatever_the_argument_order():
     [
         ("metrics.csv", metric_row(**{"pass": 0})),
         ("metrics.csv", metric_row(object_id="not-a-uuid")),
+        ("metrics.csv", metric_row(object_id=OBJ_A + "\n")),
+        ("objects.csv", object_row(identifiers="{not json")),
+        ("properties.csv", property_row(value="a\x00b")),
         ("metrics.csv", metric_row(value=None)),
         ("metrics.csv", metric_row(value=float("nan"))),
         ("metrics.csv", metric_row(rollup="MEDIAN")),
@@ -425,9 +428,28 @@ def test_unknown_status_and_missing_table_are_refused(tmp_path):
 
 def test_an_export_never_overwrites_a_file(tmp_path):
     finish_simple(tmp_path).finish("COMPLETE")
-    again = finish_simple(tmp_path)
+    before = (tmp_path / "metrics.csv").read_bytes()
     with pytest.raises(FileExistsError):
-        again.finish("COMPLETE")
+        finish_simple(tmp_path)
+    assert (tmp_path / "metrics.csv").read_bytes() == before
+    assert sorted(os.listdir(tmp_path)) == ["metrics.csv"]
+
+
+def test_a_file_that_appears_mid_run_is_refused_before_anything_is_closed(tmp_path):
+    writer = finish_simple(tmp_path)
+    (tmp_path / "metrics.csv").write_text("someone else's file")
+    with pytest.raises(FileExistsError):
+        writer.finish("COMPLETE")
+    assert (tmp_path / "metrics.csv").read_text() == "someone else's file"
+    (tmp_path / "metrics.csv").unlink()
+    result = writer.finish("COMPLETE")
+    assert validate_csv_file(result.path) == 1
+
+
+def test_a_second_zip_export_into_the_same_folder_is_refused_up_front(tmp_path):
+    build_full(tmp_path, "COMPLETE").finish("COMPLETE")
+    with pytest.raises(FileExistsError):
+        build_full(tmp_path, "COMPLETE")
 
 
 def test_share_safe_refuses_identifiers(tmp_path):

@@ -114,6 +114,7 @@ class ExportWriter:
         self._tally = _Tally()
         self._done = False
         os.makedirs(directory, exist_ok=True)
+        self._refuse_existing(self._final_path("COMPLETE"))
         if os.path.exists(self.work_dir):
             raise FileExistsError(f"{self.work_dir} exists: an earlier export was left unfinished")
         os.mkdir(self.work_dir)
@@ -183,6 +184,8 @@ class ExportWriter:
         if status == "CANCELLED" and not outcomes.get("cancelled"):
             raise ValueError("CANCELLED: coverage.csv holds no row with outcome cancelled")
 
+        final = self._final_path(status)
+        self._refuse_existing(final)
         hashes = self.close_tables()
         self._done = True
         finished_at = datetime.now(timezone.utc)
@@ -191,16 +194,11 @@ class ExportWriter:
         }
 
         if self.simple and status == "COMPLETE":
-            final = os.path.join(self.directory, "metrics.csv")
-            self._refuse_existing(final)
-            os.replace(os.path.join(self.work_dir, "metrics.csv"), final)
+            self._publish(os.path.join(self.work_dir, "metrics.csv"), final)
             shutil.rmtree(self.work_dir)
             info = {"metrics.csv": info["metrics.csv"]}
             return ExportResult(status, final, info, dict(outcomes), False)
 
-        suffix = "" if status == "COMPLETE" else "-" + status
-        final = os.path.join(self.directory, f"{self.stem}{suffix}.zip")
-        self._refuse_existing(final)
         staging = os.path.join(self.work_dir, "package.zip")
         readme = self._readme(status, info)
         manifest = self._manifest(status, info, finished_at) if self.manifest else None
@@ -212,14 +210,26 @@ class ExportWriter:
                 archive.write(os.path.join(self.work_dir, name), name)
             if manifest is not None:
                 archive.writestr(zipfile.ZipInfo("manifest.json", stamp), manifest, zipfile.ZIP_DEFLATED)
-        os.replace(staging, final)
+        self._publish(staging, final)
         shutil.rmtree(self.work_dir)
         return ExportResult(status, final, info, dict(outcomes), True)
 
+    def _final_path(self, status: str) -> str:
+        if self.simple and status == "COMPLETE":
+            return os.path.join(self.directory, "metrics.csv")
+        suffix = "" if status == "COMPLETE" else "-" + status
+        return os.path.join(self.directory, f"{self.stem}{suffix}.zip")
+
     @staticmethod
     def _refuse_existing(path: str) -> None:
-        if os.path.exists(path):
+        if os.path.lexists(path):
             raise FileExistsError(f"{path} exists; an export never overwrites a file")
+
+    @staticmethod
+    def _publish(source: str, final: str) -> None:
+        # A hard link fails if ``final`` appeared meanwhile; os.replace would overwrite it.
+        os.link(source, final)
+        os.unlink(source)
 
     # -- read-me and manifest -----------------------------------------------
 

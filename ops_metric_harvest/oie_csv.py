@@ -22,11 +22,11 @@ from . import oie_contract as c
 FORMULA_LEADERS = ("=", "+", "-", "@", "\t", "\r")
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
-_UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
-_TIMESTAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$")
-_NUMBER = re.compile(r"^-?\d+(\.\d+)?$")
-_POSITIVE_INT = re.compile(r"^[1-9]\d*$")
-_COUNT = re.compile(r"^\d+$")
+_UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", re.ASCII)
+_TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z", re.ASCII)
+_NUMBER = re.compile(r"-?\d+(\.\d+)?", re.ASCII)
+_POSITIVE_INT = re.compile(r"[1-9]\d*", re.ASCII)
+_COUNT = re.compile(r"\d+", re.ASCII)
 _NEEDS_QUOTES = re.compile(r'[",\r\n]')
 
 FLUSH_BYTES = 1 << 16
@@ -52,7 +52,7 @@ def format_timestamp(value: Any) -> str:
     elif isinstance(value, int):
         moment = _EPOCH + timedelta(milliseconds=value)
     elif isinstance(value, str):
-        if not _TIMESTAMP.match(value):
+        if not _TIMESTAMP.fullmatch(value):
             raise ValueError(f"timestamp: expected RFC 3339 UTC with milliseconds and Z, found {value!r}")
         datetime.strptime(value, "%Y-%m-%dT%H:%M:%S.%fZ")
         return value
@@ -204,7 +204,7 @@ def _format_cell(file_name: str, column: str, kind: str, value: Any, row: Mappin
             return str(int(value))
         raise ValueError(f"{file_name} {column}: expected 0 or 1, found {value!r}")
     if kind == "uuid":
-        if not isinstance(value, str) or not _UUID.match(value):
+        if not isinstance(value, str) or not _UUID.fullmatch(value):
             raise ValueError(f"{file_name} {column}: expected a UUID, found {value!r}")
         return value
     if kind == "ts":
@@ -217,7 +217,12 @@ def _format_cell(file_name: str, column: str, kind: str, value: Any, row: Mappin
             raise ValueError(f"{file_name} {column}: expected one of {'|'.join(allowed)}, found {value!r}")
         return value
     if kind == "json":
-        text = value if isinstance(value, str) else compact_json(value)
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except ValueError:
+                raise ValueError(f"{file_name} {column}: expected JSON, found {value!r}") from None
+        text = compact_json(value)
         return guard_text(text) if _guarded(file_name, column) else text
     if kind in ("key", "text"):
         if not isinstance(value, str):
@@ -242,6 +247,8 @@ def format_row(file_name: str, row: Mapping[str, Any]) -> List[str]:
         if "value_kind" in row:
             raise ValueError("properties.csv value_kind: set by the writer from the value, not passed in")
         kind, text = classify_property_value(row.get("value"))
+        if "\x00" in text:
+            raise ValueError("properties.csv value: text holds a NUL character")
         row = dict(row, value=text, value_kind=kind)
     for column in c.OIE_CSV_COLUMNS[file_name]:
         kind_name, required = specs[column]
@@ -354,15 +361,15 @@ def _check_cell(file_name: str, column: str, kind: str, text: str, cells: Mappin
     if text == "":
         return None
     if kind == "pass":
-        return None if _POSITIVE_INT.match(text) else "expected an integer of 1 or more"
+        return None if _POSITIVE_INT.fullmatch(text) else "expected an integer of 1 or more"
     if kind == "count":
-        return None if _COUNT.match(text) else "expected a whole number of 0 or more"
+        return None if _COUNT.fullmatch(text) else "expected a whole number of 0 or more"
     if kind == "flag":
         return None if text in c.OIE_FLAG_VALUES else "expected 0 or 1"
     if kind == "uuid":
-        return None if _UUID.match(text) else "expected a UUID"
+        return None if _UUID.fullmatch(text) else "expected a UUID"
     if kind == "ts":
-        if not _TIMESTAMP.match(text):
+        if not _TIMESTAMP.fullmatch(text):
             return "expected RFC 3339 UTC with milliseconds and Z"
         try:
             datetime.strptime(text, "%Y-%m-%dT%H:%M:%S.%fZ")
@@ -370,7 +377,7 @@ def _check_cell(file_name: str, column: str, kind: str, text: str, cells: Mappin
             return "not a real date and time"
         return None
     if kind == "num":
-        return None if _NUMBER.match(text) else "expected an invariant decimal"
+        return None if _NUMBER.fullmatch(text) else "expected an invariant decimal"
     if kind.startswith("enum:"):
         allowed = _ENUMS[kind[5:]]
         return None if text in allowed else f"expected one of {'|'.join(allowed)}"
@@ -386,7 +393,7 @@ def _check_cell(file_name: str, column: str, kind: str, text: str, cells: Mappin
         if value_kind in ("empty", "null"):
             return "expected empty for this value_kind"
         if value_kind == "number":
-            return None if _NUMBER.match(text) else "expected an invariant decimal for value_kind number"
+            return None if _NUMBER.fullmatch(text) else "expected an invariant decimal for value_kind number"
         if value_kind == "json":
             try:
                 json.loads(text)
