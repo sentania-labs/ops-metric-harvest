@@ -122,7 +122,7 @@ and `Z`. On the wire a time is `int-ms`; in a recipe, a manifest or a CSV column
 | id | Method and path | Parameters | Response shape |
 |---|---|---|---|
 | `auth_sources` | `GET /auth/sources` | none | `{sources: [{name, sourceType: {key, ...}}]}`. Works without a token. |
-| `auth_acquire` | `POST /auth/token/acquire` | body `{username, password, authSource}` | `{token, validity, expiresAt, roles}`. `validity` and `expiresAt` are `int-ms`, "6 hours from the last call". 401 on failure. |
+| `auth_acquire` | `POST /auth/token/acquire` | body `{username, password, authSource}` | `{token, validity, expiresAt, roles}`. `validity` is the absolute expiry as an `int-ms` epoch, not a duration; `expiresAt` is a display string and is not read. The window is 6 hours from the last successful call. At log in the client takes the window from `validity` minus the current time, or 6 hours when that is not positive; each later call pushes the expiry out by that window. To be confirmed by the lab check. 401 on failure. |
 | `version_current` | `GET /versions/current` | none | `{releaseName, major, minor, minorMinor, patch, buildNumber?}` |
 | `current_user` | `GET /auth/currentuser` | none | `{username, role-permissions}` |
 | `current_permissions` | `GET /auth/currentuser/permissions` | none | `{role, role-permissions}` |

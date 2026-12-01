@@ -32,24 +32,24 @@ def check_key(widget, key):
 
 def test_one_page_is_one_request_and_count_is_filtered():
     client = LiveClient()
-    page = client.resource_page("VirtualMachine", name_query="production-", page=1, page_size=20)
+    page = client.resource_page("VirtualMachine", "VMWARE", name_query="production-", page=1, page_size=20)
     assert len(client.calls) == 1
     assert page["total"] == 125 and len(page["resources"]) == 20
     assert page["resources"][0]["resourceId"] == "vm-020"
     assert page["has_next"]
     assert client.calls[0][2]["adapterKind"] == "VMWARE"
     assert "regex" in client.calls[0][2] and "name" not in client.calls[0][2]
-    assert client.resource_page("VirtualMachine", name_query="production-000")["total"] == 1
+    assert client.resource_page("VirtualMachine", "VMWARE", name_query="production-000")["total"] == 1
 
 
 def test_unknown_count_is_not_invented_and_empty_pages_stop():
     client = OpsClient("ops.example")
     raw = {"resourceList": [LiveClient.resource("one", "one")]}
     with patch.object(client, "_request", side_effect=[raw, {"resourceList": []}]) as request:
-        assert client.search_resources("VirtualMachine", page_size=1)[0]["resourceId"] == "one"
+        assert client.search_resources("VirtualMachine", page_size=1, adapter_kind="VMWARE")[0]["resourceId"] == "one"
         assert request.call_count == 2
     with patch.object(client, "_request", return_value=raw):
-        assert client.resource_page("VirtualMachine")["total"] is None
+        assert client.resource_page("VirtualMachine", "VMWARE")["total"] is None
 
 
 def test_fixed_ids_dynamic_membership_adapter_scoping_and_ambiguity():

@@ -13,9 +13,13 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
+
+import truststore
 
 logger = logging.getLogger("ops_metric_harvest.client")
+
+SESSION_WINDOW_S = 6 * 3600.0
 
 
 def safe_float(val: Any) -> Optional[float]:
@@ -43,6 +47,28 @@ class OpsClientError(Exception):
 
 class OpsAuthError(OpsClientError):
     """Authentication or authorization failure."""
+
+
+class SessionExpiredError(OpsAuthError):
+    """The server rejected the held token (HTTP 401). The caller pauses and asks for a new log in."""
+
+    def __init__(self, message: str, server: str = "", at: Optional[float] = None):
+        super().__init__(message)
+        self.server = server
+        self.at = at if at is not None else time.time()
+
+
+def _make_ssl_context(verify: bool, ca_bundle: Optional[str]) -> ssl.SSLContext:
+    """Native trust store (truststore), plus an optional CA file."""
+    if not verify:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        return ctx
+    ctx: ssl.SSLContext = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    if ca_bundle:
+        ctx.load_verify_locations(cafile=ca_bundle)
+    return ctx
 
 
 class OpsClient:
@@ -73,25 +99,29 @@ class OpsClient:
         self.retries = retries
         self.token_prefix = token_prefix
         self.token = token
+        self.roles: List[str] = []
 
         # Statistics
         self.api_call_count = 0
         self.retry_count = 0
 
+        # Session state. window_s is how far each successful call pushes the expiry out.
+        self.window_s: float = SESSION_WINDOW_S
+        self.token_expires_at: Optional[float] = None
+        self.on_session_expired: Optional[Callable[[SessionExpiredError], None]] = None
+        self._clock: Callable[[], float] = time.time
+        self._secrets: List[str] = []
+
         # SSL context
-        self.ctx = ssl.create_default_context()
-        if verify and ca_bundle:
-            self.ctx.load_verify_locations(cafile=ca_bundle)
+        self.trust = "not verified" if not verify else ("system trust store and CA file" if ca_bundle else "system trust store")
+        self.ctx = _make_ssl_context(verify, ca_bundle)
         if not verify:
-            self.ctx.check_hostname = False
-            self.ctx.verify_mode = ssl.CERT_NONE
             sys.stderr.write("WARNING: TLS certificate verification is disabled. Connection is insecure.\n")
             sys.stderr.flush()
 
         self.headers: Dict[str, str] = {
             "Accept": "application/json",
             "Content-Type": "application/json",
-            "X-vRealizeOps-API-use-unsupported": "true",
         }
         if token:
             self.set_token(token)
@@ -108,6 +138,9 @@ class OpsClient:
         redacted = text
         if self.token:
             redacted = redacted.replace(self.token, "[REDACTED_TOKEN]")
+        for secret in self._secrets:
+            if secret:
+                redacted = redacted.replace(secret, "[REDACTED]")
         # Redact password patterns
         redacted = re.sub(r'(["\']?password["\']?\s*[:=]\s*["\'])([^"\']+)(["\'])', r'\1[REDACTED]\3', redacted, flags=re.IGNORECASE)
         redacted = re.sub(r'(Authorization:\s*(?:OpsToken|vRealizeOpsToken|Bearer|Basic)\s+)([^\r\n]+)', r'\1[REDACTED]', redacted, flags=re.IGNORECASE)
@@ -139,6 +172,7 @@ class OpsClient:
                 with urllib.request.urlopen(req, **kw) as response:
                     charset = response.headers.get_content_charset() or "utf-8"
                     resp_bytes = response.read()
+                    self._slide()
                     if not resp_bytes:
                         return {}
                     return json.loads(resp_bytes.decode(charset))
@@ -148,7 +182,14 @@ class OpsClient:
                 if e.code in (401, 403):
                     raw = e.read().decode("utf-8", "replace")[:300]
                     clean = self._redact(raw)
-                    msg = "Unauthorized: Invalid credentials or expired token" if e.code == 401 else "Forbidden: Access denied"
+                    if e.code == 401 and self.token and path != "/auth/token/acquire":
+                        self._expire()
+                        err = SessionExpiredError(
+                            f"HTTP 401 on {method} {path}: token rejected by {self.server}", self.server, self._clock())
+                        if self.on_session_expired:
+                            self.on_session_expired(err)
+                        raise err from None
+                    msg = "Unauthorized: Invalid credentials" if e.code == 401 else "Forbidden: Access denied"
                     raise OpsAuthError(f"HTTP {e.code} on {method} {path}: {msg}. Details: {clean}") from None
 
                 # Retry on 429 (rate limiting) or 5xx server errors
@@ -168,7 +209,7 @@ class OpsClient:
 
             except (urllib.error.URLError, TimeoutError, ConnectionError, ssl.SSLError) as e:
                 if isinstance(e, ssl.SSLCertVerificationError) or "certificate verify failed" in str(e):
-                    raise OpsClientError(f"TLS certificate verification failed connecting to {self.server}. Use --insecure to bypass.") from None
+                    raise OpsClientError(f"TLS certificate verification failed connecting to {self.server}. Add a CA file or disable certificate validation.") from None
 
                 if attempt == self.retries:
                     clean = self._redact(str(e))
@@ -179,48 +220,114 @@ class OpsClient:
 
         raise OpsClientError(f"Request failed on {method} {path}")
 
+    def _slide(self) -> None:
+        """Each successful call with a held token pushes the expiry out by the granted validity."""
+        if self.token:
+            self.token_expires_at = self._clock() + self.window_s
+
+    def _expire(self) -> None:
+        self.token = None
+        self.token_expires_at = None
+        self.headers.pop("Authorization", None)
+
     def login(self, username: str, password: str, auth_source: Optional[str] = None) -> str:
-        """Authenticate with username and password, returning and caching OpsToken."""
+        """Authenticate with user name, password and authentication source; returns the token."""
         if not username or not password:
-            raise ValueError("Username and password are required for login")
+            raise ValueError("User name and password are required")
 
         body: Dict[str, Any] = {"username": username, "password": password}
         if auth_source:
             body["authSource"] = auth_source
 
-        # Request token
-        data = self._request("POST", "/auth/token/acquire", body=body)
+        self._secrets = [password]
+        self._expire()
+        try:
+            data = self._request("POST", "/auth/token/acquire", body=body)
+        finally:
+            self._secrets = []
         token = data.get("token")
         if not token:
             raise OpsAuthError("Server response did not contain an authentication token")
 
         self.set_token(token)
+        validity = data.get("validity")
+        remaining = validity / 1000.0 - self._clock() if isinstance(validity, (int, float)) else 0.0
+        if remaining > 0:
+            self.window_s = remaining
+            self.token_expires_at = validity / 1000.0
+        else:
+            self.window_s = SESSION_WINDOW_S
+            self._slide()
+        self.roles = list(data.get("roles") or [])
         return token
+
+    def release_token(self) -> bool:
+        """End the session on the server. The local token is dropped whatever the server answers."""
+        if not self.token:
+            return False
+        try:
+            self._request("POST", "/auth/token/release")
+            released = True
+        except OpsClientError:
+            released = False
+        self._expire()
+        return released
+
+    def server_version(self) -> Dict[str, Any]:
+        """Release name and build from GET /versions/current."""
+        data = self._request("GET", "/versions/current")
+        parts = [str(data[k]) for k in ("major", "minor", "minorMinor", "patch") if data.get(k) is not None]
+        return {"release": data.get("releaseName") or ".".join(parts), "version": ".".join(parts),
+                "build": str(data["buildNumber"]) if data.get("buildNumber") else None}
+
+    def current_user(self) -> Dict[str, Any]:
+        data = self._request("GET", "/auth/currentuser")
+        perms = self._request("GET", "/auth/currentuser/permissions")
+        return {"username": data.get("username") or "", "role": perms.get("role") or ""}
 
     def test_connection(self) -> Dict[str, Any]:
         """Test API connectivity and authentication status."""
         try:
             data = self._request("GET", "/versions")
             return {"status": "ok", "version_info": data}
+        except OpsAuthError:
+            raise
         except Exception:
             # Fallback to checking resources endpoint
             data = self._request("GET", "/resources", params={"pageSize": 1, "_no_links": "true"})
             return {"status": "ok", "sample_resources": data}
 
-    def list_auth_sources(self) -> List[str]:
-        """Discover login source names; the endpoint does not require authentication."""
+    def list_auth_sources(self, password_only: bool = False) -> List[str]:
+        """Discover login source names; the endpoint does not require authentication.
+
+        password_only drops sources that sign in through a browser (single sign-on)."""
         data = self._request("GET", "/auth/sources")
-        return [source["name"] for source in data.get("sources", []) if source.get("name")]
+        out = []
+        for source in data.get("sources", []):
+            if not source.get("name"):
+                continue
+            kind = str((source.get("sourceType") or {}).get("key") or "").upper()
+            if password_only and kind in ("SSO", "SAML", "VIDM_SSO", "OAUTH", "OIDC"):
+                continue
+            out.append(source["name"])
+        return out
 
     def list_adapter_kinds(self):
         data = self._request("GET", "/adapterkinds", params={"_no_links": "true"})
         return sorted(item["key"] for item in data.get("adapter-kind", []) if item.get("key"))
 
-    def list_resource_kinds(self, adapter_kind="VMWARE"):
+    def list_resource_kinds(self, adapter_kind):
+        adapter_kind = self._require_adapter(adapter_kind)
         path = f"/adapterkinds/{urllib.parse.quote(adapter_kind, safe='')}/resourcekinds"
         data = self._request("GET", path, params={"_no_links": "true"})
         return sorted(item.get("resourceKindKey") or item["key"]
                       for item in data.get("resourceKind", []) if item.get("resourceKindKey") or item.get("key"))
+
+    @staticmethod
+    def _require_adapter(adapter_kind):
+        if not adapter_kind:
+            raise ValueError("Adapter kind is required")
+        return adapter_kind
 
     @staticmethod
     def _resource_page(data, page, page_size):
@@ -237,9 +344,10 @@ class OpsClient:
         return {"resources": resources, "page": page, "page_size": size, "total": total,
                 "has_next": bool(resources) and ((page + 1) * size < total if total is not None else len(resources) >= size)}
 
-    def resource_page(self, resource_kind, adapter_kind="VMWARE", name_query=None, page=0, page_size=50,
+    def resource_page(self, resource_kind, adapter_kind, name_query=None, page=0, page_size=50,
                       resource_ids=None):
         """One server page. Counts refer to the server filter, never a local subset."""
+        adapter_kind = self._require_adapter(adapter_kind)
         params = {"resourceKind": resource_kind, "adapterKind": adapter_kind,
                   "page": page, "pageSize": page_size, "_no_links": "true"}
         if name_query:
@@ -257,7 +365,8 @@ class OpsClient:
         return self._resource_page(data, page, page_size)
 
     def search_resources(self, resource_kind, name_query=None, page_size=1000, max_resources=None,
-                         adapter_kind="VMWARE", resource_ids=None, should_stop=None):
+                         adapter_kind=None, resource_ids=None, should_stop=None):
+        adapter_kind = self._require_adapter(adapter_kind)
         resources = []
         page = 0
         while not should_stop or not should_stop():

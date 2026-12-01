@@ -108,7 +108,7 @@ def test_client_rejects_unsafe_or_missing_url(server):
 
 def test_ca_bundle_is_loaded_before_requests():
     context = Mock()
-    with patch("ssl.create_default_context", return_value=context):
+    with patch("truststore.SSLContext", return_value=context):
         OpsClient("ops.example", ca_bundle="lab.pem")
     context.load_verify_locations.assert_called_once_with(cafile="lab.pem")
     context.reset_mock()

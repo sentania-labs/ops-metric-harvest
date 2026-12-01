@@ -22,7 +22,7 @@ Download the precompiled release binary for your platform from GitHub Releases, 
 
 ### From Python Source
 
-Python 3.9 or newer is supported:
+Python 3.10 or newer is supported:
 
 ```bash
 # Clone the repository
@@ -192,6 +192,8 @@ Pre-built profiles covering the three primary operational scenarios are included
 - **Blast Radius**: `ops-metric-harvest` is read-only against the VCF Operations Suite API. It creates no objects, alters no configurations, and issues only GET requests for inventory and metric data.
 - **Native UI**: No listener or browser session is created. The desktop connects directly to the Operations API over HTTPS.
 - **Secrets Handling**: Authentication credentials stay in process memory until cleared, replaced by a loaded profile, or the app closes. Profiles exclude passwords and tokens; task errors and progress redact supplied runtime credentials.
+- **Session**: One log in per run with user name, password and authentication source. VCF single sign-on is unsupported. The token expiry slides with each call. HTTP 401 on a held token raises `SessionExpiredError`; log out releases the token on the server.
+- **Certificate validation**: The operating system trust store, plus an optional CA file. Validation is on by default.
 - **Formula Injection Defense**: All CSV and Excel string cells beginning with `=`, `+`, `-`, `@`, `\t`, or `\r` are prefixed with a single quote to prevent code execution when opened in spreadsheet software.
 - **Resource Exhaustion Prevention**: Historical queries are automatically chunked into batches of up to 40 resources to avoid HTTP 414 URL length errors and proxy buffer limits.
 

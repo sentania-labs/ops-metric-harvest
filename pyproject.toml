@@ -11,8 +11,8 @@ authors = [
     { name = "Scott Robert Bowe" },
 ]
 license = { text = "MIT" }
-requires-python = ">=3.9"
-dependencies = ["PySide6>=6.6,<7", "tzdata>=2024.1; sys_platform == 'win32'"]
+requires-python = ">=3.10"
+dependencies = ["PySide6>=6.6,<7", "truststore>=0.9", "tzdata>=2024.1; sys_platform == 'win32'"]
 
 [project.scripts]
 ops-metric-harvest = "ops_metric_harvest.cli:main"
@@ -30,7 +30,7 @@ yaml = [
 
 [tool.ruff]
 line-length = 120
-target-version = "py39"
+target-version = "py310"
 
 [tool.ruff.lint]
 select = ["E", "F", "W"]
