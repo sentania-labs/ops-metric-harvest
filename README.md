@@ -48,7 +48,8 @@ selection, preview and export. Export cancellation keeps returned data, marks un
 pairs cancelled, and saves a clearly named partial ZIP. An expired session stops
 further export requests, marks the unrequested pairs failed with the detail `session
 expired`, and saves a `-PARTIAL.zip` whose read-me and manifest say it stopped because
-the session expired. The selection and saved data are kept for another log in.
+the session expired. The window then offers Log in and resume, which fetches only the
+failed, denied and cancelled pairs into the next pass.
 Log out releases the token and clears temporary certificate trust.
 
 ## Files
@@ -84,8 +85,9 @@ This sprint implements the single-object workflow in the window. The scope resol
 and the `relationships.csv` and `roots.csv` writers exist as a library interface (see
 [scope resolver interface](docs/oie-recipe-and-calls.md#4-scope-resolver-interface)),
 but tree browsing, scope review, multiple-object coverage, recursive export in the
-window, recipe save/reload and share-safe output remain later work. Export fetches one series per
-request; large-estate export scheduling and resume are not part of this sprint.
+window, recipe save/reload and share-safe output remain later work. Export runs through
+the bounded, resumable engine described under "Bounded runs and resume" in the CSV
+schema guide.
 
 The previous Excel, JSON, wide-CSV and text-table exporters, collection groups,
 name-list selection, starter metrics, CLI collect commands and wizard screens are
