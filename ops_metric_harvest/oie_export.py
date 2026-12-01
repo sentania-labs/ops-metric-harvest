@@ -31,6 +31,8 @@ _FILE_PURPOSE = {
     "metrics.csv": "One row per returned metric sample.",
     "properties.csv": "One row per requested property that the object has.",
     "objects.csv": "One row per exported object.",
+    "relationships.csv": "One row per observed parent-to-child link between exported objects.",
+    "roots.csv": "One row per root and exported object. Paths through omitted kinds appear only here.",
     "coverage.csv": "One row per requested object and field pair, with its outcome.",
 }
 
@@ -98,7 +100,7 @@ class ExportWriter:
             raise ValueError(f"stem {stem!r}: use letters, digits, dot, dash, underscore and space only")
         unknown = [name for name in files if name not in WRITABLE_FILES or name == "coverage.csv"]
         if unknown or not files:
-            raise ValueError("files: name one or more of metrics.csv, properties.csv, objects.csv")
+            raise ValueError("files: name one or more supported data CSV files")
         _walk_for_secrets(run_info or {})
         json.dumps(run_info or {}, ensure_ascii=False, allow_nan=False)
         self.directory = directory
@@ -106,6 +108,7 @@ class ExportWriter:
         self.share_safe = share_safe
         self.manifest = manifest
         self.expanded = expanded
+        self.scope_status = "COMPLETE"
         self.run_info = dict(run_info or {})
         self.failed_relationship_queries = [_one_line(q) for q in (failed_relationship_queries or [])]
         self.started_at = datetime.now(timezone.utc)
@@ -147,6 +150,21 @@ class ExportWriter:
     def property(self, **row: Any) -> None:
         self._table("properties.csv").write(**row)
         self._tally.passes.add(int(row["pass"]))
+
+    def scope(self, status: str, details: List[str]) -> None:
+        """Record an incomplete resolution so its output cannot claim COMPLETE."""
+        if self._done:
+            raise RuntimeError("the export is finished")
+        if status not in c.OIE_EXPORT_STATUSES:
+            raise ValueError("scope: unsupported status")
+        self.scope_status = status
+        self.failed_relationship_queries = [_one_line(detail) for detail in details]
+
+    def relationship(self, **row: Any) -> None:
+        self._table("relationships.csv").write(**row)
+
+    def root(self, **row: Any) -> None:
+        self._table("roots.csv").write(**row)
 
     def object(self, **row: Any) -> None:
         if self.share_safe and row.get("identifiers") not in (None, ""):
@@ -194,11 +212,15 @@ class ExportWriter:
         outcomes = self._tally.outcomes
         current = self._current_outcomes()
         gaps = sum(current.get(name, 0) for name in GAP_OUTCOMES)
+        if status == "COMPLETE" and self.scope_status != "COMPLETE":
+            raise ValueError("COMPLETE: scope resolution is incomplete")
+        if self.scope_status == "CANCELLED" and status != "CANCELLED":
+            raise ValueError("CANCELLED: scope resolution was cancelled")
         if status == "COMPLETE" and gaps:
             raise ValueError("COMPLETE: a pair in coverage.csv still has outcome failed, denied or cancelled in its latest pass")
-        if status == "PARTIAL" and not gaps:
+        if status == "PARTIAL" and not gaps and self.scope_status == "COMPLETE":
             raise ValueError("PARTIAL: no pair in coverage.csv has outcome failed, denied or cancelled in its latest pass")
-        if status == "CANCELLED" and not current.get("cancelled"):
+        if status == "CANCELLED" and not current.get("cancelled") and self.scope_status != "CANCELLED":
             raise ValueError("CANCELLED: no pair in coverage.csv has outcome cancelled in its latest pass")
 
         self.stopped_because = _one_line(stopped_because)
@@ -277,6 +299,8 @@ class ExportWriter:
                 "of each pair, including pairs that returned no samples or do not exist on the object.",
             ]
         missing = sum(outcomes.get(name, 0) for name in GAP_OUTCOMES)
+        if not missing and self.scope_status != "COMPLETE":
+            return ["Scope resolution is incomplete. Totals computed from these files are lower bounds."]
         pairs = count_phrase(missing, "object and field pair")
         pairs = pairs[0].upper() + pairs[1:]
         word = "Cancelled export" if status == "CANCELLED" else "Partial export"

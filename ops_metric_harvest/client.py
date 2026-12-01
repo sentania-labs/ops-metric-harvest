@@ -376,6 +376,23 @@ class OpsClient:
                                                  "pageSize": page_size, "_no_links": "true"})
         return self._resource_page(data, page, page_size)
 
+    def bulk_relationship_page(self, resource_ids, relationship, page=0, page_size=1000, max_depth=10):
+        """One page of the frozen bulk relationship call, preserving edge attribution."""
+        if relationship not in ("CHILD", "PARENT", "DESCENDANT", "ANCESTOR"):
+            raise ValueError("Unsupported relationship type")
+        body = {"resourceIds": list(resource_ids), "relationshipType": relationship}
+        if relationship in ("DESCENDANT", "ANCESTOR"):
+            body["hierarchyDepth"] = max_depth
+        data = self._request("POST", "/resources/bulk/relationships",
+                             params={"page": page, "pageSize": page_size}, body=body)
+        rows = data.get("resourcesRelations", [])
+        info = data.get("pageInfo", {})
+        size = info.get("pageSize") or page_size
+        total = info.get("totalCount")
+        has_next = bool(rows) and ((page + 1) * size < total
+                                   if isinstance(total, int) else len(rows) >= size)
+        return {"relations": rows, "has_next": has_next}
+
     def search_resources(self, resource_kind, name_query=None, page_size=1000, max_resources=None,
                          adapter_kind=None, resource_ids=None, should_stop=None):
         adapter_kind = self._require_adapter(adapter_kind)

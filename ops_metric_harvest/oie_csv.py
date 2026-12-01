@@ -152,6 +152,17 @@ COLUMN_SPECS: Dict[str, Dict[str, Spec]] = {
         "identifiers": ("json", False),
         "data_status": ("text", False),
     },
+    "relationships.csv": {
+        "parent_id": ("uuid", True),
+        "child_id": ("uuid", True),
+        "observed_at": ("ts", True),
+    },
+    "roots.csv": {
+        "root_id": ("uuid", True),
+        "object_id": ("uuid", True),
+        "depth": ("count", True),
+        "via_unexported": ("flag", True),
+    },
     "coverage.csv": {
         "pass": ("pass", True),
         "object_id": ("uuid", True),
@@ -178,7 +189,7 @@ _ENUMS: Dict[str, List[str]] = {
     "outcome": c.OIE_COVERAGE_OUTCOME_VALUES,
 }
 
-#: Files this module writes. relationships.csv and roots.csv are not part of it yet.
+#: Files this module writes.
 WRITABLE_FILES: List[str] = list(COLUMN_SPECS)
 
 #: Coverage outcomes that mean part of the requested export is not in the files.
