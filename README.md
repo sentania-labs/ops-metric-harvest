@@ -80,9 +80,11 @@ recipes in the window is not implemented in this sprint.
 
 ## Scope and validation
 
-This sprint implements the single-object workflow. Tree browsing, scope expansion,
-multiple-object coverage, recursive export, relationships and roots output, recipe
-save/reload and share-safe output remain later work. Export fetches one series per
+This sprint implements the single-object workflow in the window. The scope resolver
+and the `relationships.csv` and `roots.csv` writers exist as a library interface (see
+[scope resolver interface](docs/oie-recipe-and-calls.md#4-scope-resolver-interface)),
+but tree browsing, scope review, multiple-object coverage, recursive export in the
+window, recipe save/reload and share-safe output remain later work. Export fetches one series per
 request; large-estate export scheduling and resume are not part of this sprint.
 
 The previous Excel, JSON, wide-CSV and text-table exporters, collection groups,
