@@ -1,0 +1,87 @@
+{
+  "schema": "oie-recipe/1",
+  "name": "quay-clusters",
+  "saved_at": "2026-11-30T14:05:40.000Z",
+  "server": {
+    "address": "https://ops.example",
+    "version_seen": "9.1.0",
+    "build_seen": "25004417"
+  },
+  "selection": {
+    "picked": [
+      {
+        "id": "c41b0000-0000-4000-8000-000000008d20",
+        "name_seen": "Quay-A",
+        "adapter_kind": "VMWARE",
+        "kind": "ClusterComputeResource"
+      },
+      {
+        "id": "c41b0000-0000-4000-8000-000000008d21",
+        "name_seen": "Quay-B",
+        "adapter_kind": "VMWARE",
+        "kind": "ClusterComputeResource"
+      }
+    ],
+    "expand": {
+      "how_far": "all",
+      "max_depth": 10,
+      "direction": "down",
+      "export_kinds": [
+        {
+          "adapter_kind": "VMWARE",
+          "kind": "VirtualMachine"
+        }
+      ],
+      "left_out_objects": []
+    },
+    "resolved_seen": {
+      "at": "2026-11-30T14:02:11.000Z",
+      "objects": 412,
+      "ids_sha256": "0f2c8e1d4b6a9057e3d1c8b4a2f6095d3e1b7c8a90f26e5d4c3b2a190817f6e5",
+      "by_kind": {
+        "VMWARE/VirtualMachine": 380
+      },
+      "failed_relationship_queries": 1
+    }
+  },
+  "fields": [
+    {
+      "adapter_kind": "VMWARE",
+      "kind": "VirtualMachine",
+      "metrics": [
+        {
+          "key": "cpu|usage_average"
+        },
+        {
+          "key": "guestfilesystem|usage",
+          "instances": "all"
+        }
+      ],
+      "properties": [
+        {
+          "key": "summary|guest|fullName"
+        }
+      ]
+    }
+  ],
+  "object_overrides": [
+    {
+      "id": "6a2f0000-0000-4000-8000-00000000d3c8",
+      "remove_metrics": [
+        "cpu|readyPct"
+      ]
+    }
+  ],
+  "plan": {
+    "metrics": true,
+    "properties": true,
+    "time": {
+      "preset": "30d"
+    },
+    "samples": {
+      "mode": "as_collected"
+    },
+    "share_safe": false,
+    "left_out_fields": []
+  }
+}

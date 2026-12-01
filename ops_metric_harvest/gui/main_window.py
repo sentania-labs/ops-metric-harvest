@@ -1,450 +1,1176 @@
-"""Native workflow shell. Selection modules communicate through shared engine models."""
+"""Operations Inventory Explorer: a connected, single-object workspace."""
+from __future__ import annotations
+
 from copy import deepcopy
+from dataclasses import replace
+from collections import Counter
+from datetime import datetime
+import json
+import math
 from pathlib import Path
-from zoneinfo import ZoneInfo
+import re
+import time
+from urllib.parse import urlsplit
 
-from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import (
-    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QListWidget,
-    QStackedWidget, QScrollArea, QFrame, QLabel, QPushButton, QFileDialog,
-)
-from ops_metric_harvest.models import CollectionJob, CollectionGroup, ObjectSelector, MetricSet
-from ops_metric_harvest.engine import CollectionEngine
-from ops_metric_harvest.profiles import load_profile, save_profile, validate_profile_dict
+from PySide6.QtCore import Qt, QDateTime, QTimer, QUrl
+from PySide6.QtGui import QDesktopServices
+from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
+    QFormLayout, QLineEdit, QComboBox, QStackedWidget, QTabWidget, QSplitter, QCheckBox,
+    QDateTimeEdit, QSpinBox, QFileDialog, QDialog, QDialogButtonBox, QProgressBar,
+    QScrollArea)
+
+from ..session import Session
+from ..client import OpsAuthError, OpsClientError, SessionExpiredError
+from ..engine import Inventory, Cancelled, check_cancel, ExportPlan, export_object, object_name, metric_samples
+from ..oie_csv import format_timestamp
 from .theme import apply_theme
-from .workers import Task, make_client, collect
-from .screens.common import combo
-from .screens.connection import ConnectionPage
-from .screens.objects import ObjectsPage
-from .screens.metrics import MetricsPage
-from .screens.collection import CollectionPage
-from .screens.run import RunPage
-from .screens.profiles import ProfilesPage
+from .workers import Worker
+from .widgets import label, button, pane, table, fill_table, QueryBar, Sparkline
+from .certificate import inspect_certificate
 
 
-def new_group(number):
-    return CollectionGroup(f"Group {number}", "VirtualMachine",
-                           ObjectSelector("VirtualMachine", "explicit"), MetricSet())
+def count(value, noun, plural=None):
+    word = noun if value == 1 else plural or noun + 's'
+    return f'{value} {word}'
+
+
+def duration(seconds):
+    seconds = max(1, round(seconds))
+    return f'~{seconds} s' if seconds < 60 else f'~{math.ceil(seconds / 60)} min'
+
+
+def forbidden_request(error):
+    if not isinstance(error, OpsAuthError) or isinstance(error, SessionExpiredError):
+        return None
+    found = re.search(r'HTTP 403 on (GET|POST) (\S+?):', str(error))
+    return f'{found[1]} /suite-api/api{found[2]}' if found else None
+
+
+def display(value):
+    if value is None:
+        return 'Null'
+    if value == '':
+        return 'Empty'
+    return json.dumps(value, ensure_ascii=False) if isinstance(value, (dict, list, bool)) else str(value)
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, client_factory=make_client, theme="light"):
+    def __init__(self, theme='light', *, session_factory=Session, clock=time.time):
         super().__init__()
-        self.client_factory = client_factory
-        self.task = None
-        self.closing = False
-        self.group_index = 0
-        self.preview_counts = {}
-        self.job = CollectionJob("Metrics collection", [new_group(1)])
-        self.setWindowTitle("VCF Operations Metrics Explorer")
-        self.resize(1280, 800)
-        root = QWidget()
-        root.setObjectName("lattice-root")
-        self.setCentralWidget(root)
-        outer = QVBoxLayout(root)
-        outer.setContentsMargins(16, 16, 16, 16)
-        header = QFrame()
-        header.setProperty("lattice", "header")
-        top = QHBoxLayout(header)
-        title = QLabel("VCF Operations Metrics Explorer")
-        title.setProperty("lattice", "page-title")
-        top.addWidget(title, 1)
-        top.addWidget(QLabel("Theme:"))
-        self.theme = combo(["Light", "Dark"])
-        self.theme.setCurrentText(theme.capitalize())
-        top.addWidget(self.theme)
-        self.theme.currentTextChanged.connect(lambda value: apply_theme(QApplication.instance(), value.lower()))
-        outer.addWidget(header)
-        body = QHBoxLayout()
-        outer.addLayout(body, 1)
-        self.nav = QListWidget()
-        self.nav.setProperty("lattice", "steps")
-        self.nav.addItems(["1  Connection", "2  Objects", "3  Fields", "4  Collection", "5  Run", "Profiles"])
-        self.nav.setFixedWidth(185)
-        body.addWidget(self.nav)
-        right = QVBoxLayout()
-        body.addLayout(right, 1)
-        self.group_bar = QWidget()
-        groups = QHBoxLayout(self.group_bar)
-        groups.addWidget(QLabel("Collection group:"))
-        self.group_picker = combo([self.job.groups[0].name])
-        groups.addWidget(self.group_picker, 1)
-        self.add_group_button = QPushButton("Add group")
-        self.remove_group_button = QPushButton("Remove group")
-        groups.addWidget(self.add_group_button)
-        groups.addWidget(self.remove_group_button)
-        right.addWidget(self.group_bar)
-        self.stack = QStackedWidget()
-        right.addWidget(self.stack, 1)
-        self.connection = ConnectionPage()
-        self.objects = ObjectsPage()
-        self.metrics = MetricsPage()
-        self.collection = CollectionPage()
-        self.run_page = RunPage()
-        self.profiles = ProfilesPage()
-        self.pages = [self.connection, self.objects, self.metrics, self.collection, self.run_page, self.profiles]
-        for page in self.pages:
-            scroll = QScrollArea()
-            scroll.setWidgetResizable(True)
-            scroll.setFrameShape(QFrame.NoFrame)
-            scroll.setWidget(page)
-            self.stack.addWidget(scroll)
-        footer = QHBoxLayout()
-        self.back = QPushButton("Back")
-        self.next = QPushButton("Next")
-        footer.addWidget(self.back)
-        footer.addStretch()
-        footer.addWidget(self.next)
-        right.addLayout(footer)
-        self.nav.currentRowChanged.connect(self.navigate)
-        self.back.clicked.connect(lambda: self.nav.setCurrentRow(max(0, self.nav.currentRow()-1)))
-        self.next.clicked.connect(lambda: self.nav.setCurrentRow(min(5, self.nav.currentRow()+1)))
-        self.group_picker.currentIndexChanged.connect(self.switch_group)
-        self.add_group_button.clicked.connect(self.add_group)
-        self.remove_group_button.clicked.connect(self.remove_group)
-        self.objects.scopeChanged.connect(self.change_scope)
-        self.objects.kindsRequested.connect(self.load_kinds)
-        self.objects.previewRequested.connect(self.preview_objects)
-        self.metrics.catalogueRequested.connect(self.load_metrics)
-        self.connection.test.clicked.connect(self.test_connection)
-        self.connection.sources.clicked.connect(self.load_sources)
-        self.connection.changed.connect(self.invalidate_catalogue)
-        self.profiles.load_button.clicked.connect(self.choose_profile)
-        self.profiles.save_button.clicked.connect(self.choose_save_profile)
-        self.run_page.start.clicked.connect(self.start_collection)
-        self.run_page.refresh_counts.clicked.connect(self.refresh_counts)
-        self.run_page.cancel.clicked.connect(self.cancel_collection)
-        self.load_group()
-        self.nav.setCurrentRow(0)
+        self.setWindowTitle('Operations Inventory Explorer')
+        self.resize(1440, 900)
+        self.setMinimumSize(1000, 720)
         apply_theme(QApplication.instance(), theme)
+        self.theme = theme
+        self.session_factory, self.clock = session_factory, clock
+        self.session = None
+        self.jobs = {}
+        self.workers = set()
+        self.selected = None
+        self.search_rows = []
+        self.kinds, self.sources = {}, {}
+        self.metrics, self.props = [], []
+        self.picked_metrics, self.picked_props = set(), set()
+        self.generation = 0
+        self.preview_generation = 0
+        self.result = None
+        self._logout_pending = False
+        self._close_pending = False
+        self.trusted_certificate = None
+        self.timeout, self.retries = 30, 3
+        root = QWidget()
+        self.setCentralWidget(root)
+        layout = QVBoxLayout(root)
+        layout.setContentsMargins(18, 14, 18, 14)
+        layout.setSpacing(12)
+        header = QHBoxLayout()
+        title = label('Operations Inventory Explorer', True)
+        title.setWordWrap(False)
+        header.addWidget(title)
+        header.addStretch()
+        self.session_button = button('Not connected', self.show_session)
+        self.session_button.setEnabled(False)
+        header.addWidget(self.session_button)
+        header.addWidget(button('Settings', self.settings))
+        layout.addLayout(header)
+        nav = QHBoxLayout()
+        self.nav = []
+        for i, text in enumerate(['1  Inventory', '2  Metrics and Properties', '3  Export']):
+            btn = button(text, lambda checked=False, index=i: self.navigate(index))
+            btn.setCheckable(True)
+            nav.addWidget(btn, 1)
+            self.nav.append(btn)
+        layout.addLayout(nav)
+        self.session_note = label('Log in to read inventory.')
+        layout.addWidget(self.session_note)
+        self.pages = QStackedWidget()
+        layout.addWidget(self.pages, 1)
+        self._build_login()
+        self._build_inventory()
+        self._build_fields()
+        self._build_export()
+        self.expiry_timer = QTimer(self)
+        self.expiry_timer.timeout.connect(self.check_session)
+        self.expiry_timer.start(1000)
+        self.refresh_controls()
 
-    def navigate(self, index):
-        self.store_group()
-        selector = self.objects.value()
-        self.metrics.scope.setText(f"{selector.adapter_kind} / {selector.resource_kind}")
-        self.stack.setCurrentIndex(index)
-        self.group_bar.setVisible(index in (1, 2))
-        self.back.setEnabled(index > 0)
-        self.next.setEnabled(index < 5)
-        if index == 4:
-            job = self.snapshot()
-            self.run_page.summary.setPlainText(self.review_text(job, self.preview_counts))
-
-    def store_group(self):
-        group = self.job.groups[self.group_index]
-        group.name = self.objects.group_name()
-        group.selector = self.objects.value()
-        group.resource_kind = group.selector.resource_kind
-        group.metric_set = self.metrics.value()
-        self.group_picker.setItemText(self.group_index, group.name or "Unnamed group")
-
-    def load_group(self):
-        group = self.job.groups[self.group_index]
-        self.objects.load(group)
-        self.metrics.load(group.metric_set, group.resource_kind)
-        self.metrics.scope.setText(f"{group.selector.adapter_kind} / {group.resource_kind}")
-        self.remove_group_button.setEnabled(len(self.job.groups) > 1)
-
-    def switch_group(self, index):
-        if index < 0:
+    def start_job(self, key, bar, title, work, success, retry=None, *, keep_cancelled=False, on_fail=None):
+        if key in self.jobs:
             return
-        self.store_group()
-        self.group_index = index
-        self.load_group()
+        worker = Worker(work, self)
+        self.jobs[key] = worker
+        self.workers.add(worker)
+        bar.running(title, worker.cancel)
 
-    def rebuild_groups(self):
-        self.group_picker.blockSignals(True)
-        self.group_picker.clear()
-        self.group_picker.addItems([g.name for g in self.job.groups])
-        self.group_picker.setCurrentIndex(self.group_index)
-        self.group_picker.blockSignals(False)
-        self.load_group()
+        def accepted(value):
+            if worker.cancelled.is_set() and not keep_cancelled:
+                bar.finish('Query cancelled.')
+                return
+            bar.finish()
+            success(value)
 
-    def add_group(self):
-        self.store_group()
-        self.job.groups.append(new_group(len(self.job.groups)+1))
-        self.group_index = len(self.job.groups)-1
-        self.rebuild_groups()
+        def rejected(error):
+            cancelled = isinstance(error, Cancelled) or worker.cancelled.is_set()
+            if on_fail:
+                on_fail(cancelled)
+            if cancelled:
+                bar.finish('Query cancelled.')
+            else:
+                bar.finish(f'{title.removesuffix("…")}: {error}', retry)
+                if key == 'search' and forbidden_request(error):
+                    self.show_forbidden(error)
+                if isinstance(error, SessionExpiredError):
+                    self.check_session()
+                if key == 'sources' and 'TLS certificate verification failed' in str(error):
+                    self.certificate_button.show()
 
-    def remove_group(self):
-        if len(self.job.groups) > 1:
-            del self.job.groups[self.group_index]
-            self.group_index = max(0, self.group_index-1)
-            self.rebuild_groups()
+        def finished():
+            self.jobs.pop(key, None)
+            self.workers.discard(worker)
+            worker.deleteLater()
+            self.refresh_controls()
+            if self._logout_pending and not self.jobs:
+                self._finish_logout()
+        worker.succeeded.connect(accepted)
+        worker.failed.connect(rejected)
+        worker.finished.connect(finished)
+        worker.start()
+        self.refresh_controls()
+        return worker
 
-    def change_scope(self):
-        previous = self.objects.previous_selection
-        if previous.resource_ids or previous.names or previous.selection_mode in ("all", "search", "imported"):
-            # Keep a selected scope and its basket as an independent collection group.
-            old = self.job.groups[self.group_index]
-            old.name = self.objects.group_name()
-            old.selector = previous
-            old.resource_kind = previous.resource_kind
-            old.metric_set = self.metrics.value()
-            current = CollectionGroup(f"Group {len(self.job.groups) + 1}", self.objects.value().resource_kind,
-                                      self.objects.value(), MetricSet())
-            self.job.groups.append(current)
-            self.group_index = len(self.job.groups) - 1
-            self.rebuild_groups()
-        self.metrics.load(MetricSet(), self.objects.value().resource_kind)
-        self.metrics.scope.setText(" / ".join((self.objects.value().adapter_kind, self.objects.value().resource_kind)))
-        self.objects.clear_preview()
+    def _build_login(self):
+        page = QWidget()
+        outer = QHBoxLayout(page)
+        card, layout = pane('Log in to VCF Operations')
+        card.setMaximumWidth(700)
+        self.login_card = card
+        outer.addWidget(card, 1, Qt.AlignTop)
+        self.forbidden = None
+        self.forbidden_card, forbidden = pane('403 Forbidden')
+        self.forbidden_card.setMaximumWidth(700)
+        self.forbidden_banner = label()
+        self.forbidden_banner.setProperty('lattice', 'banner')
+        self.forbidden_banner.setProperty('status', 'warn')
+        forbidden.addWidget(self.forbidden_banner)
+        self.forbidden_details = label()
+        forbidden.addWidget(self.forbidden_details)
+        self.forbidden_bar = QueryBar()
+        forbidden.addWidget(self.forbidden_bar)
+        actions = QHBoxLayout()
+        actions.addWidget(button('Retry', self.retry_inventory))
+        actions.addWidget(button('Copy details', lambda: QApplication.clipboard().setText(
+            self.forbidden_banner.text() + '\n' + self.forbidden_details.text())))
+        actions.addWidget(button('Log out', self.logout))
+        actions.addStretch()
+        forbidden.addLayout(actions)
+        forbidden.addStretch()
+        self.forbidden_card.hide()
+        outer.addWidget(self.forbidden_card, 1, Qt.AlignTop)
+        outer.addStretch(1)
+        form = QFormLayout()
+        self.server_edit = QLineEdit()
+        self.server_edit.setPlaceholderText('ops.harbor.example')
+        form.addRow('VCF Operations FQDN or IP', self.server_edit)
+        self.source_combo = QComboBox()
+        form.addRow('Authentication source', self.source_combo)
+        self.sources_button = button('Read authentication sources', self.load_sources)
+        form.addRow('', self.sources_button)
+        self.user_edit = QLineEdit()
+        form.addRow('User name', self.user_edit)
+        self.password_edit = QLineEdit()
+        self.password_edit.setEchoMode(QLineEdit.Password)
+        form.addRow('Password', self.password_edit)
+        self.ca_edit = QLineEdit()
+        self.ca_edit.setPlaceholderText('System trust store')
+        ca = QHBoxLayout()
+        ca.addWidget(self.ca_edit, 1)
+        ca.addWidget(button('Add CA bundle…', self.choose_ca))
+        form.addRow('Certificate validation', ca)
+        layout.addLayout(form)
+        self.login_bar = QueryBar()
+        layout.addWidget(self.login_bar)
+        self.certificate_button = button('Inspect certificate', self.inspect_certificate)
+        self.certificate_button.hide()
+        layout.addWidget(self.certificate_button)
+        self.login_steps = label()
+        self.login_steps.hide()
+        layout.addWidget(self.login_steps)
+        self.login_reason = label()
+        layout.addWidget(self.login_reason)
+        self.login_button = button('Log in', self.login)
+        layout.addWidget(self.login_button, alignment=Qt.AlignLeft)
+        layout.addStretch()
+        self.pages.addWidget(page)
+        self.server_edit.textChanged.connect(self.connection_changed)
+        self.ca_edit.textChanged.connect(self.connection_changed)
+        self.user_edit.textChanged.connect(self.refresh_controls)
+        self.password_edit.textChanged.connect(self.refresh_controls)
+        self.source_combo.currentIndexChanged.connect(self.refresh_controls)
 
-    def invalidate_catalogue(self):
-        self.preview_counts.clear()
-        # Keep deliberate metric choices but discard unselected definitions from the old server.
-        self.metrics.load(self.metrics.value(), self.objects.value().resource_kind)
-        self.objects.clear_preview()
+    def connection_changed(self):
+        self.source_combo.clear()
+        self.trusted_certificate = None
+        self.certificate_button.hide()
+        self.refresh_controls()
 
-    def snapshot(self):
-        self.store_group()
-        job = deepcopy(self.job)
-        job.name = self.profiles.name.text().strip()
-        job.connection = self.connection.value()
-        job.time_range, job.export_config = self.collection.value()
-        return job
+    def make_session(self):
+        server = self.server_edit.text().strip()
+        parsed = urlsplit(server if '://' in server else 'https://' + server)
+        if parsed.scheme != 'https' and not (parsed.scheme == 'http' and parsed.hostname in ('127.0.0.1', 'localhost', '::1')):
+            raise ValueError('HTTPS is required for VCF Operations.')
+        if parsed.username or parsed.password or parsed.path not in ('', '/', '/suite-api/api') or parsed.query or parsed.fragment:
+            raise ValueError('Use a server FQDN or IP without credentials, query or fragment.')
+        return self.session_factory(server, ca_bundle=self.ca_edit.text().strip() or None,
+                                    trusted_certificate=self.trusted_certificate, timeout=self.timeout, retries=self.retries)
 
-    def validate(self, job, for_run=False):
-        validate_profile_dict(job.to_dict())
-        job.time_range.calculate_bounds()
-        if not job.name:
-            raise ValueError("Enter a job name in Profiles.")
-        for group in job.groups:
-            selector = group.selector
-            if selector.selection_mode == "search" and not selector.search_query:
-                raise ValueError(f"{group.name}: enter a name filter or select All.")
-            if selector.selection_mode == "explicit" and not (selector.names or selector.resource_ids):
-                raise ValueError(f"{group.name}: enter at least one object name or ID.")
-            if selector.selection_mode == "imported" and not (selector.csv_content or selector.csv_path):
-                raise ValueError(f"{group.name}: choose a CSV file.")
-            if (for_run and selector.selection_mode == "imported" and selector.csv_path
-                    and not selector.csv_content and not Path(selector.csv_path).is_file()):
-                raise ValueError(f"{group.name}: CSV file does not exist.")
-        if for_run:
-            if not job.export_config["formats"]:
-                raise ValueError("Choose at least one export format.")
-            if not job.export_config["output_dir"]:
-                raise ValueError("Choose an output folder.")
-            ZoneInfo(job.export_config["timezone"])
-
-    def busy(self, active):
-        for page in (self.connection, self.objects, self.metrics, self.collection, self.profiles):
-            page.setEnabled(not active)
-        self.group_bar.setEnabled(not active)
-        self.run_page.refresh_counts.setEnabled(not active)
-        self.run_page.start.setEnabled(not active)
-        self.run_page.cancel.setEnabled(active and self.stack.currentIndex() == 4)
-
-    def launch(self, operation, success, page):
-        if self.task is not None:
-            return
-        config = self.connection.value(secrets=True)
-        self.task = Task(operation, (config.get("password"), config.get("token")), self)
-        self.task.succeeded.connect(success)
-        self.task.failed.connect(lambda message: self.failed(page, message))
-        self.task.progress.connect(self.run_page.report_progress)
-        self.task.finished.connect(self.task_finished)
-        self.busy(True)
-        self.task.start()
-
-    def failed(self, page, message):
-        page.set_status(f"Error: {message}")
-        if page is self.run_page:
-            page.progress.setRange(0, 1)
-            page.progress.setValue(0)
-
-    def task_finished(self):
-        task, self.task = self.task, None
-        task.deleteLater()
-        self.busy(False)
-        if self.closing:
-            QTimer.singleShot(0, self.close)
-
-    def test_connection(self):
-        config = self.connection.value(secrets=True)
-        self.connection.status.setText("Testing connection…")
-        adapter = self.objects.value().adapter_kind
-        def operation(progress, stop):
-            client = self.client_factory(config)
-            client.test_connection()
-            return {"adapters": client.list_adapter_kinds(), "kinds": client.list_resource_kinds(adapter)}
-        def connected(result):
-            self.connection.status.setText("Status: Connected successfully")
-            self.objects.set_kinds(result)
-        self.launch(operation, connected, self.connection)
+    def choose_ca(self):
+        path, _ = QFileDialog.getOpenFileName(self, 'CA bundle', '', 'PEM certificates (*.pem *.crt);;All files (*)')
+        if path:
+            self.ca_edit.setText(path)
 
     def load_sources(self):
-        config = self.connection.value(secrets=True)
-        self.connection.status.setText("Loading login sources…")
-        self.launch(lambda progress, stop: self.client_factory(config, authenticate=False).list_auth_sources(),
-                    self.sources_loaded, self.connection)
-
-    def sources_loaded(self, sources):
-        self.connection.set_sources(sources)
-        self.connection.status.setText("Login sources loaded. You can also enter a source name manually.")
-
-    def load_kinds(self, adapter):
-        config = self.connection.value(secrets=True)
-        self.objects.set_status("Loading live types…")
-        def operation(progress, stop):
-            client = self.client_factory(config)
-            return {"adapters": client.list_adapter_kinds(), "kinds": client.list_resource_kinds(adapter)}
-        self.launch(operation, self.objects.set_kinds, self.objects)
-
-    def preview_objects(self, request):
-        config = self.connection.value(secrets=True)
-        self.objects.set_status("Loading objects…")
-        def operation(progress, stop):
-            client = self.client_factory(config)
-            if "resolve" in request:
-                selector = request["resolve"]
-                group = CollectionGroup("List resolution", selector.resource_kind, selector, MetricSet())
-                resources, warnings, errors = CollectionEngine(client, should_stop=stop).resolve_group_objects(group, {})
-                return {"resolved": resources, "warnings": warnings + [e["error"] for e in errors if e["error"] not in warnings]}
-            selector = request["selector"]
-            if request.get("relation"):
-                rid, direction = request["relation"]
-                return client.relationship_page(rid, direction, request["page"])
-            return client.resource_page(selector.resource_kind, selector.adapter_kind or "VMWARE",
-                                        request["query"], request["page"])
-        def show(result):
-            if "resolve" not in request and not request.get("relation"):
-                self.preview_counts[self.count_key(request["selector"], request["query"])] = result["total"]
-            self.objects.show_matches(result)
-        self.launch(operation, show, self.objects)
-
-    def load_metrics(self):
-        config = self.connection.value(secrets=True)
-        selector = self.objects.value()
-        self.metrics.set_status("Loading catalogue…")
-        def operation(progress, stop):
-            client = self.client_factory(config)
-            metrics = client.get_stat_keys(selector.adapter_kind, selector.resource_kind)
-            try:
-                properties = client.get_property_keys(selector.adapter_kind, selector.resource_kind)
-                error = None
-            except Exception as exc:
-                properties, error = {}, str(exc).splitlines()[0]
-            return metrics, properties, error
-        self.launch(operation, self.metrics_loaded, self.metrics)
-
-    def metrics_loaded(self, payload):
-        metrics, properties, error = payload
-        self.metrics.set_catalogue(metrics)
-        self.metrics.set_properties(properties, error=error)
-        if not metrics:
-            self.metrics.set_status("No metric catalogue returned. Check the connection, adapter, and kind; manual keys remain available.")
-
-    @staticmethod
-    def count_key(selector, query=None):
-        return (selector.adapter_kind, selector.resource_kind,
-                query if query is not None else selector.search_query or "")
-
-    def refresh_counts(self):
-        job = self.snapshot()
-        config = self.connection.value(secrets=True)
-        def operation(progress, stop):
-            client = self.client_factory(config)
-            counts = {}
-            for group in job.groups:
-                selector = group.selector
-                if stop():
-                    break
-                if selector.selection_mode in ("all", "search"):
-                    result = client.resource_page(selector.resource_kind, selector.adapter_kind or "VMWARE",
-                                                  selector.search_query, page_size=1)
-                    counts[self.count_key(selector)] = result["total"]
-            return counts
-        def show(counts):
-            self.preview_counts.update(counts)
-            self.run_page.summary.setPlainText(self.review_text(job, self.preview_counts))
-            self.run_page.set_status("Object counts refreshed. Dynamic membership is resolved again when collection starts.")
-        self.launch(operation, show, self.run_page)
-
-    @staticmethod
-    def review_text(job, counts=None):
-        lines = []
-        for group in job.groups:
-            selector = group.selector
-            objects = (f"{len(selector.resource_ids)} fixed IDs" if selector.selection_mode == "explicit" and not selector.names
-                       else f"dynamic {selector.selection_mode}: {selector.search_query or '*'} (count resolved at run time)"
-                       if selector.selection_mode in ("all", "search") else "legacy list resolved at run time")
-            if selector.selection_mode in ("all", "search"):
-                count = (counts or {}).get(MainWindow.count_key(selector))
-                objects += f" · last preview: {count if count is not None else 'unknown'} objects"
-            lines.append(f"{group.name}: {selector.adapter_kind}/{group.resource_kind} · {objects} · "
-                         f"{len(group.metric_set.stat_keys)} metrics / {len(group.metric_set.property_keys)} properties")
-        tr = job.time_range
-        if tr.max_samples and tr.mode == "relative":
-            lines.append(f"Metrics: latest {tr.max_samples} samples per metric")
-        else:
-            period = tr.relative_preset if tr.mode == "relative" else f"{tr.start_time} to {tr.end_time}"
-            lines.append(f"Historical metrics: {period} · rollup {tr.rollup_type} · interval {tr.interval_type}")
-        if any(group.metric_set.property_keys for group in job.groups):
-            lines.append("Properties: latest values, stamped at collection time")
-        lines.append(f"Export: {', '.join(job.export_config.get('formats', []))} → {job.export_config.get('output_dir', '')}")
-        lines.append("Fixed IDs are reused; dynamic membership is re-evaluated on every run.")
-        return "\n".join(lines)
-
-    def load_profile_path(self, path):
-        job, warnings = load_profile(str(path))
-        self.validate(job)
-        self.job = job
-        self.preview_counts.clear()
-        self.group_index = 0
-        self.connection.load(job.connection)
-        self.collection.load(job.time_range, job.export_config)
-        self.profiles.name.setText(job.name)
-        self.rebuild_groups()
-        self.profiles.status.setText("\n".join([f"Loaded {path}", *warnings]))
-
-    def save_profile_path(self, path):
-        job = self.snapshot()
-        self.validate(job)
-        save_profile(job, str(path))
-        self.profiles.status.setText(f"Saved {path}. No credentials included.")
-
-    def choose_profile(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Load profile", "", "JSON profiles (*.json)")
-        if path:
-            try:
-                self.load_profile_path(path)
-            except Exception as exc:
-                self.failed(self.profiles, str(exc))
-
-    def choose_save_profile(self):
-        path, _ = QFileDialog.getSaveFileName(self, "Save profile", "collection.json", "JSON profiles (*.json)")
-        if path:
-            try:
-                self.save_profile_path(path)
-            except Exception as exc:
-                self.failed(self.profiles, str(exc))
-
-    def start_collection(self):
-        if self.task is not None:
-            return
         try:
-            job = self.snapshot()
-            self.validate(job, for_run=True)
-        except Exception as exc:
-            self.failed(self.run_page, str(exc))
+            session = self.make_session()
+        except (ValueError, OSError) as exc:
+            self.login_bar.finish(str(exc), self.load_sources)
             return
-        config = self.connection.value(secrets=True)
-        self.run_page.begin()
-        self.launch(lambda progress, stop: collect(self.client_factory(config), job, progress, stop),
-                    self.run_page.show_result, self.run_page)
+        def work(stop, update):
+            result = session.auth_sources()
+            check_cancel(stop)
+            return result
+        config = (self.server_edit.text(), self.ca_edit.text())
+        def done(sources):
+            if config != (self.server_edit.text(), self.ca_edit.text()):
+                return
+            self.source_combo.clear()
+            self.source_combo.addItems(sources)
+            self.login_bar.finish('' if sources else 'No user name and password authentication sources returned.')
+        self.start_job('sources', self.login_bar, 'Authentication source query', work, done, self.load_sources)
 
-    def cancel_collection(self):
-        if self.task:
-            self.task.stop.set()
-            self.run_page.cancel.setEnabled(False)
-            self.run_page.status.setText("Cancellation requested. Waiting for the current request to finish…")
+    def inspect_certificate(self):
+        server = self.server_edit.text().strip()
+        def done(cert):
+            if server != self.server_edit.text().strip():
+                return
+            dialog = QDialog(self)
+            dialog.setWindowTitle('Certificate not trusted')
+            layout = QVBoxLayout(dialog)
+            layout.addWidget(label(f'Certificate not trusted: {server}. No credentials sent.'))
+            for name, value in [('Subject', cert.get('subject')), ('Issuer', cert.get('issuer')),
+                                ('Valid from', cert.get('notBefore')), ('Valid to', cert.get('notAfter')),
+                                ('SHA-256 thumbprint', cert['thumbprint'])]:
+                layout.addWidget(label(f'{name}\n{value}'))
+            layout.addWidget(button('Copy thumbprint', lambda: QApplication.clipboard().setText(cert['thumbprint'])))
+            def trust():
+                self.trusted_certificate = cert['pem']
+                self.certificate_button.hide()
+                dialog.accept()
+                self.load_sources()
+            layout.addWidget(button('Trust thumbprint for this session', trust))
+            layout.addWidget(button('Add CA bundle…', lambda: (dialog.reject(), self.choose_ca())))
+            layout.addWidget(button('Cancel', dialog.reject))
+            dialog.resize(680, 480)
+            dialog.exec()
+        self.start_job('certificate', self.login_bar, f'Certificate query · {server}',
+                       lambda stop, update: inspect_certificate(server, self.timeout), done, self.inspect_certificate)
+
+    def login(self):
+        try:
+            session = self.session if self.session and self.session.state == 'expired' else self.make_session()
+        except (ValueError, OSError) as exc:
+            self.login_bar.finish(str(exc), self.login)
+            return
+        user, password, source = self.user_edit.text(), self.password_edit.text(), self.source_combo.currentText()
+        self.password_edit.clear()
+        self.login_steps.show()
+        self.session_button.setText('Connecting · ' + self.server_edit.text())
+        def work(stop, update):
+            def stage(name):
+                check_cancel(stop)
+                update(name)
+            try:
+                stage('Connect')
+                session.auth_sources()
+                stage('TLS certificate')
+                info = session.login(user, password, source, progress=stage)
+                check_cancel(stop)
+                try:
+                    Inventory(session.client).probe()
+                except OpsAuthError as exc:
+                    if not forbidden_request(exc):
+                        raise
+                    return info, exc
+                return info, None
+            except Exception:
+                session.logout()
+                raise
+        def done(value):
+            self.session = session
+            if worker.cancelled.is_set():
+                self.logout()
+                return
+            self.login_steps.hide()
+            self.session_note.clear()
+            self.session_note.hide()
+            if value[1]:
+                self.show_forbidden(value[1])
+                return
+            self.navigate(0)
+            self.load_filters()
+        worker = self.start_job('login', self.login_bar, 'Log in', work, done, self.login, keep_cancelled=True)
+        if worker:
+            worker.update.connect(self.login_stage)
+            worker.finished.connect(lambda: self.session_button.setText('Not connected') if self.session is None else None)
+
+    def show_forbidden(self, error):
+        info = self.session.info
+        self.forbidden = str(error)
+        self.forbidden_banner.setText(f'{forbidden_request(error)}: 403 Forbidden · {info.username} ({info.auth_source})')
+        self.forbidden_details.setText(
+            f'Server\n{info.server}\n\nToken acquired\n{format_timestamp(int(info.acquired_at * 1000))}\n\n'
+            f'Version\nVCF Operations {info.version}\n\nPermissions\n{info.role}\n\n'
+            'Token and version succeeded. The inventory read did not.')
+        self.login_card.hide()
+        self.forbidden_card.show()
+        self.pages.setCurrentIndex(0)
+        for btn in self.nav:
+            btn.setChecked(False)
+        self.refresh_controls()
+
+    def clear_forbidden(self):
+        self.forbidden = None
+        self.forbidden_card.hide()
+        self.login_card.show()
+
+    def retry_inventory(self):
+        if not self.session or not self.session.is_open():
+            return
+        inv = Inventory(self.session.client)
+        def done(_):
+            self.clear_forbidden()
+            self.navigate(0)
+            self.load_filters()
+        self.start_job('probe', self.forbidden_bar, 'Inventory read', lambda stop, update: inv.probe(), done,
+                       self.retry_inventory)
+
+    def login_stage(self, current):
+        stages = ['Connect', 'TLS certificate', 'Acquire token', 'Version', 'Permissions']
+        at = stages.index(current)
+        self.login_steps.setText('\n\n'.join(('✓  ' if i < at else '●  ' if i == at else '○  ') + name for i, name in enumerate(stages)))
+
+    def _build_inventory(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        split = QSplitter()
+        objects, main = pane('Objects')
+        find = QHBoxLayout()
+        self.search_edit = QLineEdit()
+        self.search_edit.setPlaceholderText('Name or resource ID')
+        self.search_edit.returnPressed.connect(self.search)
+        self.source_filter, self.kind_filter = QComboBox(), QComboBox()
+        self.source_filter.addItem('All adapter instances', '')
+        self.kind_filter.addItem('All resource kinds', '')
+        self.search_button = button('Search objects', self.search)
+        for widget in (self.search_edit, self.source_filter, self.kind_filter, self.search_button):
+            find.addWidget(widget)
+        main.addLayout(find)
+        self.filter_bar = QueryBar()
+        main.addWidget(self.filter_bar)
+        self.source_filter_bar = QueryBar()
+        main.addWidget(self.source_filter_bar)
+        self.search_bar = QueryBar()
+        main.addWidget(self.search_bar)
+        self.objects_table = table(['Name', 'Resource kind', 'Adapter instance › path', 'Resource ID'])
+        self.objects_table.itemSelectionChanged.connect(self.select_object)
+        main.addWidget(self.objects_table, 1)
+        self.object_count = label('Search by name or resource ID across adapter instances and resource kinds.')
+        main.addWidget(self.object_count)
+        split.addWidget(objects)
+        selected, side = pane('Selected objects')
+        self.selected_text = label('0 objects')
+        side.addWidget(self.selected_text)
+        self.copy_id_button = button('Copy resource ID', self.copy_id)
+        side.addWidget(self.copy_id_button, alignment=Qt.AlignLeft)
+        self.details_bar = QueryBar()
+        side.addWidget(self.details_bar)
+        self.details_text = label()
+        side.addWidget(self.details_text)
+        side.addWidget(label('Scope', True))
+        side.addWidget(label('Selected objects only'))
+        side.addStretch()
+        self.clear_button = button('Remove object', self.remove_object)
+        side.addWidget(self.clear_button)
+        split.addWidget(selected)
+        split.setSizes([950, 400])
+        layout.addWidget(split, 1)
+        self.inventory_reason = label()
+        layout.addWidget(self.inventory_reason)
+        self.fields_button = button('Metrics and Properties · 1 object', lambda: self.navigate(1))
+        layout.addWidget(self.fields_button, alignment=Qt.AlignRight)
+        self.pages.addWidget(page)
+
+    def load_filters(self):
+        self.load_resource_kinds()
+        self.load_adapter_instances()
+
+    def load_resource_kinds(self):
+        if not self.session or not self.session.is_open():
+            return
+        inv = Inventory(self.session.client)
+        def done(kinds):
+            selected = self.kind_filter.currentData()
+            self.kinds = kinds
+            self.kind_filter.clear()
+            self.kind_filter.addItem('All resource kinds', '')
+            for key, name in sorted(kinds.items()):
+                self.kind_filter.addItem(name, key)
+            self.kind_filter.setCurrentIndex(max(0, self.kind_filter.findData(selected)))
+        self.start_job('kind_filters', self.filter_bar, 'Resource kind query',
+                       lambda stop, update: inv.resource_kinds(stop), done, self.load_resource_kinds)
+
+    def load_adapter_instances(self):
+        if not self.session or not self.session.is_open():
+            return
+        client = self.session.client
+        def done(sources):
+            selected = self.source_filter.currentData()
+            self.sources = sources
+            self.source_filter.clear()
+            self.source_filter.addItem('All adapter instances', '')
+            for key, name in sources.items():
+                self.source_filter.addItem(name, key)
+            self.source_filter.setCurrentIndex(max(0, self.source_filter.findData(selected)))
+        self.start_job('source_filters', self.source_filter_bar, 'Adapter instance query',
+                       lambda stop, update: client.list_adapter_instances(), done, self.load_adapter_instances)
+
+    def search(self):
+        if not self.session or not self.session.is_open():
+            return
+        inv = Inventory(self.session.client)
+        query, source, kind = self.search_edit.text().strip(), self.source_filter.currentData(), self.kind_filter.currentData()
+        sources = dict(self.sources)
+        def work(stop, update):
+            rows = inv.search(query, source, kind, stop)
+            try:
+                return rows, inv.paths(rows, sources, stop)
+            except OpsClientError as exc:
+                if isinstance(exc, SessionExpiredError):
+                    raise
+                return rows, None
+        def done(value):
+            rows, paths = value
+            self.clear_forbidden()
+            self.search_rows = rows
+            names = Counter(object_name(o) for o in rows)
+            fill_table(self.objects_table, [[object_name(o) + (' · Duplicate name' if names[object_name(o)] > 1 else ''),
+                self.kinds.get(o['resourceKey']['resourceKindKey'], o['resourceKey']['resourceKindKey']),
+                (paths or {}).get(o['identifier']) or (self.sources.get(o.get('adapterInstanceId'), o.get('adapterInstanceId', 'Unknown'))
+                    if names[object_name(o)] == 1 or paths is not None else 'Path query failed'),
+                o['identifier']] for o in rows])
+            # A new result at the same row must still be selectable by a click.
+            self.objects_table.blockSignals(True)
+            self.objects_table.clearSelection()
+            self.objects_table.setCurrentCell(-1, -1)
+            self.objects_table.blockSignals(False)
+            self.object_count.setText(count(len(rows), 'object') if rows else 'No objects match.')
+        self.start_job('search', self.search_bar, 'Inventory query · ' + (query or 'all objects'),
+                       work, done, self.search)
+
+    def select_object(self):
+        row = self.objects_table.currentRow()
+        if row < 0 or row >= len(self.search_rows):
+            return
+        obj = self.search_rows[row]
+        if self.selected and self.selected['identifier'] == obj['identifier']:
+            return
+        self.clear_selection()
+        self.selected = obj
+        rk = obj['resourceKey']
+        self.selected_text.setText(f'1 object\n\n{object_name(obj)}\n{self.kinds.get(rk["resourceKindKey"], rk["resourceKindKey"])}\n'
+            f'{self.sources.get(obj.get("adapterInstanceId"), obj.get("adapterInstanceId", "Unknown"))}\n\nResource ID\n{obj["identifier"]}\n\n'
+            'Collection status\n' + ', '.join(s.get('dataState', 'Unknown') for s in obj.get('resourceStatusStates', [])))
+        self.fields_title.setText(object_name(obj) + ' · ' + self.kinds.get(rk['resourceKindKey'], rk['resourceKindKey']))
+        self.load_details()
+        self.refresh_controls()
+
+    def copy_id(self):
+        if self.selected:
+            QApplication.clipboard().setText(self.selected['identifier'])
+
+    def load_details(self):
+        if not self.selected:
+            return
+        if 'details' in self.jobs:
+            QTimer.singleShot(100, self.load_details)
+            return
+        generation, obj = self.generation, self.selected
+        inv = Inventory(self.session.client)
+        def done(data):
+            if generation != self.generation:
+                return
+            self.details_text.setText('Parents\n' + (', '.join(object_name(o) for o in data['PARENT']) or 'None') +
+                                      f'\n\nChildren\n{len(data["CHILD"])}')
+        self.start_job('details', self.details_bar, 'Relationship query · ' + object_name(obj),
+                       lambda stop, update: inv.details(obj, stop), done, self.load_details)
+
+    def remove_object(self):
+        self.objects_table.blockSignals(True)
+        self.objects_table.clearSelection()
+        self.objects_table.setCurrentCell(-1, -1)
+        self.objects_table.blockSignals(False)
+        self.clear_selection()
+
+    def clear_selection(self):
+        self.generation += 1
+        self.preview_generation += 1
+        for key in ('details', 'fields', 'preview'):
+            if key in self.jobs:
+                self.jobs[key].cancel()
+        self.selected = None
+        self.metrics, self.props = [], []
+        self.picked_metrics.clear()
+        self.picked_props.clear()
+        self.selected_text.setText('0 objects')
+        self.details_text.clear()
+        self.fields_title.setText('Metrics and Properties')
+        self.properties_bar.finish()
+        self.preview_title.setText('Select a row.')
+        self.preview_value.clear()
+        self.preview_table.setRowCount(0)
+        self.metric_table.setRowCount(0)
+        self.property_table.setRowCount(0)
+        self.refresh_controls()
+
+    def _build_fields(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        self.fields_title = label('Metrics and Properties', True)
+        layout.addWidget(self.fields_title)
+        self.fields_bar = QueryBar()
+        layout.addWidget(self.fields_bar)
+        self.properties_bar = QueryBar()
+        layout.addWidget(self.properties_bar)
+        split = QSplitter()
+        fields, main = pane('Metrics and Properties')
+        filter_row = QHBoxLayout()
+        self.field_search = QLineEdit()
+        self.field_search.setPlaceholderText('Metric, stat key, property or property key')
+        self.field_search.textChanged.connect(self.filter_fields)
+        filter_row.addWidget(self.field_search, 1)
+        self.fields_refresh = button('Read fields', self.load_fields)
+        filter_row.addWidget(self.fields_refresh)
+        main.addLayout(filter_row)
+        self.field_tabs = QTabWidget()
+        self.metric_table = table(['', 'Metric', 'Stat key', 'Unit', 'Instances', 'Latest'])
+        self.property_table = table(['', 'Property', 'Property key', 'Value'])
+        self.field_tabs.addTab(self.metric_table, 'Metrics')
+        self.field_tabs.addTab(self.property_table, 'Properties')
+        self.metric_table.itemChanged.connect(lambda item: self.pick_field(item, True))
+        self.property_table.itemChanged.connect(lambda item: self.pick_field(item, False))
+        self.metric_table.itemSelectionChanged.connect(self.focus_metric)
+        self.property_table.itemSelectionChanged.connect(self.focus_property)
+        self.field_tabs.currentChanged.connect(self.focus_field)
+        main.addWidget(self.field_tabs, 1)
+        split.addWidget(fields)
+        side = QWidget()
+        side_layout = QVBoxLayout(side)
+        selected, basket = pane('Selected')
+        self.basket = label('0 metrics · 0 properties')
+        selected.setMinimumHeight(220)
+        basket.addWidget(self.basket)
+        self.basket_keys = label()
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(self.basket_keys)
+        basket.addWidget(scroll)
+        side_layout.addWidget(selected, 2)
+        preview, prev = pane('Preview')
+        prev.setAlignment(Qt.AlignTop)
+        self.preview_title = label('Select a row.')
+        prev.addWidget(self.preview_title)
+        self.instance_combo = QComboBox()
+        self.instance_combo.currentTextChanged.connect(self.invalidate_preview)
+        prev.addWidget(self.instance_combo)
+        self.preview_button = button('Preview last 6 hours', self.preview)
+        prev.addWidget(self.preview_button)
+        self.preview_reason = label()
+        prev.addWidget(self.preview_reason)
+        self.preview_bar = QueryBar()
+        prev.addWidget(self.preview_bar)
+        self.preview_value = label()
+        prev.addWidget(self.preview_value)
+        self.sparkline = Sparkline()
+        prev.addWidget(self.sparkline)
+        self.preview_table = table(['Timestamp (UTC)', 'Value'])
+        prev.addWidget(self.preview_table, 1)
+        side_layout.addWidget(preview, 3)
+        split.addWidget(side)
+        split.setSizes([900, 460])
+        layout.addWidget(split, 1)
+        self.fields_reason = label()
+        layout.addWidget(self.fields_reason)
+        self.plan_button = button('Export plan', lambda: self.navigate(2))
+        layout.addWidget(self.plan_button, alignment=Qt.AlignRight)
+        self.pages.addWidget(page)
+
+    def load_fields(self):
+        if not self.selected or not self.session or not self.session.is_open():
+            return
+        generation, obj = self.generation, self.selected
+        inv = Inventory(self.session.client)
+        def done(data):
+            if generation != self.generation:
+                return
+            self.metrics, self.props, property_error = data
+            self.properties_bar.finish(
+                f'Property query · {object_name(obj)}: {property_error}' if property_error else '',
+                self.load_fields if property_error else None)
+            self.picked_metrics.intersection_update(m['key'] for m in self.metrics)
+            self.picked_props.intersection_update(p['key'] for p in self.props)
+            metric_rows = []
+            for m in self.metrics:
+                latest = [v[-1]['data'] for v in m['latest'].values() if v]
+                metric_rows.append(['', m['name'], m['key'], m['unit'], len(m['instances']) or '',
+                                    display(latest[0]) if len(m['keys']) == 1 and latest else 'No data · 6 h' if not latest else 'Multiple instances'])
+            fill_table(self.metric_table, metric_rows)
+            fill_table(self.property_table, [['', p['name'] + (' · sensitive' if any(part in p['key'].lower() for part in ('hostname', 'ipaddress')) else ''), p['key'], display(p['value'])] for p in self.props])
+            for widget, fields, picked in [(self.metric_table, self.metrics, self.picked_metrics),
+                                           (self.property_table, self.props, self.picked_props)]:
+                widget.blockSignals(True)
+                for row, field in enumerate(fields):
+                    item = widget.item(row, 0)
+                    item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+                    item.setCheckState(Qt.Checked if field['key'] in picked else Qt.Unchecked)
+                widget.blockSignals(False)
+            self.filter_fields()
+            self.refresh_controls()
+        self.start_job('fields', self.fields_bar, 'Field query · ' + object_name(obj),
+                       lambda stop, update: inv.fields(obj, stop), done, self.load_fields)
+
+    def filter_fields(self):
+        query = self.field_search.text().casefold()
+        for widget, fields in [(self.metric_table, self.metrics), (self.property_table, self.props)]:
+            for i, field in enumerate(fields):
+                widget.setRowHidden(i, query not in (field['name'] + ' ' + field['key']).casefold())
+
+    def pick_field(self, item, metric):
+        if item.column() != 0:
+            return
+        fields, picked = (self.metrics, self.picked_metrics) if metric else (self.props, self.picked_props)
+        key = fields[item.row()]['key']
+        if item.checkState() == Qt.Checked:
+            picked.add(key)
+        else:
+            picked.discard(key)
+        self.refresh_controls()
+
+    def focus_field(self):
+        self.focus_metric() if self.field_tabs.currentIndex() == 0 else self.focus_property()
+
+    def invalidate_preview(self):
+        self.preview_generation += 1
+        if hasattr(self, 'preview_table'):
+            self.preview_table.setRowCount(0)
+            self.preview_value.clear()
+            self.sparkline.set_points([])
+
+    def focus_metric(self):
+        self.preview_generation += 1
+        self.sparkline.set_points([])
+        row = self.metric_table.currentRow()
+        self.instance_combo.clear()
+        self.preview_value.clear()
+        self.preview_table.setRowCount(0)
+        if 0 <= row < len(self.metrics):
+            m = self.metrics[row]
+            self.preview_title.setText(m['name'] + '\n' + m['key'])
+            self.instance_combo.addItems(m['keys'])
+        self.refresh_controls()
+
+    def focus_property(self):
+        self.preview_generation += 1
+        row = self.property_table.currentRow()
+        self.preview_table.setRowCount(0)
+        if 0 <= row < len(self.props):
+            p = self.props[row]
+            self.preview_title.setText(p['name'] + '\n' + p['key'])
+            self.preview_value.setText('Value\n' + display(p['value']) + '\n\nTimestamp (UTC)\n' +
+                                     (format_timestamp(p['timestamp']) if p['timestamp'] is not None else 'Not returned'))
+        self.refresh_controls()
+
+    def preview(self):
+        if not self.selected or not self.instance_combo.currentText():
+            return
+        obj, key = self.selected, self.instance_combo.currentText()
+        generation, end = self.preview_generation, int(self.clock() * 1000)
+        inv = Inventory(self.session.client)
+        def done(stats):
+            if generation != self.preview_generation:
+                return
+            rows = list(metric_samples(stats, end - 21600000, end))
+            self.sparkline.set_points([(t, v) for t, v, _, _ in rows])
+            fill_table(self.preview_table, [(format_timestamp(t), display(value)) for t, value, _, _ in rows])
+            self.preview_value.setText(f'Last 6 h · {len(rows)} samples · UTC' if rows else 'No data · 6 h')
+        self.start_job('preview', self.preview_bar, 'History query · ' + object_name(obj) + ' · ' + key,
+                       lambda stop, update: inv.preview(obj, key, end, stop), done, self.preview)
+
+    def _build_export(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        self.export_stack = QStackedWidget()
+        layout.addWidget(self.export_stack, 1)
+        plan_page = QWidget()
+        plan = QHBoxLayout(plan_page)
+        scope, scope_layout = pane('Scope')
+        self.scope_text = label()
+        scope_layout.addWidget(self.scope_text)
+        self.plan_keys = label()
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(self.plan_keys)
+        scope_layout.addWidget(scroll, 1)
+        plan.addWidget(scope, 1)
+        when, when_layout = pane('Time range and rollup')
+        self.export_metrics = QCheckBox('Metrics · time series')
+        self.export_props = QCheckBox('Properties · current values')
+        self.export_metrics.setChecked(True)
+        self.export_props.setChecked(True)
+        when_layout.addWidget(self.export_metrics)
+        when_layout.addWidget(self.export_props)
+        self.range_combo = QComboBox()
+        self.range_combo.addItems(['Last 24 hours', 'Last 7 days', 'Last 30 days', 'Custom'])
+        when_layout.addWidget(self.range_combo)
+        form = QFormLayout()
+        self.from_edit, self.to_edit = QDateTimeEdit(), QDateTimeEdit()
+        for widget in (self.from_edit, self.to_edit):
+            widget.setTimeSpec(Qt.UTC)
+            widget.setDisplayFormat('yyyy-MM-dd HH:mm:ss')
+            widget.setCalendarPopup(True)
+        form.addRow('From (UTC)', self.from_edit)
+        form.addRow('To (exclusive, UTC)', self.to_edit)
+        self.local_range = label()
+        form.addRow(self.local_range)
+        self.rollup_combo = QComboBox()
+        self.rollup_combo.addItems(['NONE', 'AVG', 'MIN', 'MAX', 'SUM', 'LATEST', 'COUNT'])
+        self.interval_combo = QComboBox()
+        for value, name in [(300, '5 minutes'), (900, '15 minutes'), (3600, '1 hour'), (86400, '1 day')]:
+            self.interval_combo.addItem(name, value)
+        form.addRow('Rollup type', self.rollup_combo)
+        form.addRow('Interval', self.interval_combo)
+        when_layout.addLayout(form)
+        self.range_reason = label()
+        when_layout.addWidget(self.range_reason)
+        when_layout.addWidget(label('NONE: samples at the stored interval.'))
+        when_layout.addStretch()
+        plan.addWidget(when, 1)
+        estimate, est = pane('Estimate')
+        self.estimate_text = label()
+        est.addWidget(self.estimate_text)
+        est.addWidget(label('Names and resource IDs\nOriginal'))
+        est.addWidget(label('Output', True))
+        self.output_edit = QLineEdit(str(Path.home() / 'Documents' / 'Operations exports'))
+        est.addWidget(self.output_edit)
+        est.addWidget(button('Choose folder…', self.choose_folder))
+        self.stem_edit = QLineEdit('export')
+        est.addWidget(self.stem_edit)
+        self.include_objects = QCheckBox('Include objects.csv')
+        self.include_objects.setChecked(True)
+        self.manifest_check = QCheckBox('Include manifest.json')
+        est.addWidget(self.include_objects)
+        est.addWidget(self.manifest_check)
+        self.output_files = label()
+        est.addWidget(self.output_files)
+        est.addStretch()
+        plan.addWidget(estimate, 1)
+        self.export_stack.addWidget(plan_page)
+        result_page = QWidget()
+        results = QVBoxLayout(result_page)
+        self.result_title = label('Export', True)
+        results.addWidget(self.result_title)
+        self.progress = QProgressBar()
+        results.addWidget(self.progress)
+        self.export_bar = QueryBar()
+        results.addWidget(self.export_bar)
+        self.result_table = table(['Object', 'Stat key or property key', 'Requested', 'Returned', 'Result', 'Interval (s)', 'Range (UTC)'])
+        results.addWidget(self.result_table, 1)
+        self.output_result = label()
+        results.addWidget(self.output_result)
+        actions = QHBoxLayout()
+        self.show_folder_button = button('Show in folder', self.show_folder)
+        actions.addWidget(self.show_folder_button)
+        self.back_plan_button = button('Export plan', self.back_to_plan)
+        actions.addWidget(self.back_plan_button)
+        actions.addStretch()
+        results.addLayout(actions)
+        self.export_stack.addWidget(result_page)
+        self.export_reason = label()
+        layout.addWidget(self.export_reason)
+        self.export_button = button('Export', self.export)
+        layout.addWidget(self.export_button, alignment=Qt.AlignRight)
+        self.pages.addWidget(page)
+        self.range_combo.currentIndexChanged.connect(self.set_range)
+        for widget in (self.from_edit, self.to_edit):
+            widget.dateTimeChanged.connect(self.update_plan)
+        for widget in (self.rollup_combo, self.interval_combo):
+            widget.currentIndexChanged.connect(self.update_plan)
+        for widget in (self.export_metrics, self.export_props, self.include_objects, self.manifest_check):
+            widget.toggled.connect(self.update_plan)
+        for widget in (self.output_edit, self.stem_edit):
+            widget.textChanged.connect(self.update_plan)
+        self.set_range()
+
+    def choose_folder(self):
+        folder = QFileDialog.getExistingDirectory(self, 'Export folder', self.output_edit.text())
+        if folder:
+            self.output_edit.setText(folder)
+
+    def set_range(self):
+        index = self.range_combo.currentIndex()
+        if index < 3:
+            end = int(self.clock()) * 1000
+            self.from_edit.blockSignals(True)
+            self.to_edit.blockSignals(True)
+            self.from_edit.setDateTime(QDateTime.fromMSecsSinceEpoch(end - [1, 7, 30][index] * 86400000, Qt.UTC))
+            self.to_edit.setDateTime(QDateTime.fromMSecsSinceEpoch(end, Qt.UTC))
+            self.from_edit.blockSignals(False)
+            self.to_edit.blockSignals(False)
+        self.update_plan()
+
+    def selected_fields(self):
+        metrics = [m for m in self.metrics if m['key'] in self.picked_metrics and self.export_metrics.isChecked()]
+        props = [p for p in self.props if p['key'] in self.picked_props and self.export_props.isChecked()]
+        return metrics, props
+
+    def update_plan(self):
+        if not hasattr(self, 'export_button'):
+            return
+        metrics, props = self.selected_fields()
+        series = sum(len(m['keys']) for m in metrics)
+        begin, end = self.from_edit.dateTime().toMSecsSinceEpoch(), self.to_edit.dateTime().toMSecsSinceEpoch()
+        rollup = self.rollup_combo.currentText()
+        custom = self.range_combo.currentIndex() == 3
+        self.from_edit.setEnabled(bool(metrics) and custom)
+        self.to_edit.setEnabled(bool(metrics) and custom)
+        self.range_combo.setEnabled(bool(metrics))
+        self.rollup_combo.setEnabled(bool(metrics))
+        self.interval_combo.setEnabled(bool(metrics) and rollup != 'NONE')
+        self.interval_combo.setItemText(0, 'Collection interval' if rollup == 'NONE' else '5 minutes')
+        if rollup == 'NONE':
+            self.interval_combo.blockSignals(True)
+            self.interval_combo.setCurrentIndex(0)
+            self.interval_combo.blockSignals(False)
+        self.range_reason.setText('Properties use current values; no history query.' if not metrics else
+            ('Custom enables From and To. ' if not custom else '') + ('NONE uses the stored interval.' if rollup == 'NONE' else ''))
+        self.local_range.setText('Local: ' + datetime.fromtimestamp(begin/1000).astimezone().strftime('%b %d %H:%M %Z') +
+                                ' to ' + datetime.fromtimestamp(end/1000).astimezone().strftime('%b %d %H:%M %Z'))
+        if self.selected:
+            self.scope_text.setText('Objects · 1\n\n' + object_name(self.selected) + '\nSelected objects only\n\n'
+                f'{count(len(metrics), "metric")} · {count(len(props), "property", "properties")} · {series} series')
+        else:
+            self.scope_text.setText('0 objects')
+        self.plan_keys.setText('\n\n'.join(m['name'] + '\n' + m['key'] for m in metrics + props))
+        interval = self.interval_combo.currentData() if rollup != 'NONE' else None
+        span = max(0, end - begin)
+        if interval:
+            estimate = f'~{math.ceil(span / (interval * 1000)) * series:,}'
+        else:
+            spacings = []
+            for metric in metrics:
+                for key in metric['keys']:
+                    samples = metric['latest'].get(key, [])
+                    spacing = samples[-1]['timestamp'] - samples[-2]['timestamp'] if len(samples) >= 2 else 0
+                    if spacing > 0:
+                        spacings.append(spacing)
+            estimate = (f'~{sum(math.ceil(span / spacing) for spacing in spacings):,} · latest sample intervals'
+                        if len(spacings) == series and series else 'Unknown · stored interval')
+        client = self.session.client if self.session and self.session.client else None
+        requests = series + len(props)
+        timed = client.timed_seconds / client.timed_calls * requests if client and client.timed_calls and requests else None
+        self.estimate_text.setText(f'Objects  {int(self.selected is not None)}\n\nMetric series  {series}\n\nSamples, estimate  {estimate if series else "0"}\n\nProperty values  {len(props)}\n\nDuration  {duration(timed) if timed is not None else "Unknown"}')
+        files = (['metrics.csv'] if metrics else []) + (['properties.csv'] if props else [])
+        if self.include_objects.isChecked():
+            files.append('objects.csv')
+        simple = files == ['metrics.csv'] and not self.manifest_check.isChecked()
+        if not simple:
+            files += ['coverage.csv', 'README.txt'] + (['manifest.json'] if self.manifest_check.isChecked() else [])
+        self.output_files.setText(('metrics.csv' if simple else self.stem_edit.text() + '.zip') + '\n\n' + '\n'.join(files))
+        reason = ''
+        if not self.selected:
+            reason = 'Select one object.'
+        elif not (metrics or props):
+            reason = 'Select at least one metric or property.'
+        elif metrics and begin >= end:
+            reason = 'From must be before To.'
+        elif not self.output_edit.text().strip():
+            reason = 'Choose an export folder.'
+        elif not self.stem_edit.text().strip():
+            reason = 'An export name is required.'
+        elif 'export' in self.jobs:
+            reason = 'Export running. Cancel export to keep the returned data.'
+        elif not self.session or not self.session.is_open():
+            reason = 'Log in to export.'
+        self.export_reason.setText(reason)
+        self.export_button.setEnabled(not reason)
+        self.export_button.setText(f'Export {series} series, {len(props)} property ' + ('value' if len(props) == 1 else 'values'))
+        self.export_button.setVisible(self.export_stack.currentIndex() == 0)
+
+    def export(self):
+        self.set_range()
+        metrics, props = self.selected_fields()
+        obj = deepcopy(self.selected)
+        rk = obj['resourceKey']['resourceKindKey']
+        plan = ExportPlan(obj, tuple(deepcopy(metrics)), tuple(deepcopy(props)),
+            self.from_edit.dateTime().toMSecsSinceEpoch(), self.to_edit.dateTime().toMSecsSinceEpoch(),
+            self.rollup_combo.currentText(), self.interval_combo.currentData() if self.rollup_combo.currentText() != 'NONE' else None,
+            self.output_edit.text().strip(), self.stem_edit.text().strip(),
+            self.sources.get(obj.get('adapterInstanceId'), ''), self.kinds.get(rk, rk),
+            self.manifest_check.isChecked(), self.include_objects.isChecked())
+        self._run_export(plan)
+
+    def retry_export(self, plan, server):
+        if not self.session or not self.session.is_open() or self.session.client.server != server:
+            self.export_bar.finish('Log in to ' + server + ' to retry this export.',
+                                   lambda: self.retry_export(plan, server))
+            return
+        number = 1
+        while True:
+            stem = plan.stem + f'-retry-{number}'
+            if not any(Path(plan.directory).glob(stem + '*')):
+                break
+            number += 1
+        # Retry the reviewed snapshot, preserving the earlier partial output.
+        self._run_export(replace(plan, stem=stem))
+
+    def _run_export(self, plan):
+        obj = plan.obj
+        client = self.session.client
+        self.result = None
+        self.result_table.setRowCount(0)
+        self.result_title.setText('Export running · ' + object_name(obj))
+        self.output_result.setText(str(Path(plan.directory) / (plan.stem + '.incomplete')))
+        self.export_stack.setCurrentIndex(1)
+        self.progress.setValue(0)
+        def failed(cancelled):
+            self.result_title.setText('Export cancelled' if cancelled else 'Export failed')
+            self.output_result.clear()
+        def done(value):
+            result, details = value
+            self.result = result
+            stopped = ' · session expired' if any(d.get('expired') for d in details) else ''
+            self.result_title.setText({'COMPLETE': 'Export complete', 'PARTIAL': 'Export partial' + stopped,
+                                       'CANCELLED': 'Export cancelled · partial' + stopped}[result.status])
+            fill_table(self.result_table, [[object_name(obj), d['field_key'], '1 series' if d['field_type'] == 'metric' else '1 value',
+                str(d.get('samples', 1 if d['outcome'] in ('returned', 'empty') else 0)),
+                d['reason'] or d['outcome'], d.get('actual_interval_seconds', ''),
+                (format_timestamp(d['first_timestamp']) + ' to ' + format_timestamp(d['last_timestamp'])) if d.get('first_timestamp') is not None else ''] for d in details])
+            self.output_result.setText(result.path + '\n\n' + '\n'.join(f'{name} · {count(info["rows"], "row")}' for name, info in result.files.items()))
+            if result.status != 'COMPLETE':
+                self.export_bar.finish('Partial output saved.', lambda: self.retry_export(plan, client.server))
+            self.check_session()
+        worker = self.start_job('export', self.export_bar, 'Export · ' + object_name(obj),
+            lambda stop, update: export_object(client, plan, stop, lambda a, b, key: update((a, b, key))),
+            done, self.back_to_plan, keep_cancelled=True, on_fail=failed)
+        if worker:
+            worker.update.connect(lambda v: self.progress.setValue(round(100*v[0]/v[1])))
+            self.export_bar.cancel.setText('Cancel export · keep returned data')
+        self.update_plan()
+
+    def back_to_plan(self):
+        self.export_stack.setCurrentIndex(0)
+        self.update_plan()
+
+    def show_folder(self):
+        if self.result:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(self.result.path).parent)))
+
+    def navigate(self, index):
+        if not self.session:
+            return
+        if index == 1 and not self.selected:
+            return
+        self.pages.setCurrentIndex(index + 1)
+        if index == 1 and not self.metrics and not self.props:
+            self.load_fields()
+        if index == 2:
+            self.set_range()
+        for i, btn in enumerate(self.nav):
+            btn.setChecked(i == index)
+
+    def refresh_controls(self):
+        if not hasattr(self, 'export_button'):
+            return
+        connected = self.session is not None and self.session.state == 'open'
+        ready = connected and not self._logout_pending
+        self.nav[0].setEnabled(self.session is not None)
+        self.nav[1].setEnabled(self.selected is not None)
+        self.nav[2].setEnabled(self.selected is not None)
+        self.session_button.setEnabled(self.session is not None)
+        self.search_button.setEnabled(ready and 'search' not in self.jobs)
+        self.fields_button.setEnabled(self.selected is not None)
+        self.clear_button.setEnabled(self.selected is not None)
+        self.copy_id_button.setEnabled(self.selected is not None)
+        self.fields_refresh.setEnabled(ready and self.selected is not None and 'fields' not in self.jobs)
+        self.sources_button.setEnabled(bool(self.server_edit.text().strip()) and not any(k in self.jobs for k in ('sources', 'login', 'certificate')))
+        login_reason = ('Log in running.' if 'login' in self.jobs else
+            'Authentication source query running.' if 'sources' in self.jobs else
+            'FQDN or IP required.' if not self.server_edit.text().strip() else
+            'Read authentication sources.' if not self.source_combo.count() else
+            'FQDN, user name and password required.' if not all((self.server_edit.text().strip(), self.user_edit.text(), self.password_edit.text())) else '')
+        self.login_reason.setText(login_reason)
+        self.login_button.setEnabled(not login_reason)
+        self.server_edit.setEnabled('login' not in self.jobs and self.session is None)
+        self.ca_edit.setEnabled('login' not in self.jobs and self.session is None)
+        self.inventory_reason.setText('Select one object.' if self.selected is None else 'One object per export.')
+        selected_count = len(self.picked_metrics) + len(self.picked_props)
+        self.plan_button.setEnabled(selected_count > 0)
+        self.fields_reason.setText('Select at least one metric or property.' if not selected_count else '')
+        self.basket.setText(count(len(self.picked_metrics), 'metric') + ' · ' + count(len(self.picked_props), 'property', 'properties'))
+        self.basket_keys.setText('\n\n'.join(m['name'] + '\n' + m['key'] for m in self.metrics + self.props
+            if m['key'] in (self.picked_metrics if m in self.metrics else self.picked_props)))
+        is_metric = self.field_tabs.currentIndex() == 0
+        self.instance_combo.setVisible(is_metric)
+        self.preview_button.setVisible(is_metric)
+        self.preview_table.setVisible(is_metric)
+        self.sparkline.setVisible(is_metric)
+        reason = ('History query running.' if 'preview' in self.jobs else 'Log in to read history.' if not ready else
+                  'Select a metric row.' if not self.instance_combo.count() else '')
+        self.preview_button.setEnabled(not reason)
+        self.preview_reason.setText(reason if is_metric else '')
+        self.show_folder_button.setEnabled(self.result is not None)
+        self.back_plan_button.setEnabled('export' not in self.jobs)
+        if connected and self.session.info:
+            info = self.session.info
+            who = f'{info.username} · {urlsplit(info.server).netloc}'
+            self.session_button.setText(f'403 Forbidden · {who}' if self.forbidden else
+                f'Connected · {who} · VCF Operations {info.version} · {info.role}')
+        warn = bool(self.forbidden) or (self.session is not None and self.session.state == 'expired')
+        if self.session_button.property('status') != ('warn' if warn else ''):
+            self.session_button.setProperty('status', 'warn' if warn else '')
+            self.session_button.style().unpolish(self.session_button)
+            self.session_button.style().polish(self.session_button)
+        self.update_plan()
+
+    def check_session(self):
+        if self.session and not self._logout_pending and not self.session.is_open():
+            self.clear_forbidden()
+            self.session_button.setText('Session expired · ' + self.session.server)
+            self.session_note.show()
+            self.session_note.setText('Session expired. Log in to continue. Selection and returned data are kept.')
+            self.refresh_controls()
+
+    def show_session(self):
+        if not self.session:
+            return
+        if self.session.state == 'expired':
+            self.pages.setCurrentIndex(0)
+            self.refresh_controls()
+            return
+        info = self.session.info
+        dialog = QDialog(self)
+        dialog.setWindowTitle('Connected')
+        layout = QVBoxLayout(dialog)
+        form = QFormLayout()
+        for name, value in [('User name', info.username), ('Server', info.server), ('Authentication source', info.auth_source),
+                            ('Version', 'VCF Operations ' + info.version), ('Build', info.build or 'Not returned'),
+                            ('Role', info.role), ('Roles', ', '.join(info.roles)), ('Certificate validation', info.trust),
+                            ('Token acquired', format_timestamp(int(info.acquired_at*1000))),
+                            ('Token expires', format_timestamp(int(info.expires_at*1000)) if info.expires_at else 'Not returned')]:
+            form.addRow(name, label(value))
+        layout.addLayout(form)
+        layout.addWidget(button('Log out', lambda: (dialog.accept(), self.logout())))
+        layout.addWidget(button('Close', dialog.accept))
+        dialog.resize(650, 480)
+        dialog.exec()
+
+    def logout(self):
+        self._logout_pending = True
+        for worker in self.jobs.values():
+            worker.cancel()
+        self.session_note.show()
+        self.session_note.setText('Logging out. Waiting for current requests to finish.')
+        self.refresh_controls()
+        if not self.jobs:
+            self._finish_logout()
+
+    def _finish_logout(self):
+        self._logout_pending = False
+        session, self.session = self.session, None
+        self.trusted_certificate = None
+        self.password_edit.clear()
+        self.clear_forbidden()
+        self.clear_selection()
+        self.search_rows = []
+        self.kinds, self.sources = {}, {}
+        for widget, text in ((self.kind_filter, 'All resource kinds'),
+                             (self.source_filter, 'All adapter instances')):
+            widget.clear()
+            widget.addItem(text, '')
+        for bar in (self.filter_bar, self.source_filter_bar, self.properties_bar):
+            bar.finish()
+        self.objects_table.setRowCount(0)
+        self.pages.setCurrentIndex(0)
+        self.session_button.setText('Not connected')
+        self.session_note.setText('Log in to read inventory.')
+        if session:
+            self.start_job('logout', self.login_bar, 'Log out', lambda stop, update: session.logout(),
+                           lambda confirmed: self.login_bar.finish('' if confirmed else 'Logged out locally. Token release was not confirmed.'))
+        if self._close_pending:
+            QTimer.singleShot(100, self.close)
+        self.refresh_controls()
+
+    def settings(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle('Settings')
+        layout = QVBoxLayout(dialog)
+        form = QFormLayout()
+        theme = QComboBox()
+        theme.addItems(['light', 'dark'])
+        theme.setCurrentText(self.theme)
+        timeout, retries = QSpinBox(), QSpinBox()
+        timeout.setRange(1, 300)
+        timeout.setValue(self.timeout)
+        retries.setRange(1, 5)
+        retries.setValue(self.retries)
+        form.addRow('Theme', theme)
+        form.addRow('Request timeout (seconds)', timeout)
+        form.addRow('Attempts per request', retries)
+        layout.addLayout(form)
+        layout.addWidget(label('Request settings apply at the next log in.'))
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec():
+            self.theme, self.timeout, self.retries = theme.currentText(), timeout.value(), retries.value()
+            apply_theme(QApplication.instance(), self.theme)
 
     def closeEvent(self, event):
-        if self.task is not None:
-            self.closing = True
-            self.task.stop.set()
-            self.statusBar().showMessage("Closing when the current operation finishes…")
+        if self.jobs or self.session:
+            self._close_pending = True
+            if not self._logout_pending and 'logout' not in self.jobs:
+                self.logout()
+            else:
+                QTimer.singleShot(100, self.close)
             event.ignore()
-        else:
-            event.accept()
+            return
+        event.accept()

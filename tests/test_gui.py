@@ -1,423 +1,480 @@
-"""Native Qt behavior through widgets, background tasks, profiles, and real exporters."""
-import json
-from pathlib import Path
-from threading import Event
-from unittest.mock import Mock, patch
+"""Walk the real Qt controls with invented HTTP data and observe saved files."""
+import zipfile
 
 import pytest
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QPalette
+from PySide6.QtWidgets import QApplication, QPushButton
 
-from ops_metric_harvest.client import OpsClient
+from ops_metric_harvest.gui import main_window as main_window_module
 from ops_metric_harvest.gui.main_window import MainWindow
-from ops_metric_harvest.gui.screens.collection import CollectionPage
-from ops_metric_harvest.gui.screens.connection import ConnectionPage
-from ops_metric_harvest.gui.screens.metrics import MetricsPage
-from ops_metric_harvest.gui.screens.objects import ObjectsPage
-from ops_metric_harvest.gui.theme import apply_theme
-from ops_metric_harvest.gui.workers import make_client
-from ops_metric_harvest.models import CollectionGroup, MetricSet, ObjectSelector, TimeRange
+from ops_metric_harvest.oie_fixtures import EPOCH_MS
+from tests.fixtures.oie_http import serve_fixture
+
+
+def wait_idle(qtbot, window):
+    qtbot.waitUntil(lambda: not window.jobs, timeout=15000)
+
+
+def login(qtbot, window, url):
+    window.server_edit.setText(url)
+    qtbot.mouseClick(window.sources_button, Qt.LeftButton)
+    wait_idle(qtbot, window)
+    assert window.source_combo.count() == 2
+    window.user_edit.setText('harbor-operator')
+    window.password_edit.setText('invented-password')
+    qtbot.mouseClick(window.login_button, Qt.LeftButton)
+    wait_idle(qtbot, window)
+    assert window.session and window.session.state == 'open'
+    assert window.password_edit.text() == ''
+
+
+def select_ledger(qtbot, window):
+    window.search_edit.setText('ledger-db-01')
+    qtbot.mouseClick(window.search_button, Qt.LeftButton)
+    wait_idle(qtbot, window)
+    assert window.objects_table.rowCount() >= 2
+    row = next(i for i, obj in enumerate(window.search_rows) if obj['resourceKey']['resourceKindKey'] == 'VirtualMachine')
+    window.objects_table.selectRow(row)
+    wait_idle(qtbot, window)
+    qtbot.mouseClick(window.fields_button, Qt.LeftButton)
+    wait_idle(qtbot, window)
+    assert window.metrics and window.props
 
 
 @pytest.fixture
 def window(qtbot):
-    client = Mock()
-    client.test_connection.return_value = {"status": "ok"}
-    client.list_auth_sources.return_value = ["AD", "Local"]
-    client.list_resource_kinds.return_value = ["CustomKind", "HostSystem", "VirtualMachine"]
-    client.list_adapter_kinds.return_value = ["VMWARE"]
-    client.get_property_keys.return_value = {}
-    client.resource_page.return_value = {"resources": [{"name": "vm-a", "resourceId": "id-a", "adapterKind": "VMWARE", "resourceKind": "VirtualMachine"}], "page": 0, "total": 1, "has_next": False}
-    client.search_resources.return_value = [{"name": "vm-a", "resourceId": "id-a"}]
-    client.get_stat_keys.return_value = {"cpu|test": {"name": "CPU test", "unit": "%"}}
-    factory = Mock(return_value=client)
-    widget = MainWindow(client_factory=factory)
-    qtbot.addWidget(widget)
-    widget.objects.set_kinds({"adapters": ["VMWARE"], "kinds": ["HostSystem", "VirtualMachine"]})
-    widget.show()
-    return widget
+    win = MainWindow(clock=lambda: EPOCH_MS/1000)
+    win.show()
+    yield win
+    if win.session and win.session.client:
+        win.session.client.retries = 1
+        win.session.client.timeout = 1
+    win.logout()
+    wait_idle(qtbot, win)
+    win.close()
 
 
-def wait_task(qtbot, window):
-    qtbot.waitUntil(lambda: window.task is None, timeout=5000)
+def test_signin_to_property_only_export(qtbot, window, tmp_path):
+    with serve_fixture() as (url, fixture, calls, _):
+        login(qtbot, window, url)
+        select_ledger(qtbot, window)
+        window.field_tabs.setCurrentIndex(1)
+        row = next(i for i, p in enumerate(window.props) if p['key'] == 'summary|guest|fullName')
+        window.property_table.selectRow(row)
+        window.property_table.item(row, 0).setCheckState(Qt.Checked)
+        assert 'Timestamp (UTC)' in window.preview_value.text()
+        qtbot.mouseClick(window.plan_button, Qt.LeftButton)
+        assert 'no history query' in window.range_reason.text()
+        window.output_edit.setText(str(tmp_path))
+        window.stem_edit.setText('property-only')
+        qtbot.mouseClick(window.export_button, Qt.LeftButton)
+        wait_idle(qtbot, window)
+        assert window.result.status == 'COMPLETE'
+        assert fixture.history_calls == 0
+        with zipfile.ZipFile(window.result.path) as archive:
+            assert 'properties.csv' in archive.namelist()
+            assert 'metrics.csv' not in archive.namelist()
+        assert calls.count(('POST', '/auth/token/acquire')) == 1
+        window.logout()
+        wait_idle(qtbot, window)
+        assert ('POST', '/auth/token/release') in calls
 
 
-def test_connection_modes_tls_and_no_secrets(qtbot):
-    page = ConnectionPage()
-    qtbot.addWidget(page)
-    page.show()
-    assert page.password.isVisible()
-    assert not page.token.isVisible()
-    page.password.setText("test-secret")
-    page.auth.setCurrentIndex(1)
-    page.token.setText("test-token")
-    assert page.token.isVisible() and not page.password.isVisible()
-    assert "token" not in page.value() and "password" not in page.value()
-    assert page.value(secrets=True)["token"] == "test-token"
-    page.insecure.setChecked(True)
-    assert page.warning.isVisible()
-    assert not page.ca.isEnabled()
-    assert page.value()["verify_ssl"] is False
-    page.load({"server": "ops.example", "password": "not-loaded", "token": "not-loaded"})
-    assert not page.password.text() and not page.token.text()
-    assert page.value()["verify_ssl"] is True
+def test_preview_then_metric_export(qtbot, window, tmp_path):
+    with serve_fixture() as (url, fixture, _, _):
+        login(qtbot, window, url)
+        select_ledger(qtbot, window)
+        row = next(i for i, m in enumerate(window.metrics) if m['key'] == 'cpu|usage_average')
+        window.metric_table.selectRow(row)
+        qtbot.mouseClick(window.preview_button, Qt.LeftButton)
+        wait_idle(qtbot, window)
+        assert window.preview_table.rowCount() == 72
+        assert fixture.history_calls == 1
+        window.metric_table.item(row, 0).setCheckState(Qt.Checked)
+        qtbot.mouseClick(window.plan_button, Qt.LeftButton)
+        window.output_edit.setText(str(tmp_path))
+        assert 'Samples, estimate  ~288' in window.estimate_text.text()
+        qtbot.mouseClick(window.export_button, Qt.LeftButton)
+        wait_idle(qtbot, window)
+        assert window.result.status == 'COMPLETE'
+        assert window.result.files['metrics.csv']['rows'] == 288
+        window.logout()
+        wait_idle(qtbot, window)
 
 
-def test_connection_test_and_sources(window, qtbot):
-    window.connection.test.click()
-    wait_task(qtbot, window)
-    assert "Connected successfully" in window.connection.status.text()
-    window.connection.server.setText("ops.example")
-    assert window.connection.status.text() == "Status: Not checked"
-    window.connection.sources.click()
-    wait_task(qtbot, window)
-    assert window.connection.source.findText("AD") >= 0
-    assert window.client_factory.call_args.kwargs == {"authenticate": False}
+def test_search_cancel_keeps_navigation_and_selection(qtbot, window):
+    with serve_fixture() as (url, _, _, control):
+        login(qtbot, window, url)
+        select_ledger(qtbot, window)
+        window.navigate(0)
+        before = window.selected['identifier']
+        control['delay'] = .1
+        qtbot.mouseClick(window.search_button, Qt.LeftButton)
+        assert window.nav[1].isEnabled()
+        assert window.fields_button.isEnabled()
+        qtbot.mouseClick(window.search_bar.cancel, Qt.LeftButton)
+        wait_idle(qtbot, window)
+        assert window.selected['identifier'] == before
+        assert window.search_bar.message.text() == 'Query cancelled.'
+        window.logout()
+        wait_idle(qtbot, window)
 
 
-def test_connection_failure_redacts_runtime_secret(window, qtbot):
-    window.connection.password.setText("private-value")
-    window.client_factory.side_effect = ValueError("Rejected private-value")
-    window.connection.test.click()
-    wait_task(qtbot, window)
-    assert window.connection.status.text() == "Error: Rejected [REDACTED]"
-    assert window.connection.test.isEnabled()
+def test_failure_offers_retry_with_object_and_reason(qtbot, window):
+    with serve_fixture() as (url, _, _, control):
+        login(qtbot, window, url)
+        select_ledger(qtbot, window)
+        control['failure'] = ('/resources/stats/query', 503, 'Service Unavailable')
+        window.session.client.retries = 1
+        window.metric_table.selectRow(0)
+        qtbot.mouseClick(window.preview_button, Qt.LeftButton)
+        wait_idle(qtbot, window)
+        assert 'ledger-db-01' in window.preview_bar.message.text()
+        assert 'HTTP 503' in window.preview_bar.message.text()
+        assert window.preview_bar.retry.isVisible()
+        control['failure'] = None
+        qtbot.mouseClick(window.preview_bar.retry, Qt.LeftButton)
+        wait_idle(qtbot, window)
+        assert window.preview_table.rowCount() == 72
+        window.logout()
+        wait_idle(qtbot, window)
 
 
-def test_client_config_auth_and_ca():
-    client_type = Mock()
-    cfg = {"server": "ops.example", "auth_type": "basic", "username": "alice", "password": "secret",
-           "auth_source": "Local", "verify_ssl": True, "ca_bundle": "lab.pem"}
-    client = make_client(cfg, client_type=client_type)
-    assert client_type.call_args.kwargs["ca_bundle"] == "lab.pem"
-    client.login.assert_called_once_with("alice", "secret", None)
-    cfg.update(auth_type="token", token="token-value")
-    make_client(cfg, client_type=client_type)
-    client.set_token.assert_called_once_with("token-value")
-    client.reset_mock()
-    make_client(cfg, authenticate=False, client_type=client_type)
-    client.login.assert_not_called()
-    client.set_token.assert_not_called()
+def test_selection_change_drops_stale_fields(qtbot, window):
+    with serve_fixture() as (url, _, _, control):
+        login(qtbot, window, url)
+        select_ledger(qtbot, window)
+        control['delay'] = .05
+        window.load_fields()
+        window.clear_selection()
+        wait_idle(qtbot, window)
+        assert window.selected is None and not window.metrics and not window.props
+        assert window.metric_table.rowCount() == 0
+        window.logout()
+        wait_idle(qtbot, window)
 
 
-@pytest.mark.parametrize("server", ["", "http://ops.example", "https://user:secret@ops.example", "https://ops.example?password=x"])
-def test_client_rejects_unsafe_or_missing_url(server):
-    with pytest.raises(ValueError):
-        make_client({"server": server}, authenticate=False)
+def test_instance_change_discards_previous_preview(qtbot, window):
+    with serve_fixture() as (url, _, _, control):
+        login(qtbot, window, url)
+        select_ledger(qtbot, window)
+        row = next(i for i, m in enumerate(window.metrics) if m['key'] == 'cpu:*|usage_average')
+        window.metric_table.selectRow(row)
+        control['delay'] = .1
+        qtbot.mouseClick(window.preview_button, Qt.LeftButton)
+        window.instance_combo.setCurrentIndex(1)
+        wait_idle(qtbot, window)
+        assert window.preview_table.rowCount() == 0
+        assert window.preview_value.text() == ''
+        qtbot.mouseClick(window.preview_button, Qt.LeftButton)
+        wait_idle(qtbot, window)
+        assert window.preview_table.rowCount() == 72
+        window.logout()
+        wait_idle(qtbot, window)
 
 
-def test_ca_bundle_is_loaded_before_requests():
-    context = Mock()
-    with patch("truststore.SSLContext", return_value=context):
-        OpsClient("ops.example", ca_bundle="lab.pem")
-    context.load_verify_locations.assert_called_once_with(cafile="lab.pem")
-    context.reset_mock()
-    with patch("ssl.create_default_context", return_value=context):
-        OpsClient("ops.example", ca_bundle="missing.pem", verify=False)
-    context.load_verify_locations.assert_not_called()
+def test_cancel_login_releases_acquired_token(qtbot, window):
+    with serve_fixture(delay=.05) as (url, _, calls, _):
+        window.server_edit.setText(url)
+        qtbot.mouseClick(window.sources_button, Qt.LeftButton)
+        wait_idle(qtbot, window)
+        window.user_edit.setText('harbor-operator')
+        window.password_edit.setText('invented-password')
+        qtbot.mouseClick(window.login_button, Qt.LeftButton)
+        qtbot.waitUntil(lambda: ('GET', '/versions/current') in calls, timeout=5000)
+        qtbot.mouseClick(window.login_bar.cancel, Qt.LeftButton)
+        wait_idle(qtbot, window)
+        assert window.session is None
+        assert ('POST', '/auth/token/release') in calls
 
 
-def test_auth_sources_api():
-    client = OpsClient("ops.example")
-    with patch.object(client, "_request", return_value={"sources": [{"name": "Local"}, {}, {"name": "AD"}]} ) as request:
-        assert client.list_auth_sources() == ["Local", "AD"]
-        request.assert_called_once_with("GET", "/auth/sources")
+def test_partial_export_retry_uses_reviewed_object(qtbot, window, tmp_path):
+    with serve_fixture() as (url, _, _, control):
+        login(qtbot, window, url)
+        select_ledger(qtbot, window)
+        row = next(i for i, m in enumerate(window.metrics) if m['key'] == 'cpu|usage_average')
+        window.metric_table.item(row, 0).setCheckState(Qt.Checked)
+        qtbot.mouseClick(window.plan_button, Qt.LeftButton)
+        window.output_edit.setText(str(tmp_path))
+        window.session.client.retries = 1
+        control['failure'] = ('/resources/stats/query', 503, 'Service Unavailable')
+        qtbot.mouseClick(window.export_button, Qt.LeftButton)
+        wait_idle(qtbot, window)
+        partial = window.result.path
+        assert window.result.status == 'PARTIAL'
+        control['failure'] = None
+        window.clear_selection()
+        qtbot.mouseClick(window.export_bar.retry, Qt.LeftButton)
+        wait_idle(qtbot, window)
+        assert window.result.status == 'COMPLETE'
+        assert window.result.path != partial
+        assert window.result.files['metrics.csv']['rows'] == 288
+        with zipfile.ZipFile(partial) as archive:
+            assert b'PARTIAL' in archive.comment
+        window.logout()
+        wait_idle(qtbot, window)
 
 
-def test_objects_modes_and_embedded_csv(qtbot):
-    page = ObjectsPage()
-    qtbot.addWidget(page)
-    group = CollectionGroup("CSV group", "VirtualMachine", ObjectSelector("VirtualMachine", "imported", csv_content="Name\nvm-a\n"), MetricSet())
-    page.load(group)
-    assert page.value().csv_content == "Name\nvm-a\n"
-    page.csv.edit.setText("/tmp/new.csv")
-    assert page.value().csv_content is None
-    page.dynamic.setChecked(True)
-    page.query.setText("db")
-    assert page.value().selection_mode == "search"
-    assert page.value().search_query == "db"
-    page.clear_selection()
-    assert page.value().resource_ids == []
-    assert page.value().selection_mode == "explicit"
+def pick_cpu(window):
+    row = next(i for i, m in enumerate(window.metrics) if m['key'] == 'cpu|usage_average')
+    window.metric_table.item(row, 0).setCheckState(Qt.Checked)
 
 
-def test_objects_discovery(window, qtbot):
-    window.nav.setCurrentRow(1)
-    window.objects.refresh.click()
-    wait_task(qtbot, window)
-    assert window.objects.kind.findText("CustomKind") >= 0
-    window.objects.dynamic.setChecked(True)
-    window.objects.query.setText("vm")
-    window.objects.preview.click()
-    wait_task(qtbot, window)
-    assert window.objects.matches.item(0, 0).text() == "vm-a"
-    window.client_factory.return_value.resource_page.assert_called_once_with("VirtualMachine", "VMWARE", "vm", 0)
+def test_preset_range_follows_clock_on_plan_open_and_export(qtbot, tmp_path, monkeypatch):
+    now = [EPOCH_MS / 1000]
+    win = MainWindow(clock=lambda: now[0])
+    win.show()
+    plans = []
+    real = main_window_module.export_object
+    monkeypatch.setattr(main_window_module, 'export_object',
+                        lambda client, plan, *args: plans.append(plan) or real(client, plan, *args))
+    with serve_fixture() as (url, _, _, _):
+        login(qtbot, win, url)
+        select_ledger(qtbot, win)
+        pick_cpu(win)
+        win.navigate(2)
+        assert win.to_edit.dateTime().toMSecsSinceEpoch() == EPOCH_MS
+        now[0] += 3 * 3600
+        win.navigate(1)
+        win.navigate(2)
+        assert win.to_edit.dateTime().toMSecsSinceEpoch() == EPOCH_MS + 3 * 3600 * 1000
+        now[0] += 3 * 3600
+        win.output_edit.setText(str(tmp_path))
+        qtbot.mouseClick(win.export_button, Qt.LeftButton)
+        wait_idle(qtbot, win)
+        assert (plans[0].begin, plans[0].end) == (EPOCH_MS + 6 * 3600 * 1000 - 86400000, EPOCH_MS + 6 * 3600 * 1000)
+        win.logout()
+        wait_idle(qtbot, win)
+        win.close()
 
 
-def test_metric_filter_preserves_checked_keys(qtbot):
-    page = MetricsPage()
-    qtbot.addWidget(page)
-    page.load(MetricSet(["cpu|usage"], {"cpu|usage": {"name": "CPU"}}), "VirtualMachine")
-    page.set_catalogue({"cpu|usage": {"name": "CPU"}, "mem|usage": {"name": "Memory"}})
-    page.filter.setText("Memory")
-    assert page.list.item(0).isHidden()
-    assert page.value().stat_keys == ["cpu|usage"]
-    page.list.item(3).setCheckState(Qt.Checked)
-    page.manual.setText("extra|metric, extra|metric")
-    page.add.click()
-    assert page.value().stat_keys == ["cpu|usage", "extra|metric", "mem|usage"]
+def test_403_on_inventory_shows_the_session_state(qtbot, window):
+    with serve_fixture() as (url, _, _, control):
+        control['failure'] = ('/resources', 403, 'Forbidden')
+        login(qtbot, window, url)
+        assert window.forbidden_card.isVisible()
+        assert window.forbidden_banner.text() == 'GET /suite-api/api/resources: 403 Forbidden · harbor-operator (Local Users)'
+        assert window.session_button.text().startswith('403 Forbidden · harbor-operator')
+        assert window.session_button.property('status') == 'warn'
+        assert 'Token and version succeeded' in window.forbidden_details.text()
+        buttons = {b.text(): b for b in window.forbidden_card.findChildren(QPushButton)}
+        assert {'Retry', 'Copy details', 'Log out'} <= set(buttons)
+        buttons['Copy details'].click()
+        assert 'GET /suite-api/api/resources: 403 Forbidden' in QApplication.clipboard().text()
+        assert 'invented-password' not in QApplication.clipboard().text()
+        buttons['Retry'].click()
+        wait_idle(qtbot, window)
+        assert window.forbidden_card.isVisible() and 'HTTP 403' in window.forbidden_bar.message.text()
+        control['failure'] = None
+        buttons['Retry'].click()
+        wait_idle(qtbot, window)
+        assert not window.forbidden_card.isVisible() and window.forbidden is None
+        assert window.session_button.text().startswith('Connected')
+        assert window.session_button.property('status') == ''
+        assert window.pages.currentIndex() == 1 and window.kind_filter.count() > 1
+        control['failure'] = ('/resources', 403, 'Forbidden')
+        qtbot.mouseClick(window.search_button, Qt.LeftButton)
+        wait_idle(qtbot, window)
+        assert window.forbidden_card.isVisible()
+        buttons['Log out'].click()
+        wait_idle(qtbot, window)
+        assert window.session is None and window.forbidden is None and window.login_card.isVisible()
 
 
-def test_metric_catalogue_and_kind_reset(window, qtbot):
-    window.nav.setCurrentRow(2)
-    window.metrics.refresh.click()
-    wait_task(qtbot, window)
-    assert "cpu|test" in window.metrics.catalogue
-    window.objects.kind.setCurrentText("HostSystem")
-    window.objects.commit_scope()
-    assert not window.metrics.value().stat_keys
-    assert window.metrics.kind == "HostSystem"
+def test_duplicate_names_show_adapter_instance_and_path(qtbot, window):
+    with serve_fixture() as (url, _, _, _):
+        login(qtbot, window, url)
+        window.search_edit.setText('ledger-db-01')
+        qtbot.mouseClick(window.search_button, Qt.LeftButton)
+        wait_idle(qtbot, window)
+        assert window.objects_table.horizontalHeaderItem(2).text() == 'Adapter instance › path'
+        cells = [window.objects_table.item(r, 2).text() for r in range(window.objects_table.rowCount())]
+        assert all(' › ' in cell for cell in cells)
+        assert {cell.split(' › ')[0] for cell in cells} == {'vc-harbor-01', 'sa-harbor-01'}
+        window.search_edit.setText('esx-prod')
+        qtbot.mouseClick(window.search_button, Qt.LeftButton)
+        wait_idle(qtbot, window)
+        assert all(' › ' not in window.objects_table.item(r, 2).text() for r in range(window.objects_table.rowCount()))
+        window.logout()
+        wait_idle(qtbot, window)
 
 
-def test_typing_scope_keeps_metrics_until_committed(window, qtbot):
-    window.metrics.select_starters()
-    selected = window.metrics.value().stat_keys
-    assert selected
-    window.objects.adapter.setCurrentText("VMWAR")
-    window.objects.kind.lineEdit().setText("Host")
-    assert window.metrics.value().stat_keys == selected
-    window.objects.adapter.setCurrentText("VMWARE")
-    window.objects.kind.lineEdit().setText("VirtualMachine")
-    window.objects.adapter.lineEdit().editingFinished.emit()
-    assert window.metrics.value().stat_keys == selected
-    window.objects.kind.lineEdit().setText("HostSystem")
-    assert window.metrics.value().stat_keys == selected
-    window.objects.kind.lineEdit().editingFinished.emit()
-    assert not window.metrics.value().stat_keys
-    assert window.metrics.kind == "HostSystem"
+def test_plan_estimates_duration_from_measured_requests(qtbot, window):
+    with serve_fixture(delay=.02) as (url, _, _, _):
+        login(qtbot, window, url)
+        select_ledger(qtbot, window)
+        pick_cpu(window)
+        qtbot.mouseClick(window.plan_button, Qt.LeftButton)
+        assert 'Duration  ~1 s' in window.estimate_text.text()
+        window.logout()
+        wait_idle(qtbot, window)
 
 
-def test_collection_modes_and_native_picker(qtbot, tmp_path):
-    page = CollectionPage()
-    qtbot.addWidget(page)
-    page.mode.setCurrentIndex(2)
-    page.latest.setValue(17)
-    tr, _ = page.value()
-    assert tr.max_samples == 17 and tr.mode == "relative"
-    assert not page.rollup.isEnabled()
-    page.load(TimeRange(mode="absolute", start_time="2026-10-01T12:00:00Z", end_time="2026-10-02T12:00:00Z"), {"formats": ["json"], "output_dir": str(tmp_path)})
-    tr, config = page.value()
-    assert tr.start_time == "2026-10-01T12:00:00Z"
-    assert tr.end_time == "2026-10-02T12:00:00Z"
-    assert tr.max_samples is None
-    assert config["formats"] == ["json"]
-    with patch("ops_metric_harvest.gui.screens.common.QFileDialog.getExistingDirectory", return_value=str(tmp_path / "picked")):
-        page.output.browse.click()
-    assert page.value()[1]["output_dir"] == str(tmp_path / "picked")
+def test_expired_session_export_is_partial_and_says_why(qtbot, window, tmp_path):
+    with serve_fixture() as (url, _, _, control):
+        login(qtbot, window, url)
+        select_ledger(qtbot, window)
+        pick_cpu(window)
+        qtbot.mouseClick(window.plan_button, Qt.LeftButton)
+        window.output_edit.setText(str(tmp_path))
+        control['failure'] = ('/resources/stats/query', 401, 'Unauthorized')
+        qtbot.mouseClick(window.export_button, Qt.LeftButton)
+        wait_idle(qtbot, window)
+        assert window.result.status == 'PARTIAL' and window.result.path.endswith('-PARTIAL.zip')
+        assert window.result_title.text() == 'Export partial · session expired'
+        assert window.session.state == 'expired'
+        window.logout()
+        wait_idle(qtbot, window)
 
 
-def test_group_switch_and_profile_round_trip(window, qtbot, tmp_path):
-    window.objects.name.setText("First")
-    window.objects.dynamic.setChecked(True)
-    window.metrics.select_starters()
-    first_keys = window.metrics.value().stat_keys
-    window.add_group()
-    window.objects.name.setText("Second")
-    window.objects.selected = {"id-a": "vm-a", "id-b": "vm-b"}
-    window.metrics.select_starters()
-    window.group_picker.setCurrentIndex(0)
-    assert window.objects.name.text() == "First"
-    assert window.metrics.value().stat_keys == first_keys
-    window.connection.password.setText("not-in-profile")
-    path = tmp_path / "profile.json"
-    window.save_profile_path(path)
-    data = json.loads(path.read_text())
-    assert data["schema_version"] == "2.0"
-    assert len(data["groups"]) == 2
-    assert "password" not in data["connection"]
-    window.load_profile_path(path)
-    assert window.connection.password.text() == ""
-    assert window.snapshot().to_dict() == data
-    window.group_picker.setCurrentIndex(1)
-    assert window.objects.value().resource_ids == ["id-a", "id-b"]
-    window.remove_group()
-    assert len(window.job.groups) == 1
+def test_failed_export_does_not_claim_to_be_running(qtbot, window, tmp_path):
+    with serve_fixture() as (url, _, _, _):
+        login(qtbot, window, url)
+        select_ledger(qtbot, window)
+        pick_cpu(window)
+        qtbot.mouseClick(window.plan_button, Qt.LeftButton)
+        window.output_edit.setText(str(tmp_path))
+        window.stem_edit.setText('again')
+        qtbot.mouseClick(window.export_button, Qt.LeftButton)
+        wait_idle(qtbot, window)
+        assert window.result_title.text() == 'Export complete'
+        window.back_to_plan()
+        qtbot.mouseClick(window.export_button, Qt.LeftButton)
+        wait_idle(qtbot, window)
+        assert window.result_title.text() == 'Export failed'
+        assert window.output_result.text() == ''
+        assert 'exists' in window.export_bar.message.text()
+        window.logout()
+        wait_idle(qtbot, window)
 
 
-def test_existing_multigroup_profile_preserves_overrides(window, tmp_path):
-    path = Path(__file__).parents[1] / "examples/profiles/scenario_c_two_vm_groups.json"
-    window.load_profile_path(path)
-    window.job.groups[0].query_overrides = {"preserve": "value"}
-    window.collection.mode.setCurrentIndex(2)
-    window.collection.latest.setValue(12)
-    saved = tmp_path / "saved.json"
-    window.save_profile_path(saved)
-    window.load_profile_path(saved)
-    assert window.job.groups[0].query_overrides == {"preserve": "value"}
-    assert window.snapshot().time_range.max_samples == 12
-    assert len(window.job.groups) == 2
+def test_metric_without_samples_is_tagged_no_data_six_hours(qtbot, window):
+    with serve_fixture() as (url, _, _, _):
+        login(qtbot, window, url)
+        window.search_edit.setText('web-04')
+        qtbot.mouseClick(window.search_button, Qt.LeftButton)
+        wait_idle(qtbot, window)
+        window.objects_table.selectRow(0)
+        qtbot.mouseClick(window.fields_button, Qt.LeftButton)
+        wait_idle(qtbot, window)
+        row = next(i for i, m in enumerate(window.metrics) if m['key'] == 'disk|requests')
+        assert window.metric_table.item(row, 5).text() == 'No data · 6 h'
+        window.logout()
+        wait_idle(qtbot, window)
 
 
-def test_invalid_profile_does_not_replace_job(window, tmp_path):
-    path = tmp_path / "bad.json"
-    path.write_text('{"schema_version":"9.0"}')
-    before = window.snapshot().to_dict()
-    with pytest.raises(Exception, match="Unsupported schema_version"):
-        window.load_profile_path(path)
-    assert window.snapshot().to_dict() == before
+@pytest.mark.parametrize('status,reason', [(403, 'Forbidden'), (404, 'Not Found')])
+def test_adapter_lookup_failure_keeps_kind_filters_and_retries_alone(qtbot, window, status, reason):
+    with serve_fixture() as (url, _, calls, control):
+        control['failure'] = ('/adapters', status, reason)
+        login(qtbot, window, url)
+        assert window.kind_filter.count() > 1
+        assert window.source_filter.count() == 1
+        assert 'Adapter instance query' in window.source_filter_bar.message.text()
+        assert f'HTTP {status} on GET /adapters' in window.source_filter_bar.message.text()
+        assert window.source_filter_bar.retry.isVisible()
+        index = window.kind_filter.findData('VirtualMachine')
+        assert index > 0
+        window.kind_filter.setCurrentIndex(index)
+        window.search_edit.setText('ledger-db-01')
+        qtbot.mouseClick(window.search_button, Qt.LeftButton)
+        wait_idle(qtbot, window)
+        assert window.search_rows
+        assert all(o['resourceKey']['resourceKindKey'] == 'VirtualMachine' for o in window.search_rows)
+        before = len(calls)
+        control['failure'] = None
+        qtbot.mouseClick(window.source_filter_bar.retry, Qt.LeftButton)
+        wait_idle(qtbot, window)
+        assert calls[before:] == [('GET', '/adapters')]
+        assert window.source_filter.count() > 1
+        assert window.kind_filter.currentData() == 'VirtualMachine'
+        assert not window.source_filter_bar.isVisible()
+        window.logout()
+        wait_idle(qtbot, window)
 
 
-def test_preflight_rejects_missing_metrics(window):
-    window.metrics.load(MetricSet(), "VirtualMachine")
-    window.start_collection()
-    assert window.task is None
-    assert "at least one stat key" in window.run_page.status.text()
-    window.client_factory.assert_not_called()
+@pytest.mark.parametrize('endpoint', ['catalogue', 'object', 'latest'])
+def test_property_denial_keeps_metrics_available_and_retry_recovers(qtbot, window, tmp_path, endpoint):
+    with serve_fixture() as (url, _, _, control):
+        login(qtbot, window, url)
+        select_ledger(qtbot, window)
+        obj = window.selected
+        rk = obj['resourceKey']
+        paths = {
+            'catalogue': f"/adapterkinds/{rk['adapterKindKey']}/resourcekinds/{rk['resourceKindKey']}/properties",
+            'object': f"/resources/{obj['identifier']}/properties",
+            'latest': '/resources/properties/latest/query',
+        }
+        control['failure'] = (paths[endpoint], 403, 'Forbidden')
+        window.load_fields()
+        wait_idle(qtbot, window)
+        assert window.metrics and not window.props
+        assert window.metric_table.rowCount() > 0
+        assert window.property_table.rowCount() == 0
+        assert 'Property query · ledger-db-01' in window.properties_bar.message.text()
+        assert 'HTTP 403' in window.properties_bar.message.text()
+        assert window.properties_bar.retry.isVisible()
+        pick_cpu(window)
+        row = next(i for i, m in enumerate(window.metrics) if m['key'] == 'cpu|usage_average')
+        window.metric_table.selectRow(row)
+        qtbot.mouseClick(window.preview_button, Qt.LeftButton)
+        wait_idle(qtbot, window)
+        assert window.preview_table.rowCount() == 72
+        qtbot.mouseClick(window.plan_button, Qt.LeftButton)
+        window.output_edit.setText(str(tmp_path))
+        qtbot.mouseClick(window.export_button, Qt.LeftButton)
+        wait_idle(qtbot, window)
+        assert window.result.status == 'COMPLETE'
+        assert window.result.files['metrics.csv']['rows'] == 288
+        window.navigate(1)
+        control['failure'] = None
+        qtbot.mouseClick(window.properties_bar.retry, Qt.LeftButton)
+        wait_idle(qtbot, window)
+        assert window.props and not window.properties_bar.isVisible()
+        assert 'cpu|usage_average' in window.picked_metrics
+        window.logout()
+        wait_idle(qtbot, window)
 
 
-def test_collection_background_exports_and_preview(window, qtbot, tmp_path, mock_client):
-    window.client_factory = Mock(return_value=mock_client)
-    # The all-VM fixture intentionally returns only unrelated misalignment keys.
-    window.objects.kind.setCurrentText("HostSystem")
-    window.objects.commit_scope()
-    window.metrics.select_starters()
-    window.objects.dynamic.setChecked(True)
-    window.collection.output.edit.setText(str(tmp_path))
-    for check in window.collection.formats.values():
-        check.setChecked(True)
-    window.nav.setCurrentRow(4)
-    window.run_page.start.click()
-    wait_task(qtbot, window)
-    assert window.run_page.result.status in ("success", "partial")
-    assert window.run_page.table.rowCount() > 0
-    assert len(window.run_page.files) == 5
-    assert all(Path(path).is_file() and Path(path).stat().st_size for path in window.run_page.files)
-    assert "files saved" in window.run_page.status.text()
-    assert window.run_page.start.isEnabled()
-    assert not window.run_page.cancel.isEnabled()
+def test_new_search_result_at_same_row_selects_the_new_object(qtbot, window):
+    with serve_fixture('large') as (url, _, _, _):
+        login(qtbot, window, url)
+        for name in ('ledger-db-01', 'esx-harbor-04'):
+            window.search_edit.setText(name)
+            qtbot.mouseClick(window.search_button, Qt.LeftButton)
+            wait_idle(qtbot, window)
+            rect = window.objects_table.visualItemRect(window.objects_table.item(0, 0))
+            qtbot.mouseClick(window.objects_table.viewport(), Qt.LeftButton, pos=rect.center())
+            wait_idle(qtbot, window)
+            assert window.selected['resourceKey']['name'] == name
+        qtbot.mouseClick(window.fields_button, Qt.LeftButton)
+        wait_idle(qtbot, window)
+        assert window.metrics and not window.props
+        assert 'esx-harbor-04' in window.properties_bar.message.text()
+        assert 'HTTP 403' in window.properties_bar.message.text()
+        window.logout()
+        wait_idle(qtbot, window)
 
 
-def test_cancellation_and_close_wait_for_worker(window, qtbot):
-    entered = Event()
-    observed_stop = Event()
-    def operation(progress, stop):
-        entered.set()
-        while not stop():
-            observed_stop.wait(0.01)
-        observed_stop.set()
-        return None
-    window.launch(operation, lambda result: None, window.connection)
-    qtbot.waitUntil(entered.is_set)
-    window.close()
-    assert window.isVisible()  # Close deferred while the thread owns work.
-    wait_task(qtbot, window)
-    qtbot.waitUntil(lambda: not window.isVisible())
-    assert observed_stop.is_set()
-
-
-def test_theme_switch_updates_palette(window, qapp):
-    window.theme.setCurrentText("Dark")
-    assert qapp.palette().color(QPalette.Window).name() == "#1b1f24"
-    window.theme.setCurrentText("Light")
-    assert qapp.palette().color(QPalette.Window).name() == "#f6f7f9"
-    apply_theme(qapp, "light")
-
-
-def test_engine_cancellation_returns_cancelled_summary(window, qtbot, tmp_path, mock_client):
-    window.metrics.select_starters()
-    window.objects.dynamic.setChecked(True)
-    entered, release = Event(), Event()
-    original_search = mock_client.search_resources
-    def delayed_search(*args, **kwargs):
-        entered.set()
-        assert release.wait(3)
-        return original_search(*args, **kwargs)
-    mock_client.search_resources = delayed_search
-    window.client_factory = Mock(return_value=mock_client)
-    window.collection.output.edit.setText(str(tmp_path))
-    window.nav.setCurrentRow(4)
-    window.run_page.start.click()
-    qtbot.waitUntil(entered.is_set)
-    window.run_page.cancel.click()
-    release.set()
-    wait_task(qtbot, window)
-    assert window.run_page.result.status == "cancelled"
-    assert window.run_page.status.text().startswith("Cancelled:")
-    assert not window.run_page.files
-
-
-def test_export_failure_keeps_results(window, qtbot, tmp_path, mock_client):
-    window.client_factory = Mock(return_value=mock_client)
-    window.objects.kind.setCurrentText("HostSystem")
-    window.objects.commit_scope()
-    window.metrics.select_starters()
-    window.objects.dynamic.setChecked(True)
-    destination = tmp_path / "not-a-directory"
-    destination.write_text("keep")
-    window.collection.output.edit.setText(str(destination))
-    window.nav.setCurrentRow(4)
-    window.run_page.start.click()
-    wait_task(qtbot, window)
-    assert window.run_page.table.rowCount() > 0
-    assert "1 export errors" in window.run_page.status.text()
-    assert "Cannot create export folder" in window.run_page.log.toPlainText()
-    assert destination.read_text() == "keep"
-
-
-def test_gui_command_smoke_exits_cleanly(tmp_path):
-    import os
-    import subprocess
-    import sys
-    path = tmp_path / "connection.png"
-    result = subprocess.run([sys.executable, "-m", "ops_metric_harvest.cli", "gui", "--screenshot", str(path)],
-                            env={**os.environ, "QT_QPA_PLATFORM": "offscreen"}, capture_output=True, timeout=20)
-    assert result.returncode == 0, result.stderr.decode()
-    assert path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
-
-
-@pytest.mark.parametrize("mode", ["all", "search", "explicit"])
-def test_non_imported_stale_csv_path_does_not_block_run(window, tmp_path, mode):
-    window.metrics.select_starters()
-    job = window.snapshot()
-    job.groups[0].selector = ObjectSelector(
-        "VirtualMachine", mode, search_query="vm", resource_ids=["id-a"],
-        csv_path=str(tmp_path / "missing.csv"))
-    window.validate(job, for_run=True)
-
-
-@pytest.mark.parametrize("selection", ["dynamic", "fixed"])
-def test_leaving_imported_selection_clears_stale_csv(window, tmp_path, selection):
-    group = CollectionGroup("Imported", "VirtualMachine",
-                            ObjectSelector("VirtualMachine", "imported", csv_path=str(tmp_path / "missing.csv")),
-                            MetricSet(["cpu|usage"]))
-    window.objects.load(group)
-    window.metrics.load(group.metric_set, group.resource_kind)
-    with pytest.raises(ValueError, match="CSV file does not exist"):
-        window.validate(window.snapshot(), for_run=True)
-    if selection == "dynamic":
-        window.objects.dynamic.setChecked(True)
-        assert window.objects.value().selection_mode == "all"
-        # Returning to fixed selection must not reactivate the old import.
-        window.objects.dynamic.setChecked(False)
-    window.objects.show_matches({"resources": [{"resourceId": "id-a", "name": "vm-a", "adapterKind": "VMWARE",
-                                               "resourceKind": "VirtualMachine"}],
-                                 "page": 0, "total": 1, "has_next": False})
-    window.objects.matches.item(0, 0).setCheckState(Qt.Checked)
-    selector = window.objects.value()
-    assert selector.selection_mode == "explicit"
-    assert selector.resource_ids == ["id-a"]
-    assert selector.csv_path is None and selector.csv_content is None
-    assert window.objects.csv.edit.text() == ""
-    window.validate(window.snapshot(), for_run=True)
-
-
-def test_non_imported_loaded_profile_drops_inactive_csv(window, tmp_path):
-    group = CollectionGroup("Fixed", "VirtualMachine",
-                            ObjectSelector("VirtualMachine", "explicit", resource_ids=["id-a"],
-                                           csv_path=str(tmp_path / "missing.csv"), csv_content="Name\nvm-b"),
-                            MetricSet(["cpu|usage"]))
-    window.objects.load(group)
-    selector = window.objects.value()
-    assert selector.resource_ids == ["id-a"]
-    assert selector.csv_path is None and selector.csv_content is None
-    assert window.objects.csv.edit.text() == ""
+def test_removed_object_can_be_selected_again_from_one_result(qtbot, window):
+    with serve_fixture() as (url, _, _, _):
+        login(qtbot, window, url)
+        select_ledger(qtbot, window)
+        identifier = window.selected['identifier']
+        window.navigate(0)
+        window.search_edit.setText(identifier)
+        qtbot.mouseClick(window.search_button, Qt.LeftButton)
+        wait_idle(qtbot, window)
+        assert window.objects_table.rowCount() == 1
+        rect = window.objects_table.visualItemRect(window.objects_table.item(0, 0))
+        qtbot.mouseClick(window.objects_table.viewport(), Qt.LeftButton, pos=rect.center())
+        wait_idle(qtbot, window)
+        qtbot.mouseClick(window.clear_button, Qt.LeftButton)
+        assert window.selected is None
+        assert not window.objects_table.selectedItems()
+        qtbot.mouseClick(window.objects_table.viewport(), Qt.LeftButton, pos=rect.center())
+        wait_idle(qtbot, window)
+        assert window.selected['identifier'] == identifier
+        assert window.fields_button.isEnabled()
+        window.logout()
+        wait_idle(qtbot, window)

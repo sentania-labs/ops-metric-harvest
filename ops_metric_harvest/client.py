@@ -103,6 +103,8 @@ class OpsClient:
 
         # Statistics
         self.api_call_count = 0
+        self.timed_calls = 0
+        self.timed_seconds = 0.0
         self.retry_count = 0
 
         # Session state. window_s is how far each successful call pushes the expiry out.
@@ -114,6 +116,8 @@ class OpsClient:
 
         # SSL context
         self.trust = "not verified" if not verify else ("system trust store and CA file" if ca_bundle else "system trust store")
+        if self.server.startswith("http://"):
+            self.trust = "HTTP (no TLS)"
         self.ctx = _make_ssl_context(verify, ca_bundle)
         if not verify:
             sys.stderr.write("WARNING: TLS certificate verification is disabled. Connection is insecure.\n")
@@ -164,6 +168,7 @@ class OpsClient:
         for attempt in range(1, self.retries + 1):
             self.api_call_count += 1
             req = urllib.request.Request(url, data=data, headers=self.headers, method=method)
+            started = time.monotonic()
             try:
                 kw: Dict[str, Any] = {"timeout": self.timeout}
                 if url.startswith("https://"):
@@ -172,6 +177,8 @@ class OpsClient:
                 with urllib.request.urlopen(req, **kw) as response:
                     charset = response.headers.get_content_charset() or "utf-8"
                     resp_bytes = response.read()
+                    self.timed_calls += 1
+                    self.timed_seconds += time.monotonic() - started
                     self._slide()
                     if not resp_bytes:
                         return {}
@@ -209,7 +216,7 @@ class OpsClient:
 
             except (urllib.error.URLError, TimeoutError, ConnectionError, ssl.SSLError) as e:
                 if isinstance(e, ssl.SSLCertVerificationError) or "certificate verify failed" in str(e):
-                    raise OpsClientError(f"TLS certificate verification failed connecting to {self.server}. Add a CA file or disable certificate validation.") from None
+                    raise OpsClientError(f"TLS certificate verification failed connecting to {self.server}. Add a CA bundle or trust this certificate until log out.") from None
 
                 if attempt == self.retries:
                     clean = self._redact(str(e))
@@ -315,6 +322,11 @@ class OpsClient:
     def list_adapter_kinds(self):
         data = self._request("GET", "/adapterkinds", params={"_no_links": "true"})
         return sorted(item["key"] for item in data.get("adapter-kind", []) if item.get("key"))
+
+    def list_adapter_instances(self):
+        data = self._request("GET", "/adapters", params={"_no_links": "true"})
+        return {item["id"]: (item.get("resourceKey") or {}).get("name") or item["id"]
+                for item in data.get("adapterInstancesInfoDto", []) if item.get("id")}
 
     def list_resource_kinds(self, adapter_kind):
         adapter_kind = self._require_adapter(adapter_kind)

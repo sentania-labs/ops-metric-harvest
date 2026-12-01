@@ -184,12 +184,33 @@ def test_guard_applies_to_exactly_the_contract_columns():
                 continue
             cells = dict(zip(columns, builders[file_name](column)))
             assert cells[column] == "'" + dangerous, (file_name, column)
-        # Key and ID columns that take free text are written untouched.
-        for column in ("stat_key", "property_key", "kind_key", "field_key", "adapter_kind_key", "source_id"):
-            if column in columns and column not in guarded:
-                row = {"metrics.csv": metric_row, "properties.csv": property_row,
-                       "objects.csv": object_row, "coverage.csv": coverage_row}[file_name](**{column: dangerous})
-                assert dict(zip(columns, format_row(file_name, row)))[column] == dangerous
+
+
+@pytest.mark.parametrize("lead", ["=", "+", "-", "@", "\t", "\r", " =", "\n="])
+def test_writer_rejects_formula_text_in_unguarded_columns(tmp_path, lead):
+    builders = {"metrics.csv": metric_row, "properties.csv": property_row,
+                "objects.csv": object_row, "coverage.csv": coverage_row}
+    columns = {"metrics.csv": ["stat_key", "base_key"],
+               "properties.csv": ["property_key"],
+               "objects.csv": ["kind_key", "adapter_kind_key", "source_id", "data_status"],
+               "coverage.csv": ["field_key"]}
+    for file_name, names in columns.items():
+        for column in names:
+            path = tmp_path / (column + ".csv")
+            writer = TableWriter(file_name, str(path))
+            try:
+                with pytest.raises(ValueError, match="spreadsheet formula character"):
+                    writer.write(**builders[file_name](**{column: lead + "1+1"}))
+            finally:
+                writer.close()
+            assert validate_csv_file(str(path), file_name) == 0
+            assert "1+1" not in path.read_text(encoding="utf-8-sig")
+
+
+def test_safe_keys_are_not_renamed():
+    key = "cpu:0|usage_average"
+    cells = dict(zip(c.OIE_CSV_COLUMNS["metrics.csv"], format_row("metrics.csv", metric_row(stat_key=key))))
+    assert cells["stat_key"] == key
 
 
 def test_numeric_property_value_is_never_guarded_but_text_is():
@@ -307,6 +328,7 @@ def test_validator_catches_a_hand_edited_file(tmp_path):
         "exponent": good.replace(",17.5,", ",1.75e1,"),
         "enum": good.replace(",AVG,", ",MEDIAN,"),
         "unguarded": good.replace(",%,", ",=%,"),
+        "unsafe key": good.replace("cpu|usage_average", "=1+1"),
         "short row": good.rstrip("\n") + "\n1,2\n",
     }
     for label, text in cases.items():

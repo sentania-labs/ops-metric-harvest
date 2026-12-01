@@ -1,33 +1,6 @@
-"""VCF Operations Metrics Explorer."""
+"""Operations Inventory Explorer."""
+from .client import OpsClient, OpsClientError, OpsAuthError
+from .session import Session
+from .version import __version__
 
-from ops_metric_harvest.client import OpsAuthError, OpsClient, OpsClientError
-from ops_metric_harvest.engine import CollectionEngine, EngineError
-from ops_metric_harvest.models import (
-    CollectionGroup,
-    CollectionJob,
-    CollectionResult,
-    ConnectionConfig,
-    MetricSample,
-    MetricSet,
-    ObjectSelector,
-    TimeRange,
-)
-from ops_metric_harvest.version import __app_name__, __version__
-
-__all__ = [
-    "CollectionEngine",
-    "CollectionGroup",
-    "CollectionJob",
-    "CollectionResult",
-    "ConnectionConfig",
-    "EngineError",
-    "MetricSample",
-    "MetricSet",
-    "ObjectSelector",
-    "OpsAuthError",
-    "OpsClient",
-    "OpsClientError",
-    "TimeRange",
-    "__app_name__",
-    "__version__",
-]
+__all__ = ["OpsClient", "OpsClientError", "OpsAuthError", "Session", "__version__"]

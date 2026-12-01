@@ -25,7 +25,10 @@ The machine-readable source of truth for column lists and enum values is
 - Spreadsheet safety applies to text columns carrying text set in the source system, and
   to nothing else. A value in one of them whose first character is `=`, `+`, `-`, `@`,
   tab or carriage return is written with a leading apostrophe. Keys, IDs, enums, numbers,
-  timestamps and values the app writes itself are never altered. The columns:
+  timestamps and values the app writes itself are never altered. Unguarded text,
+  including keys, source IDs and data status, is rejected before writing if it starts
+  with one of these characters, including after leading whitespace. Unsafe keys are
+  never silently renamed. The guarded columns:
   - `objects.csv`: `name`, `kind_name`, `source_name`, `identifiers`
   - `metrics.csv`: `instance`, `unit`
   - `properties.csv`: `value` (not when `value_kind` is `number`), `source_type`
@@ -126,7 +129,7 @@ One row per requested object and field pair. Key: `pass`, `object_id`, `field_ty
 | `object_id` | UUID | |
 | `field_type` | enum | `metric`, `property`. |
 | `field_key` | text | The series key. For an "every instance" selection there is one row per instance found, and one `unsupported` row for an object with none. |
-| `outcome` | enum | `returned`, `empty` (the object has the key; no samples in the range, or no value), `unsupported` (the object does not have the key), `denied` (refused, where Operations says so), `failed` (retries exhausted), `cancelled` (never fetched). |
+| `outcome` | enum | `returned`, `empty` (the object has the key; no samples in the range, or no value), `unsupported` (the object does not have the key), `denied` (refused, where Operations says so), `failed` (retries exhausted, or the session ended before the pair was requested, the detail then reads session expired), `cancelled` (the operator cancelled before it was fetched). |
 | `samples` | integer | Metrics only. |
 | `first_timestamp` | timestamp | Actual range returned. |
 | `last_timestamp` | timestamp | Actual range returned. |
@@ -162,7 +165,8 @@ The ZIP also carries:
   `CANCELLED`); then what each file is, the join examples, the spreadsheet-safety note,
   and what share-safe changed. A failed relationship query is the second line.
 - `manifest.json`: optional and off by default. When on, it holds the schema version, app
-  version, status, start and end times, Operations version, roots, scope rule, any
+  version, status, `stopped_because` when the export stopped early (for example `the
+  session expired`), start and end times, Operations version, roots, scope rule, any
   relationship query that failed while resolving the scope, time range, rollup, whether
   identifiers are as in VCF Operations or share-safe, the counts shown in the plan,
   per-file row counts and SHA-256, and the passes.

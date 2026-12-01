@@ -115,6 +115,7 @@ class ExportWriter:
         self._tally = _Tally()
         self._latest: Dict[Tuple[str, str, str], Tuple[int, str]] = {}
         self._done = False
+        self.stopped_because = ""
         os.makedirs(directory, exist_ok=True)
         for status in c.OIE_EXPORT_STATUSES:
             self._refuse_existing(self._final_path(status))
@@ -182,9 +183,10 @@ class ExportWriter:
         if not self._done:
             self.close_tables()
 
-    def finish(self, status: str) -> ExportResult:
+    def finish(self, status: str, stopped_because: str = "") -> ExportResult:
         """Close the files and produce the deliverable. ``status`` is one of
-        ``COMPLETE``, ``PARTIAL`` or ``CANCELLED``."""
+        ``COMPLETE``, ``PARTIAL`` or ``CANCELLED``. ``stopped_because`` is a short reason,
+        such as ``the session expired``, written to the read-me and manifest."""
         if self._done:
             raise RuntimeError("the export is finished")
         if status not in c.OIE_EXPORT_STATUSES:
@@ -199,6 +201,7 @@ class ExportWriter:
         if status == "CANCELLED" and not current.get("cancelled"):
             raise ValueError("CANCELLED: no pair in coverage.csv has outcome cancelled in its latest pass")
 
+        self.stopped_because = _one_line(stopped_because)
         final = self._final_path(status)
         self._refuse_existing(final)
         hashes = self.close_tables()
@@ -282,6 +285,8 @@ class ExportWriter:
             "Filter coverage.csv on outcome failed, denied or cancelled in the latest pass of each pair to list them. "
             "Totals computed from these files are lower bounds.",
         ]
+        if self.stopped_because:
+            lines.insert(1, f"Stopped because {self.stopped_because}.")
         return lines
 
     def _readme(self, status: str, info: Dict[str, Dict[str, Any]]) -> str:
@@ -338,6 +343,8 @@ class ExportWriter:
             "coverage_outcomes": dict(sorted(self._tally.outcomes.items())),
             "files": info,
         }
+        if self.stopped_because:
+            document["stopped_because"] = self.stopped_because
         for key, value in self.run_info.items():
             document.setdefault(key, value)
         return json.dumps(document, indent=2, ensure_ascii=False, allow_nan=False) + "\n"

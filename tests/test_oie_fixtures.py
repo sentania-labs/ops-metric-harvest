@@ -13,12 +13,12 @@ from ops_metric_harvest import oie_fixtures as fx
 
 @pytest.fixture()
 def server():
-    return fx.make_server("small")
+    return fx.make_server("small", uuid_ids=False)
 
 
 @pytest.fixture()
 def large():
-    return fx.make_server("large")
+    return fx.make_server("large", uuid_ids=False)
 
 
 def _ids(payload):
@@ -33,7 +33,7 @@ def _ids(payload):
 def test_small_and_large_are_the_two_sizes(server, large):
     assert server.size == "small"
     assert large.size == "large"
-    assert fx.make_server("medium").size == "small"
+    assert fx.make_server("medium", uuid_ids=False).size == "small"
 
 
 def test_every_call_on_the_list_is_answered(server):
@@ -45,6 +45,7 @@ def test_every_call_on_the_list_is_answered(server):
         ("GET", "/auth/currentuser/permissions"),
         ("POST", "/auth/token/release"),
         ("GET", "/adapterkinds"),
+        ("GET", "/adapters"),
         ("GET", "/adapterkinds/{adapterKindKey}/resourcekinds"),
         ("GET", "/adapterkinds/{adapterKindKey}/resourcekinds/{resourceKindKey}/statkeys"),
         ("GET", "/adapterkinds/{adapterKindKey}/resourcekinds/{resourceKindKey}/properties"),
@@ -68,6 +69,7 @@ def test_every_call_on_the_list_is_answered(server):
         "/auth/currentuser",
         "/auth/currentuser/permissions",
         "/adapterkinds",
+        "/adapters",
         "/adapterkinds/VMWARE/resourcekinds",
         "/adapterkinds/VMWARE/resourcekinds/VirtualMachine/statkeys",
         "/adapterkinds/VMWARE/resourcekinds/VirtualMachine/properties",
@@ -115,6 +117,15 @@ def test_a_path_off_the_call_list_is_404(server, method, path):
 # ---------------------------------------------------------------------------
 # Authentication and metadata
 # ---------------------------------------------------------------------------
+
+
+def test_adapters_name_the_two_adapter_instances_the_resources_refer_to(server):
+    payload = server.handle("GET", "/adapters")
+    assert set(payload) == {"adapterInstancesInfoDto"}
+    named = {row["id"]: row["resourceKey"]["name"] for row in payload["adapterInstancesInfoDto"]}
+    assert named == {"ai-0001": "vc-harbor-01", "ai-0002": "sa-harbor-01"}
+    sources = {row["adapterInstanceId"] for row in server.handle("GET", "/resources", {"pageSize": 1000})["resourceList"]}
+    assert sources <= set(named)
 
 
 def test_auth_sources_keep_their_wrapper(server):
@@ -418,7 +429,7 @@ def test_bulk_parent_is_one_level_and_descendant_goes_deeper(server):
 @pytest.mark.parametrize("size", ["small", "large"])
 @pytest.mark.parametrize("relation", ["PARENT", "ANCESTOR"])
 def test_bulk_upward_walks_answer_for_every_kind_of_root(size, relation):
-    server = fx.make_server(size)
+    server = fx.make_server(size, uuid_ids=False)
     for root in ("ccr-a", "host-0001", "vm-0001", "ds-0001", "vol-0001", "snap-0001", "sap-0001", "sa-0001"):
         rows = _all_rows(server, relation, [root])
         listed = {row["resource"]["identifier"] for row in rows}
@@ -431,7 +442,7 @@ def test_bulk_upward_walks_answer_for_every_kind_of_root(size, relation):
 
 @pytest.mark.parametrize("size", ["small", "large"])
 def test_bulk_descendant_walk_terminates_on_a_cycle_in_both_sizes(size):
-    server = fx.make_server(size)
+    server = fx.make_server(size, uuid_ids=False)
     rows = _all_rows(server, "DESCENDANT", [fx.CYCLE_POOL])
     edges = [(row["relatedResources"][0], row["resource"]["identifier"]) for row in rows]
     # The volume lists the pool as its child, so the pool is reached again, and the walk stops there.
@@ -526,7 +537,7 @@ def test_the_datastore_count_is_the_configured_count(size):
     counts = fx.SMALL_COUNTS if size == "small" else fx.LARGE_COUNTS
     described = fx.describe_fixture(size)
     assert described["by_kind"]["VMWARE/Datastore"] == counts["Datastore"]
-    server = fx.make_server(size)
+    server = fx.make_server(size, uuid_ids=False)
     found = server.handle("GET", "/resources", {"resourceKind": "Datastore", "pageSize": 1})
     assert found["pageInfo"]["totalCount"] == counts["Datastore"]
 
@@ -560,7 +571,7 @@ def test_cpu_and_memory_usage_samples_follow_the_usage_rule_for_instanced_keys_t
 
 @pytest.mark.parametrize("size", ["small", "large"])
 def test_no_object_lists_a_stat_key_twice(size):
-    server = fx.make_server(size)
+    server = fx.make_server(size, uuid_ids=False)
     for identifier in ("sap-0001", "pool-0001", "vm-0001", "vol-0001", "vol-ledger", "snap-0001"):
         keys = list(server.handle("GET", f"/resources/{identifier}/statkeys"))
         assert len(keys) == len(set(keys)), identifier
@@ -682,7 +693,7 @@ def test_an_hourly_key_beside_5_minute_keys_is_labelled_hourly(server):
 
 def test_only_vm_0005_carries_the_hourly_key(server):
     for identifier in ("vm-0001", "vm-0002", "vm-dup-01"):
-        stat = _history(fx.make_server("small"), identifier, ["disk|requests"], "MINUTES", 5)["disk|requests"]
+        stat = _history(fx.make_server("small", uuid_ids=False), identifier, ["disk|requests"], "MINUTES", 5)["disk|requests"]
         stamps = stat["timestamps"]
         assert {stamps[i + 1] - stamps[i] for i in range(len(stamps) - 1)} == {300000}, identifier
 
@@ -789,7 +800,7 @@ def test_samples_exactly_on_window_edges(server):
 
 
 def _edge_value(resource, begin):
-    payload = fx.make_server("small").handle(
+    payload = fx.make_server("small", uuid_ids=False).handle(
         "POST",
         "/resources/stats/query",
         None,
@@ -940,7 +951,7 @@ def test_a_property_that_is_structured_json_round_trips(server):
 
 
 def test_the_third_history_call_is_throttled_once_then_succeeds():
-    server = fx.make_server("small")
+    server = fx.make_server("small", uuid_ids=False)
     body = {
         "resourceId": ["vm-0002"],
         "statKey": ["cpu|usage_average"],
@@ -980,8 +991,8 @@ def test_one_call_never_succeeds(server):
 
 
 def test_small_and_large_start_with_the_same_objects():
-    small_ids = _all_ids(fx.make_server("small"))
-    large_ids = _all_ids(fx.make_server("large"))
+    small_ids = _all_ids(fx.make_server("small", uuid_ids=False))
+    large_ids = _all_ids(fx.make_server("large", uuid_ids=False))
     # Both estates start with the same 11 objects: the two adapter instances, the three
     # clusters and the first six datastores. After that the counts diverge.
     assert small_ids[:11] == large_ids[:11]
@@ -1016,7 +1027,7 @@ def test_large_is_a_5000_object_walk(large):
 def test_describe_fixture_lists_the_awkward_cases():
     described = fx.describe_fixture("small")
     assert described["size"] == "small"
-    assert described["objects"] == len(fx.make_server("small").world.objects)
+    assert described["objects"] == len(fx.make_server("small", uuid_ids=False).world.objects)
     assert {"vm-0003", "vm-tpl-0001", "host-0003", "vm-0011", fx.CYCLE_VOLUME} <= set(described["quirks"])
     assert all(isinstance(line, str) and line for line in described["quirks"].values())
     assert [row["adapter_kind"] for row in described["adapter_instances"]] == ["VMWARE", "STORAGE"]
@@ -1026,7 +1037,7 @@ def test_no_fixture_string_holds_a_lab_host_name():
     import json
 
     for size in ("small", "large"):
-        server = fx.make_server(size)
+        server = fx.make_server(size, uuid_ids=False)
         texts = [
             json.dumps(server.handle("GET", path)) for path in ("/auth/sources", "/versions/current", "/adapterkinds")
         ]
