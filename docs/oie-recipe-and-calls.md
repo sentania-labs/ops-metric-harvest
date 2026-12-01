@@ -1,0 +1,151 @@
+# Operations Inventory Explorer: recipe format and call list
+
+Machine-readable companions to this page:
+
+- `docs/oie-csv-schema-guide.md` for the CSV contract.
+- `ops_metric_harvest/oie_contract.py` for the CSV columns, the recipe schema name and
+  the enums, as code.
+- `ops_metric_harvest/oie_calls.json` for the fixture server's call list.
+
+## 1. The recipe (`oie-recipe/1`)
+
+A recipe is JSON. It holds choices and what was seen when they were made. It never holds
+a user name, password, token or authentication source. `ops_metric_harvest
+.oie_contract.validate_recipe` returns a list of `path: message` strings, empty when the
+document is valid.
+
+| Path | Type | Notes |
+|---|---|---|
+| `schema` | string | Exactly `oie-recipe/1`. |
+| `name` | string | Operator's name for the recipe. |
+| `saved_at` | timestamp | RFC 3339 UTC with milliseconds and `Z`. |
+| `server.address` | string | Scheme and host, no path. |
+| `server.version_seen` | string | From `GET /versions/current` at save time. |
+| `server.build_seen` | string | Optional. Omitted when the server supplied none. |
+| `selection.picked[]` | array | At least one entry. |
+| `selection.picked[].id` | string | Resource ID. |
+| `selection.picked[].name_seen` | string | Name as seen at save time. |
+| `selection.picked[].adapter_kind` | string | |
+| `selection.picked[].kind` | string | Resource kind key. |
+| `selection.expand.how_far` | enum | `none`, `one_level`, `all`. |
+| `selection.expand.max_depth` | integer | 1 to 10. |
+| `selection.expand.direction` | enum | `down`, `up`. |
+| `selection.expand.export_kinds[]` | array | Optional. Each entry has `adapter_kind` and `kind`. |
+| `selection.expand.left_out_objects[]` | array | Optional. Object IDs the operator left out. |
+| `resolved_seen` | object | Optional; present once a scope has been resolved. |
+| `resolved_seen.at` | timestamp | |
+| `resolved_seen.objects` | integer | |
+| `resolved_seen.ids_sha256` | string | Hash of the resolved ID set. |
+| `resolved_seen.by_kind` | object | `"<adapter>/<kind>"` to a count. |
+| `resolved_seen.failed_relationship_queries` | integer | |
+| `fields[]` | array | At least one entry. Each has `adapter_kind`, `kind`, and at least one of `metrics` or `properties`. |
+| `fields[].metrics[]` | array | Each entry has `key`, and optional `instances`. |
+| `fields[].metrics[].instances` | enum | `all`, or an array of instance names. |
+| `fields[].properties[]` | array | Each entry has `key`. |
+| `object_overrides[]` | array | Optional. Each entry has `id`, and optional `remove_metrics` and `remove_properties`. |
+| `plan.metrics` | boolean | |
+| `plan.properties` | boolean | |
+| `plan.time` | object | `{"preset": "30d"}` or `{"start": ..., "end": ...}` with RFC 3339 UTC values. |
+| `plan.samples` | object | `{"mode": "as_collected"}` or `{"mode": "averaged", "interval_seconds": 3600}`. |
+| `plan.share_safe` | boolean | |
+| `plan.left_out_fields[]` | array | Optional. Keys the operator excluded. |
+
+On open, the app signs in, re-resolves the selection, compares the ID set's hash and the
+keys per kind with what was seen, and requires the review again if either changed.
+Profiles in schema 1.0 and 2.0 are not read; tag `v0.1.0` remains for them.
+
+Example:
+
+```json
+{
+  "schema": "oie-recipe/1",
+  "name": "quay-clusters",
+  "saved_at": "2026-11-30T14:05:40.000Z",
+  "server": { "address": "https://ops.example", "version_seen": "9.1.0", "build_seen": "25004417" },
+  "selection": {
+    "picked": [
+      { "id": "c41b0000-0000-4000-8000-000000008d20", "name_seen": "Quay-A", "adapter_kind": "VMWARE", "kind": "ClusterComputeResource" },
+      { "id": "c41b0000-0000-4000-8000-000000008d21", "name_seen": "Quay-B", "adapter_kind": "VMWARE", "kind": "ClusterComputeResource" }
+    ],
+    "expand": {
+      "how_far": "all",
+      "max_depth": 10,
+      "direction": "down",
+      "export_kinds": [ { "adapter_kind": "VMWARE", "kind": "VirtualMachine" } ],
+      "left_out_objects": []
+    },
+    "resolved_seen": {
+      "at": "2026-11-30T14:02:11.000Z",
+      "objects": 412,
+      "ids_sha256": "0f2c8e1d4b6a9057e3d1c8b4a2f6095d3e1b7c8a90f26e5d4c3b2a190817f6e5",
+      "by_kind": { "VMWARE/VirtualMachine": 380 },
+      "failed_relationship_queries": 1
+    }
+  },
+  "fields": [
+    {
+      "adapter_kind": "VMWARE",
+      "kind": "VirtualMachine",
+      "metrics": [ { "key": "cpu|usage_average" }, { "key": "guestfilesystem|usage", "instances": "all" } ],
+      "properties": [ { "key": "summary|guest|fullName" } ]
+    }
+  ],
+  "object_overrides": [ { "id": "6a2f0000-0000-4000-8000-00000000d3c8", "remove_metrics": [ "cpu|readyPct" ] } ],
+  "plan": {
+    "metrics": true,
+    "properties": true,
+    "time": { "preset": "30d" },
+    "samples": { "mode": "as_collected" },
+    "share_safe": false,
+    "left_out_fields": []
+  }
+}
+```
+
+## 2. Fixture server call list
+
+Every Operations API call the app is allowed to make. The fixture server answers these
+and nothing else; the client is tested against the same list. All paths are under
+`/suite-api/api`. Every call is read-only: authentication plus GETs and POSTs to query
+endpoints. Requests carry `Accept: application/json`; the unsupported header is not sent.
+
+`ops_metric_harvest/oie_calls.json` is the machine-readable list, keyed the same way.
+`ops_metric_harvest.oie_contract.OPS_CALLS` is the same content as Python data.
+
+| id | Method and path | Parameters | Response shape |
+|---|---|---|---|
+| `auth_sources` | `GET /auth/sources` | none | Array of `{name, sourceType}`. Works without a token. |
+| `auth_acquire` | `POST /auth/token/acquire` | body `{username, password, authSource}` | `{token, validity, expiresAt, roles}`. `validity` is epoch ms, "6 hours from the last call". 401 on failure. |
+| `version_current` | `GET /versions/current` | none | `{releaseName, major, minor, minorMinor, patch, buildNumber?}` |
+| `current_user` | `GET /auth/currentuser` | none | `{username, role-permissions}` |
+| `current_permissions` | `GET /auth/currentuser/permissions` | none | `{role, role-permissions}` |
+| `auth_release` | `POST /auth/token/release` | none | `{uuid}` of the released token |
+| `adapter_kinds` | `GET /adapterkinds` | none | `{resourceKind: [{key, name}]}` |
+| `resource_kinds` | `GET /adapterkinds/{adapterKindKey}/resourcekinds` | path `adapterKindKey` | `{resourceKind: [{key, name}]}` |
+| `resource_kind_statkeys` | `GET /adapterkinds/{a}/resourcekinds/{k}/statkeys` | path `a`, `k` | `{resourceTypeAttributes: [{key, name, unit, dataType, instanceType, rollupType, defaultMonitored}]}` |
+| `resource_kind_properties` | `GET /adapterkinds/{a}/resourcekinds/{k}/properties` | path `a`, `k` | `{resourceTypeAttributes: [{key, name, dataType, property}]}` |
+| `resource` | `GET /resources/{id}` | path `id` | `{identifier, name, resourceKey: {name, adapterKindKey, resourceKindKey, resourceIdentifiers}, resourceStatusStates, adapterInstanceId, creationTime}` |
+| `resources_search` | `GET /resources` | query `name` or `regex`, `adapterKind`, `resourceKind`, `adapterInstanceId`, `resourceId`, `page` (default 0), `pageSize` (default 1000) | `{resourceList: [...], pageInfo: {page, pageSize, totalCount}, links}`. `name` takes one value; `regex` is a Java regex and loses to `name` if both are sent. |
+| `resources_query` | `POST /resources/query` | query `page`, `pageSize`; body `{resourceId: [...]}` plus the same filters | Same shape as `resources_search`. |
+| `relationships` | `GET /resources/{id}/relationships` | path `id`; query `relationshipType` (`PARENT`, `CHILD`, `ALL`), `page`, `pageSize` | `{resourceList: [...], pageInfo: {...}, links}` |
+| `bulk_relationships` | `POST /resources/bulk/relationships` | query `page`, `pageSize`; body `{relationshipType, resourceIds: [...], hierarchyDepth?, resourceQuery?}` | `{resourcesRelations: [{resource, relatedResources: [...]}], pageInfo: {...}, links}`. With `CHILD`, `relatedResources` names which requested ID each row relates to. `DESCENDANT` takes `hierarchyDepth` (default 10). 404 when none of the IDs exist. |
+| `resource_statkeys` | `GET /resources/{id}/statkeys` | path `id` | `{"<stat-key>": [{"key": "cpu|demand"}]}`. Keys only: no label, unit or instance flag. |
+| `stats_latest` | `GET /resources/{id}/stats/latest` | path `id`; query `statKey`, `maxSamples` (default 1), `currentOnly` | `{values: [{timestamp, data}]}` per key |
+| `stats_latest_query` | `POST /resources/stats/latest/query` | body `{resourceIds: [1 to 1000 IDs], statKeys, maxSamples?, currentOnly?}` | `{values: [{objectId, stat-list: [{key, values: [{timestamp, data}]}]}]}` |
+| `properties` | `GET /resources/{id}/properties` | path `id` | `[{name, value}]`. No timestamp. |
+| `properties_latest_query` | `POST /resources/properties/latest/query` | body `{resourceIds, propertyKeys, instanced}` | `{values: [{objectId, property-list: [{key, values: [{timestamps, values?, data?}]}]}]}` |
+| `stats_query` | `POST /resources/stats/query` | body `{resourceId: [], statKey: [], begin, end, intervalType, intervalQuantifier, rollUpType}` | `{values: [{objectId, stat-list: [{key, values: [{timestamp, data}], rollUpType, intervalUnit}]}]}`. `rollUpType`: `SUM`, `AVG`, `MIN`, `MAX`, `NONE`, `LATEST`, `COUNT`. `intervalType`: `SECONDS` to `YEARS`. `begin` defaults to 24 hours before `end`. No paging parameters. |
+
+Scope is resolved level by level with `bulk_relationships` and `CHILD`, not with one
+`DESCENDANT` call: each level returns edges, so the app has the parent-to-child links,
+the depth of every object, which kinds were passed through, and a visited set that makes
+a cycle harmless. One `DESCENDANT` call per root is the cross-check, and a difference
+between the two is shown rather than resolved silently.
+
+## 3. Authentication
+
+User name and password with an authentication source only. `GET /auth/sources` lists the
+sources, and the log in form offers those that take a user name and password. VCF single
+sign-on is unsupported for now, and there is no browser sign-in. The `Authorization`
+scheme the fixture server accepts is pinned by the live checklist (item A4); until that
+answers, the fixture server accepts the token as the current app sends it.

@@ -46,3 +46,4 @@ include = ["ops_metric_harvest*"]
 
 [tool.setuptools.package-data]
 "ops_metric_harvest.gui" = ["assets/*.qss", "assets/*.json"]
+"ops_metric_harvest" = ["oie_calls.json"]

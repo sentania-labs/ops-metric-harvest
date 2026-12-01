@@ -1,0 +1,223 @@
+{
+  "schema": "oie-calls/1",
+  "base_path": "/suite-api/api",
+  "auth": "User name and password with an authentication source only. VCF single sign-on is unsupported for now, and there is no browser sign-in.",
+  "calls": [
+    {
+      "id": "auth_sources",
+      "method": "GET",
+      "path": "/auth/sources",
+      "query": {},
+      "body": null,
+      "response": "Array of {name, sourceType}. Works without a token.",
+      "notes": "The log in form offers the sources that take a user name and password."
+    },
+    {
+      "id": "auth_acquire",
+      "method": "POST",
+      "path": "/auth/token/acquire",
+      "query": {},
+      "body": {"username": "string", "password": "string", "authSource": "string"},
+      "response": "{token, validity, expiresAt, roles}. validity is epoch milliseconds, 6 hours from the last call.",
+      "notes": "401 on failure. The four fields above are the only ones the app reads."
+    },
+    {
+      "id": "version_current",
+      "method": "GET",
+      "path": "/versions/current",
+      "query": {},
+      "body": null,
+      "response": "{releaseName, major, minor, minorMinor, patch, buildNumber?}",
+      "notes": "buildNumber may be absent."
+    },
+    {
+      "id": "current_user",
+      "method": "GET",
+      "path": "/auth/currentuser",
+      "query": {},
+      "body": null,
+      "response": "{username, role-permissions}",
+      "notes": null
+    },
+    {
+      "id": "current_permissions",
+      "method": "GET",
+      "path": "/auth/currentuser/permissions",
+      "query": {},
+      "body": null,
+      "response": "{role, role-permissions}",
+      "notes": null
+    },
+    {
+      "id": "auth_release",
+      "method": "POST",
+      "path": "/auth/token/release",
+      "query": {},
+      "body": null,
+      "response": "{uuid} of the released token",
+      "notes": "Ends the session."
+    },
+    {
+      "id": "adapter_kinds",
+      "method": "GET",
+      "path": "/adapterkinds",
+      "query": {},
+      "body": null,
+      "response": "{resourceKind: [{key, name}]}",
+      "notes": null
+    },
+    {
+      "id": "resource_kinds",
+      "method": "GET",
+      "path": "/adapterkinds/{adapterKindKey}/resourcekinds",
+      "query": {"adapterKindKey": "path"},
+      "body": null,
+      "response": "{resourceKind: [{key, name}]}",
+      "notes": null
+    },
+    {
+      "id": "resource_kind_statkeys",
+      "method": "GET",
+      "path": "/adapterkinds/{adapterKindKey}/resourcekinds/{resourceKindKey}/statkeys",
+      "query": {"adapterKindKey": "path", "resourceKindKey": "path"},
+      "body": null,
+      "response": "{resourceTypeAttributes: [{key, name, unit, dataType, instanceType, rollupType, defaultMonitored}]}",
+      "notes": "This is the only call that supplies labels and units for stat keys."
+    },
+    {
+      "id": "resource_kind_properties",
+      "method": "GET",
+      "path": "/adapterkinds/{adapterKindKey}/resourcekinds/{resourceKindKey}/properties",
+      "query": {"adapterKindKey": "path", "resourceKindKey": "path"},
+      "body": null,
+      "response": "{resourceTypeAttributes: [{key, name, dataType, property}]}",
+      "notes": null
+    },
+    {
+      "id": "resource",
+      "method": "GET",
+      "path": "/resources/{id}",
+      "query": {"id": "path"},
+      "body": null,
+      "response": "{identifier, name, resourceKey: {name, adapterKindKey, resourceKindKey, resourceIdentifiers}, resourceStatusStates, adapterInstanceId, creationTime}",
+      "notes": "The resource ID is the authoritative identifier within the connection."
+    },
+    {
+      "id": "resources_search",
+      "method": "GET",
+      "path": "/resources",
+      "query": {
+        "name": "one value, exact or partial as the server implements it",
+        "regex": "Java regex; loses to name when both are sent",
+        "adapterKind": "optional",
+        "resourceKind": "optional",
+        "adapterInstanceId": "optional",
+        "resourceId": "optional",
+        "page": "default 0",
+        "pageSize": "default 1000"
+      },
+      "body": null,
+      "response": "{resourceList: [...], pageInfo: {page, pageSize, totalCount}, links}",
+      "notes": "Paging is the only way inventory is read at scale."
+    },
+    {
+      "id": "resources_query",
+      "method": "POST",
+      "path": "/resources/query",
+      "query": {"page": "default 0", "pageSize": "default 1000"},
+      "body": {"resourceId": ["array of IDs"], "adapterKind": "optional", "resourceKind": "optional", "adapterInstanceId": "optional"},
+      "response": "{resourceList: [...], pageInfo: {page, pageSize, totalCount}, links}",
+      "notes": "Same shape as resources_search. Used when the ID list is too long for a query string."
+    },
+    {
+      "id": "relationships",
+      "method": "GET",
+      "path": "/resources/{id}/relationships",
+      "query": {
+        "id": "path",
+        "relationshipType": "PARENT | CHILD | ALL",
+        "page": "default 0",
+        "pageSize": "default 1000"
+      },
+      "body": null,
+      "response": "{resourceList: [...], pageInfo: {page, pageSize, totalCount}, links}",
+      "notes": "One level at a time. ALL is used only when each row says which way it goes."
+    },
+    {
+      "id": "bulk_relationships",
+      "method": "POST",
+      "path": "/resources/bulk/relationships",
+      "query": {"page": "default 0", "pageSize": "default 1000"},
+      "body": {
+        "relationshipType": "CHILD | DESCENDANT | PARENT | ANCESTOR",
+        "resourceIds": ["array of IDs"],
+        "hierarchyDepth": "optional, default 10, for DESCENDANT and ANCESTOR",
+        "resourceQuery": "optional kind filter, narrows what is returned not what is followed"
+      },
+      "response": "{resourcesRelations: [{resource, relatedResources: [...]}], pageInfo: {page, pageSize, totalCount}, links}",
+      "notes": "With CHILD, relatedResources names which requested ID each row relates to, so the walk keeps parent-to-child edges. 404 when none of the IDs exist."
+    },
+    {
+      "id": "resource_statkeys",
+      "method": "GET",
+      "path": "/resources/{id}/statkeys",
+      "query": {"id": "path"},
+      "body": null,
+      "response": "{\"<stat-key>\": [{\"key\": \"cpu|demand\"}]}",
+      "notes": "Keys only: no label, unit or instance flag. One call per object."
+    },
+    {
+      "id": "stats_latest",
+      "method": "GET",
+      "path": "/resources/{id}/stats/latest",
+      "query": {"id": "path", "statKey": "repeatable", "maxSamples": "default 1", "currentOnly": "optional boolean"},
+      "body": null,
+      "response": "{values: [{timestamp, data}]} per key",
+      "notes": "currentOnly skips keys with nothing recent."
+    },
+    {
+      "id": "stats_latest_query",
+      "method": "POST",
+      "path": "/resources/stats/latest/query",
+      "query": {},
+      "body": {"resourceIds": ["1 to 1000 IDs"], "statKeys": ["array"], "maxSamples": "optional", "currentOnly": "optional"},
+      "response": "{values: [{objectId, stat-list: [{key, values: [{timestamp, data}]}]}]}",
+      "notes": "Preview for many objects at once."
+    },
+    {
+      "id": "properties",
+      "method": "GET",
+      "path": "/resources/{id}/properties",
+      "query": {"id": "path"},
+      "body": null,
+      "response": "[{name, value}]",
+      "notes": "No timestamp on this call."
+    },
+    {
+      "id": "properties_latest_query",
+      "method": "POST",
+      "path": "/resources/properties/latest/query",
+      "query": {},
+      "body": {"resourceIds": ["array of IDs"], "propertyKeys": ["array"], "instanced": "optional boolean"},
+      "response": "{values: [{objectId, property-list: [{key, values: [{timestamps, values?, data?}]}]}]}",
+      "notes": "values carries text, data carries numbers."
+    },
+    {
+      "id": "stats_query",
+      "method": "POST",
+      "path": "/resources/stats/query",
+      "query": {},
+      "body": {
+        "resourceId": ["array of IDs"],
+        "statKey": ["array of keys"],
+        "begin": "RFC 3339 UTC, defaults to 24 hours before end",
+        "end": "RFC 3339 UTC",
+        "intervalType": "SECONDS to YEARS",
+        "intervalQuantifier": "integer",
+        "rollUpType": "SUM | AVG | MIN | MAX | NONE | LATEST | COUNT"
+      },
+      "response": "{values: [{objectId, stat-list: [{key, values: [{timestamp, data}], rollUpType, intervalUnit}]}]}",
+      "notes": "The history call. No paging parameters, so windows are cut by the app. The app trims returned samples to a range that includes its start and excludes its end."
+    }
+  ]
+}
