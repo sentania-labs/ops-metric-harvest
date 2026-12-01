@@ -532,9 +532,10 @@ def _series(obj_id: str, key: str, begin: int, end: int):
         boundary = _start_for(DAY_SAMPLES, INTERVAL_MS)
         hourly = [pair for pair in _pairs(SAMPLES_1H, 3600000, key, begin, end) if pair[0] < boundary]
         five = _pairs(DAY_SAMPLES, INTERVAL_MS, key, begin, end)
-        stamps, data, _actual, gap = _summarize(hourly + five, INTERVAL_MS)
-        # The modal spacing of a mixed series is the collected 5 minutes, which is what is reported.
-        return stamps, data, INTERVAL_MS, gap, "MINUTES", 60
+        stamps, data, actual, gap = _summarize(hourly + five, INTERVAL_MS)
+        # The modal spacing of the returned samples is what is reported: 5 minutes when both parts
+        # are in the window, 1 hour when the window sits entirely before the boundary.
+        return stamps, data, actual, gap, "MINUTES", 60
 
     if _HOLED.get(obj_id) and key in _HOLED[obj_id]:
         hole_start = _start_for(SAMPLES_5M, INTERVAL_MS) + (SAMPLES_5M // 2) * INTERVAL_MS
@@ -841,6 +842,18 @@ def _object_by_id(world: _World, identifier: str) -> Optional[Dict[str, Any]]:
     return world.by_id.get(identifier)
 
 
+def _resource_query_kinds(resource_query) -> List[str]:
+    """The ``resourceKind`` values of a bulk request's ``resourceQuery``, in order."""
+    if not isinstance(resource_query, dict):
+        return []
+    value = resource_query.get("resourceKind")
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, list):
+        return [item for item in value if isinstance(item, str)]
+    return []
+
+
 # ---------------------------------------------------------------------------
 # Per-object keys
 # ---------------------------------------------------------------------------
@@ -1092,7 +1105,8 @@ class FixtureServer:
             tail = list(zip(stamps, data))[-max_samples:]
             if current_only and not tail:
                 continue
-            values.append({"timestamp": [stamp for stamp, _ in tail], "data": [value for _, value in tail]})
+            # One entry per sample: the contract is {timestamp, data} scalars, not parallel arrays.
+            values.extend({"timestamp": stamp, "data": value} for stamp, value in tail)
         return {"values": values}
 
     def _stats_latest_many(self, query, body) -> Any:
@@ -1130,7 +1144,9 @@ class FixtureServer:
             if identifier == "host-0004":
                 raise FixtureError(403, "Forbidden")
             listed = []
-            defined = {entry["key"] for entry in _PROPERTIES.get(f"{obj['adapterKindKey']}/{obj['resourceKindKey']}", [])}
+            defined = {
+                entry["key"] for entry in _PROPERTIES.get(f"{obj['adapterKindKey']}/{obj['resourceKindKey']}", [])
+            }
             for key in keys:
                 if key not in defined:
                     continue
@@ -1222,6 +1238,10 @@ class FixtureServer:
         rows: List[Dict[str, Any]] = []
         for root in requested:
             rows.extend(self._walk(root, upward, depth))
+        kinds = _resource_query_kinds(body.get("resourceQuery"))
+        if kinds:
+            # The filter narrows what is returned, not what is followed, so it applies after the walk.
+            rows = [row for row in rows if row["resource"]["resourceKey"]["resourceKindKey"] in kinds]
         page = int(query.get("page", 0) or 0)
         size = min(int(query.get("pageSize", 1000) or 1000), PAGE_CAP)
         window = rows[page * size : (page + 1) * size]

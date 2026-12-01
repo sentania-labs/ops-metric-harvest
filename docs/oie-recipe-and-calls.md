@@ -180,10 +180,16 @@ and the objects holding an awkward shape.
 `stats_query` also answers `intervalQuantifier` as an integer count of seconds, beside
 the `intervalUnit` the request asked for, so the two are not a count and its unit: read
 `intervalQuantifier` as seconds alone. The count is the cadence the samples were collected at
-(the most common spacing of the timestamps), whatever interval was requested: the fixture does
-not roll samples up. With `NONE` there is no `intervalQuantifier` and `intervalUnit` is the
+(the most common spacing of the timestamps in the window that was returned), whatever interval
+was requested: the fixture does not roll samples up. A mixed series reports the cadence of its
+window, so a window entirely before the boundary answers 3600 and a window inside the last 14
+days answers 300. With `NONE` there is no `intervalQuantifier` and `intervalUnit` is the
 unit the samples were collected in. Times on the wire are integer epoch
 milliseconds throughout.
+
+`bulk_relationships` answers the optional `resourceQuery` as a kind filter on the rows it
+returns, after the walk: the filter narrows what is returned, not what is followed, and
+`pageInfo.totalCount` counts the filtered rows.
 
 ## 3. Authentication
 

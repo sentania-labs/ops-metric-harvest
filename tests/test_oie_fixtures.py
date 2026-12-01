@@ -344,6 +344,45 @@ def _all_rows(server, relation, ids, **extra):
             return rows
 
 
+def test_a_resource_query_narrows_the_rows_not_the_walk(large):
+    # The kind filter leaves the walk itself at depth 10, so the deeper kinds still appear.
+    rows = _all_rows(
+        large,
+        "DESCENDANT",
+        ["ccr-a"],
+        resourceQuery={"resourceKind": ["VirtualMachine", "Datastore"]},
+    )
+    kinds = [row["resource"]["resourceKey"]["resourceKindKey"] for row in rows]
+    assert kinds
+    assert set(kinds) == {"VirtualMachine", "Datastore"}
+    unfiltered = _all_rows(large, "DESCENDANT", ["ccr-a"])
+    assert (
+        len(rows)
+        < len(unfiltered)
+        == large.handle(
+            "POST",
+            "/resources/bulk/relationships",
+            {"page": 0, "pageSize": 1},
+            {"relationshipType": "DESCENDANT", "resourceIds": ["ccr-a"]},
+        )["pageInfo"]["totalCount"]
+    )
+    # The count the paging reports is the filtered one.
+    single = large.handle(
+        "POST",
+        "/resources/bulk/relationships",
+        {"page": 0, "pageSize": fx.PAGE_CAP},
+        {
+            "relationshipType": "DESCENDANT",
+            "resourceIds": ["sap-0001"],
+            "resourceQuery": {"resourceKind": "StorageVolume"},
+        },
+    )
+    assert single["pageInfo"]["totalCount"] == fx.LARGE_COUNTS["StorageVolume"] // fx.LARGE_COUNTS["StorageArray"] + 1
+    assert {row["resource"]["resourceKey"]["resourceKindKey"] for row in single["resourcesRelations"]} == {
+        "StorageVolume"
+    }
+
+
 def test_bulk_child_is_one_level_and_names_the_requested_id_each_row_belongs_to(server):
     payload = _bulk(server, "CHILD", ["ccr-a"])
     assert set(payload) == {"resourcesRelations", "pageInfo", "links"}
@@ -365,7 +404,9 @@ def test_bulk_child_on_a_large_root_is_still_one_level(large):
 def test_bulk_parent_is_one_level_and_descendant_goes_deeper(server):
     parents = _bulk(server, "PARENT", ["vm-0001"])
     assert _edges(parents) == {("vm-0001", "host-0001"), ("vm-0001", "pool-0001"), ("vm-0001", "ds-0002")}
-    descendants = {row["resource"]["identifier"] for row in _bulk(server, "DESCENDANT", ["ccr-a"])["resourcesRelations"]}
+    descendants = {
+        row["resource"]["identifier"] for row in _bulk(server, "DESCENDANT", ["ccr-a"])["resourcesRelations"]
+    }
     assert {"host-0001", "vm-0001"} <= descendants
     shallow = {
         row["resource"]["identifier"]
@@ -598,6 +639,10 @@ def test_begin_defaults_to_24_hours_before_end(server):
 
 
 def _history(server, resource, keys, unit, quantifier, rollup="AVG"):
+    return _history_range(server, resource, keys, unit, quantifier, _RANGE["begin"], _RANGE["end"], rollup)
+
+
+def _history_range(server, resource, keys, unit, quantifier, begin, end, rollup="AVG"):
     payload = server.handle(
         "POST",
         "/resources/stats/query",
@@ -608,7 +653,8 @@ def _history(server, resource, keys, unit, quantifier, rollup="AVG"):
             "intervalType": unit,
             "intervalQuantifier": quantifier,
             "rollUpType": rollup,
-            **_RANGE,
+            "begin": begin,
+            "end": end,
         },
     )
     return {stat["statKey"]["key"]: stat for stat in payload["values"][0]["stat-list"]["stat"]}
@@ -642,7 +688,9 @@ def test_only_vm_0005_carries_the_hourly_key(server):
 
 
 def test_instanced_catalogue_keys_say_so(server):
-    entries = server.handle("GET", "/adapterkinds/STORAGE/resourcekinds/StorageVolume/statkeys")["resourceTypeAttributes"]
+    entries = server.handle("GET", "/adapterkinds/STORAGE/resourcekinds/StorageVolume/statkeys")[
+        "resourceTypeAttributes"
+    ]
     instanced = {entry["key"]: entry["instanceType"] for entry in entries if "*" in entry["key"]}
     assert instanced == {"volume:*|iops": "Other", "volume:*|latency": "Other"}
 
@@ -666,6 +714,18 @@ def test_14_days_at_5_minutes_hourly_before(server):
     assert {recent[i + 1] - recent[i] for i in range(len(recent) - 1)} == {300000}
     assert {older[i + 1] - older[i] for i in range(len(older) - 1)} == {3600000}
     assert stat["intervalQuantifier"] == 300
+
+
+def test_an_hourly_only_window_reports_the_hourly_cadence(server):
+    # A window entirely inside the hourly part of the mixed series: the reported cadence is 1 hour.
+    stats = _history_range(
+        server, "vm-0001", ["cpu|usage_average"], "HOURS", 1, fx.EPOCH_MS - 25 * 86400000, fx.EPOCH_MS - 20 * 86400000
+    )
+    stat = stats["cpu|usage_average"]
+    stamps = stat["timestamps"]
+    assert {stamps[i + 1] - stamps[i] for i in range(len(stamps) - 1)} == {3600000}
+    assert stat["intervalQuantifier"] == 3600
+    assert stat["intervalUnit"] == "HOURS"
 
 
 def test_a_sparse_key_has_one_3_hour_hole(server):
@@ -763,15 +823,21 @@ def test_one_sample_differs_between_two_fetches_of_the_same_object_and_time():
 
 def test_stats_latest_honours_max_samples_and_current_only(server):
     two = server.handle("GET", "/resources/vm-0002/stats/latest", {"statKey": "cpu|usage_average", "maxSamples": 2})
-    assert [len(row["timestamp"]) for row in two["values"]] == [2]
+    # One entry per sample, each with a scalar timestamp and a scalar value.
+    assert [row["timestamp"] for row in two["values"]] == [
+        fx.EPOCH_MS - 2 * fx.INTERVAL_MS,
+        fx.EPOCH_MS - fx.INTERVAL_MS,
+    ]
+    assert all(isinstance(row["timestamp"], int) and isinstance(row["data"], float) for row in two["values"])
     empty = server.handle("GET", "/resources/vm-0004/stats/latest", {"statKey": "disk|requests", "maxSamples": 2})
-    assert empty["values"] == [{"timestamp": [], "data": []}]
+    assert empty["values"] == []
     trimmed = server.handle(
         "GET",
         "/resources/vm-0004/stats/latest",
         {"statKey": ["disk|requests", "cpu|usage_average"], "maxSamples": 1, "currentOnly": "true"},
     )
-    assert [len(row["timestamp"]) for row in trimmed["values"]] == [1]
+    assert len(trimmed["values"]) == 1
+    assert trimmed["values"][0]["timestamp"] == fx.EPOCH_MS - fx.INTERVAL_MS
 
 
 def test_a_1000_id_latest_query_on_the_large_estate_returns_the_last_6_hours(large):
@@ -780,7 +846,11 @@ def test_a_1000_id_latest_query_on_the_large_estate_returns_the_last_6_hours(lar
         "POST",
         "/resources/stats/latest/query",
         None,
-        {"resourceIds": ids, "statKeys": ["cpu|usage_average", "mem|usage_average", "cpu|corecount_provisioned"], "maxSamples": 500},
+        {
+            "resourceIds": ids,
+            "statKeys": ["cpu|usage_average", "mem|usage_average", "cpu|corecount_provisioned"],
+            "maxSamples": 500,
+        },
     )
     assert len(payload["values"]) == 1000
     for entry in payload["values"][:3]:
@@ -958,8 +1028,7 @@ def test_no_fixture_string_holds_a_lab_host_name():
     for size in ("small", "large"):
         server = fx.make_server(size)
         texts = [
-            json.dumps(server.handle("GET", path))
-            for path in ("/auth/sources", "/versions/current", "/adapterkinds")
+            json.dumps(server.handle("GET", path)) for path in ("/auth/sources", "/versions/current", "/adapterkinds")
         ]
         texts += [json.dumps(fx._resource_payload(obj)) for obj in server.world.objects]
         texts += [json.dumps(server.handle("GET", "/resources/vm-0001/properties"))]
