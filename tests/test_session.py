@@ -36,7 +36,7 @@ class FakeServer:
             if body.get("password") != PASSWORD:
                 raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, io.BytesIO(
                     json.dumps({"message": "bad", "echo": body.get("password")}).encode()))
-            return MockHTTPResponse({"token": TOKEN, "validity": 1_800_000, "expiresAt": 1_000_000 + 1_800_000, "roles": ["Administrator"]})
+            return MockHTTPResponse({"token": TOKEN, "validity": (1000 + 1800) * 1000, "expiresAt": "Thu Jan 01 00:46:40 UTC 1970", "roles": ["Administrator"]})
         if self.revoked or req.get_header("Authorization") != f"OpsToken {TOKEN}":
             raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, io.BytesIO(b"{}"))
         if path == "/versions/current":
@@ -122,6 +122,22 @@ def test_logout_with_server_expired_token_does_not_signal_expiry(server):
     server.revoked = True
     assert s.logout() is False
     assert seen == [] and s.state == "closed" and s.expired_at is None
+
+
+def test_login_reads_validity_as_absolute_epoch_ms(server):
+    s = make(Clock(1000.0))
+    s.login("ops-reader", PASSWORD, "Local")
+    assert s.expires_at == pytest.approx(2800.0)
+
+
+def test_login_with_validity_already_past_assumes_six_hour_window(server):
+    clock = Clock(2_000_000_000.0)
+    s = make(clock)
+    s.login("ops-reader", PASSWORD, "Local")
+    assert s.expires_at == pytest.approx(clock.t + 6 * 3600)
+    clock.t += 600
+    s.client._request("GET", "/resources")
+    assert s.expires_at == pytest.approx(clock.t + 6 * 3600)
 
 
 def test_sliding_expiry_moves_forward_on_use(server):

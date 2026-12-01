@@ -15,7 +15,11 @@ import urllib.parse
 import urllib.request
 from typing import Any, Callable, Dict, List, Optional
 
+import truststore
+
 logger = logging.getLogger("ops_metric_harvest.client")
+
+SESSION_WINDOW_S = 6 * 3600.0
 
 
 def safe_float(val: Any) -> Optional[float]:
@@ -55,17 +59,13 @@ class SessionExpiredError(OpsAuthError):
 
 
 def _make_ssl_context(verify: bool, ca_bundle: Optional[str]) -> ssl.SSLContext:
-    """Native trust store (truststore) when installed, plus an optional CA file."""
+    """Native trust store (truststore), plus an optional CA file."""
     if not verify:
         ctx = ssl.create_default_context()
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
         return ctx
-    try:
-        import truststore
-        ctx: ssl.SSLContext = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    except ImportError:  # pragma: no cover - dependency is declared
-        ctx = ssl.create_default_context()
+    ctx: ssl.SSLContext = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     if ca_bundle:
         ctx.load_verify_locations(cafile=ca_bundle)
     return ctx
@@ -105,8 +105,8 @@ class OpsClient:
         self.api_call_count = 0
         self.retry_count = 0
 
-        # Session state. validity_ms is the sliding window the server granted at log in.
-        self.validity_ms: Optional[int] = None
+        # Session state. window_s is how far each successful call pushes the expiry out.
+        self.window_s: float = SESSION_WINDOW_S
         self.token_expires_at: Optional[float] = None
         self.on_session_expired: Optional[Callable[[SessionExpiredError], None]] = None
         self._clock: Callable[[], float] = time.time
@@ -222,8 +222,8 @@ class OpsClient:
 
     def _slide(self) -> None:
         """Each successful call with a held token pushes the expiry out by the granted validity."""
-        if self.token and self.validity_ms:
-            self.token_expires_at = self._clock() + self.validity_ms / 1000.0
+        if self.token:
+            self.token_expires_at = self._clock() + self.window_s
 
     def _expire(self) -> None:
         self.token = None
@@ -251,11 +251,12 @@ class OpsClient:
 
         self.set_token(token)
         validity = data.get("validity")
-        self.validity_ms = int(validity) if isinstance(validity, (int, float)) and validity > 0 else None
-        expires = data.get("expiresAt")
-        if isinstance(expires, (int, float)) and expires > 0:
-            self.token_expires_at = expires / 1000.0
+        remaining = validity / 1000.0 - self._clock() if isinstance(validity, (int, float)) else 0.0
+        if remaining > 0:
+            self.window_s = remaining
+            self.token_expires_at = validity / 1000.0
         else:
+            self.window_s = SESSION_WINDOW_S
             self._slide()
         self.roles = list(data.get("roles") or [])
         return token
@@ -270,7 +271,6 @@ class OpsClient:
         except OpsClientError:
             released = False
         self._expire()
-        self.validity_ms = None
         return released
 
     def server_version(self) -> Dict[str, Any]:

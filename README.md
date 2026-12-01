@@ -22,7 +22,7 @@ Download the precompiled release binary for your platform from GitHub Releases, 
 
 ### From Python Source
 
-Python 3.9 or newer is supported:
+Python 3.10 or newer is supported:
 
 ```bash
 # Clone the repository

@@ -20,7 +20,7 @@
       "path": "/auth/token/acquire",
       "query": {},
       "body": {"username": "[body] string", "password": "[body] string", "authSource": "[body] string"},
-      "response": "{token, validity, expiresAt, roles}. validity and expiresAt are [int-ms].",
+      "response": "{token, validity, expiresAt, roles}. validity is the absolute expiry as an [int-ms] epoch, not a duration; expiresAt is a display string.",
       "notes": "401 on failure. The four fields above are the only ones the app reads."
     },
     {
