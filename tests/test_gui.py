@@ -454,3 +454,27 @@ def test_new_search_result_at_same_row_selects_the_new_object(qtbot, window):
         assert 'HTTP 403' in window.properties_bar.message.text()
         window.logout()
         wait_idle(qtbot, window)
+
+
+def test_removed_object_can_be_selected_again_from_one_result(qtbot, window):
+    with serve_fixture() as (url, _, _, _):
+        login(qtbot, window, url)
+        select_ledger(qtbot, window)
+        identifier = window.selected['identifier']
+        window.navigate(0)
+        window.search_edit.setText(identifier)
+        qtbot.mouseClick(window.search_button, Qt.LeftButton)
+        wait_idle(qtbot, window)
+        assert window.objects_table.rowCount() == 1
+        rect = window.objects_table.visualItemRect(window.objects_table.item(0, 0))
+        qtbot.mouseClick(window.objects_table.viewport(), Qt.LeftButton, pos=rect.center())
+        wait_idle(qtbot, window)
+        qtbot.mouseClick(window.clear_button, Qt.LeftButton)
+        assert window.selected is None
+        assert not window.objects_table.selectedItems()
+        qtbot.mouseClick(window.objects_table.viewport(), Qt.LeftButton, pos=rect.center())
+        wait_idle(qtbot, window)
+        assert window.selected['identifier'] == identifier
+        assert window.fields_button.isEnabled()
+        window.logout()
+        wait_idle(qtbot, window)

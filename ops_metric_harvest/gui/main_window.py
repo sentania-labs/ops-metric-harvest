@@ -418,7 +418,7 @@ class MainWindow(QMainWindow):
         side.addWidget(label('Scope', True))
         side.addWidget(label('Selected objects only'))
         side.addStretch()
-        self.clear_button = button('Remove object', self.clear_selection)
+        self.clear_button = button('Remove object', self.remove_object)
         side.addWidget(self.clear_button)
         split.addWidget(selected)
         split.setSizes([950, 400])
@@ -532,6 +532,13 @@ class MainWindow(QMainWindow):
                                       f'\n\nChildren\n{len(data["CHILD"])}')
         self.start_job('details', self.details_bar, 'Relationship query · ' + object_name(obj),
                        lambda stop, update: inv.details(obj, stop), done, self.load_details)
+
+    def remove_object(self):
+        self.objects_table.blockSignals(True)
+        self.objects_table.clearSelection()
+        self.objects_table.setCurrentCell(-1, -1)
+        self.objects_table.blockSignals(False)
+        self.clear_selection()
 
     def clear_selection(self):
         self.generation += 1
