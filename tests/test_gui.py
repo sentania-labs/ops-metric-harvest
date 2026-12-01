@@ -549,3 +549,44 @@ def test_packaging_failure_retry_uses_saved_journal(qtbot, window, tmp_path, mon
         assert fixture.history_calls == before
         assert not list(tmp_path.glob('*.incomplete'))
         assert not window.result.recovery_path
+
+
+
+def test_colliding_export_cannot_resume_or_remove_another_run(qtbot, window, tmp_path, monkeypatch):
+    from copy import deepcopy
+    from ops_metric_harvest.oie_export import ExportWriter
+    from ops_metric_harvest.oie_run import ScaleRun
+    finish = ExportWriter.finish
+    def fail(*args, **kwargs):
+        raise OSError('Output disk unavailable')
+    with serve_fixture() as (url, fixture, _, _):
+        login(qtbot, window, url)
+        select_ledger(qtbot, window)
+        pick_cpu(window)
+        qtbot.mouseClick(window.plan_button, Qt.LeftButton)
+        window.output_edit.setText(str(tmp_path))
+        window.stem_edit.setText('same-name')
+        monkeypatch.setattr(ExportWriter, 'finish', fail)
+        qtbot.mouseClick(window.export_button, Qt.LeftButton)
+        wait_idle(qtbot, window)
+        journal = tmp_path / 'same-name.run.incomplete'
+        original_object = window.selected['identifier']
+        saved_database = (journal / 'run.sqlite').read_bytes()
+        before = fixture.history_calls
+        monkeypatch.setattr(ExportWriter, 'finish', finish)
+        window.back_to_plan()
+        window.selected = deepcopy(window.selected)
+        window.selected['identifier'] = '00000000-0000-4000-8000-999999999999'
+        window.selected['resourceKey']['name'] = 'Different invented object'
+        qtbot.mouseClick(window.export_button, Qt.LeftButton)
+        wait_idle(qtbot, window)
+        assert window.result_title.text() == 'Export failed'
+        assert window.result is None and window.output_result.text() == ''
+        qtbot.mouseClick(window.export_bar.retry, Qt.LeftButton)
+        wait_idle(qtbot, window)
+        assert window.export_stack.currentIndex() == 0
+        assert fixture.history_calls == before
+        assert (journal / 'run.sqlite').read_bytes() == saved_database
+        old = ScaleRun(journal)
+        assert {row['object_id'] for row in old.coverage()} == {original_object}
+        old.close()

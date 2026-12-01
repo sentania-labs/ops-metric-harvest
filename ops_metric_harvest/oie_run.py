@@ -555,6 +555,13 @@ def recovery_note(path, complete=False):
     return f"Working files: {Path(path).absolute()}\n{purpose}"
 
 
+class RunExportError(RuntimeError):
+    """A failed worker that successfully opened its own recovery journal."""
+    def __init__(self, error, recovery_path):
+        super().__init__(str(error))
+        self.recovery_path = str(Path(recovery_path).absolute())
+
+
 def export_object(client, plan, stop=lambda: False, progress=lambda value: None, settings=None, resume=False):
     """Small window adapter; bulk callers consume ScaleRun.coverage as an iterator."""
     settings = settings or RunSettings(attempts=client.retries)
@@ -568,5 +575,7 @@ def export_object(client, plan, stop=lambda: False, progress=lambda value: None,
             details.append({**row, 'expired': detail == 'session expired',
                             'reason': f'{object_name(plan.obj)} · {row["field_key"]}: {display_detail}' if detail else ''})
         return result, details
+    except Exception as exc:
+        raise RunExportError(exc, run.path) from exc
     finally:
         run.close()

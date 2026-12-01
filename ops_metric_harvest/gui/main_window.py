@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
 from ..session import Session
 from ..client import OpsAuthError, OpsClientError, SessionExpiredError
 from ..engine import Inventory, Cancelled, check_cancel, ExportPlan, object_name, metric_samples
-from ..oie_run import recovery_note, RunSettings, export_object
+from ..oie_run import recovery_note, RunExportError, RunSettings, export_object
 from ..oie_csv import format_timestamp
 from .theme import apply_theme
 from .workers import Worker
@@ -134,7 +134,7 @@ class MainWindow(QMainWindow):
         def rejected(error):
             cancelled = isinstance(error, Cancelled) or worker.cancelled.is_set()
             if on_fail:
-                on_fail(cancelled)
+                on_fail(cancelled, error)
             if cancelled:
                 bar.finish('Query cancelled.')
             else:
@@ -984,17 +984,22 @@ class MainWindow(QMainWindow):
         self.progress.setValue(0)
         self.progress.setFormat('%p%')
         recovery = Path(plan.directory) / (plan.stem + '.run.incomplete')
+        failed_recovery = False
         def retry_failed():
-            if (recovery / 'run.sqlite').is_file():
+            if failed_recovery:
                 self.retry_export(plan, client.server)
             else:
                 self.back_to_plan()
-        def failed(cancelled):
+        def failed(cancelled, error):
+            nonlocal failed_recovery
+            failed_recovery = (isinstance(error, RunExportError) and
+                               error.recovery_path == str(recovery.absolute()) and
+                               (recovery / 'run.sqlite').is_file())
             self.progress.setRange(0, 100)
             self.progress.setValue(0)
             self.progress.setFormat('NOT FINISHED')
             self.result_title.setText('Export cancelled' if cancelled else 'Export failed')
-            self.output_result.setText(recovery_note(recovery) if (recovery / 'run.sqlite').is_file() else '')
+            self.output_result.setText(recovery_note(recovery) if failed_recovery else '')
         def done(value):
             result, details = value
             self.result = result

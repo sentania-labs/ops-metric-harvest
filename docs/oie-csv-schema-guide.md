@@ -258,8 +258,9 @@ recovery material and are not part of the shareable package.
 PARTIAL, cancelled, or failed runs keep `<name>.run.incomplete`. The result screen
 and read-me give its location and explain that it can be removed when resume is
 no longer needed. If saving fails, **Retry** resumes the saved run without fetching
-completed pairs again. If the filesystem prevents cleanup of a verified COMPLETE
-export, the result screen gives the remaining working folder's location and says
+completed pairs again. A new export that collides with another run name returns
+to the plan instead of resuming or removing the older run. If the filesystem
+prevents cleanup of a verified COMPLETE export, the result screen gives the remaining working folder's location and says
 it can be removed; the published export remains usable.
 
 For analysis after resume, first choose the highest pass in `coverage.csv` for
