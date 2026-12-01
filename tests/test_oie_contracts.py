@@ -40,7 +40,7 @@ def _section_table_rows(guide: str, heading: str):
     pattern = rf"^## \d+\. `{re.escape(heading)}`\s*$"
     match = re.search(pattern, guide, re.M)
     assert match, f"section for {heading!r} missing from the guide"
-    tail = guide[match.end():]
+    tail = guide[match.end() :]
     next_section = re.search(r"^## ", tail, re.M)
     block = tail[: next_section.start()] if next_section else tail
     rows = []
@@ -70,9 +70,7 @@ def test_guide_and_module_agree_on_every_column_list():
         rows = _section_table_rows(guide, SECTION_FOR_FILE[file_name])
         header = rows[0]
         assert header[:2] == ["Column", "Type"], f"{file_name}: unexpected table header"
-        guide_columns = [
-            re.match(r"`([^`]+)`", row[0]).group(1) for row in rows[1:] if row and row[0].startswith("`")
-        ]
+        guide_columns = [re.match(r"`([^`]+)`", row[0]).group(1) for row in rows[1:] if row and row[0].startswith("`")]
         assert guide_columns == columns, f"{file_name}: column order differs between guide and module"
 
 
@@ -81,7 +79,7 @@ def test_guide_key_columns_match_the_module():
     for file_name, keys in c.OIE_CSV_KEYS.items():
         _section_table_rows(guide, SECTION_FOR_FILE[file_name])
         block_start = re.search(rf"^## \d+\. `{re.escape(SECTION_FOR_FILE[file_name])}`\s*$", guide, re.M)
-        tail = guide[block_start.end(): block_start.end() + 400]
+        tail = guide[block_start.end() : block_start.end() + 400]
         key_line = re.search(r"Key: ((?:`[^`]+`[,\s]*)+)", tail)
         assert key_line, f"{file_name}: no 'Key:' line in the guide section"
         guide_keys = [part.strip().strip("`") for part in key_line.group(1).split(",")]
@@ -173,7 +171,7 @@ def test_guide_coverage_example_puts_each_value_under_its_column():
 
 def test_guide_lists_spreadsheet_safe_columns():
     guide = _read(GUIDE_PATH)
-    section = guide[guide.index("## 1."): guide.index("## 2.")]
+    section = guide[guide.index("## 1.") : guide.index("## 2.")]
     guarded = {}
     unguarded_kinds = []
     for file_name, rest in re.findall(r"^  - `([a-z]+\.csv)`: (.+)$", section, re.M):
@@ -258,8 +256,9 @@ def test_recipe_documented_example_matches_the_module_example_shape():
         (lambda d: d.pop("name"), "recipe.name:"),
         (lambda d: d.pop("plan"), "recipe.plan:"),
         (
-            lambda d: d["plan"].update({"time": {"preset": "30d", "start": "2026-11-30T14:00:00.000Z",
-                                                 "end": "2026-11-30T15:00:00.000Z"}}),
+            lambda d: d["plan"].update(
+                {"time": {"preset": "30d", "start": "2026-11-30T14:00:00.000Z", "end": "2026-11-30T15:00:00.000Z"}}
+            ),
             "recipe.plan.time:",
         ),
         (
@@ -391,10 +390,22 @@ def test_recipe_rejects_credentials_at_every_level(where, prefix, key):
             ),
             "recipe.plan.time:",
         ),
-        (lambda d: d["selection"]["expand"].update({"left_out_objects": [1]}), "recipe.selection.expand.left_out_objects[0]:"),
-        (lambda d: d["fields"][0]["metrics"][1].update({"instances": ["/var", 2]}), "recipe.fields[0].metrics[1].instances[1]:"),
-        (lambda d: d["object_overrides"][0].update({"remove_metrics": [None]}), "recipe.object_overrides[0].remove_metrics[0]:"),
-        (lambda d: d["object_overrides"][0].update({"remove_properties": [{}]}), "recipe.object_overrides[0].remove_properties[0]:"),
+        (
+            lambda d: d["selection"]["expand"].update({"left_out_objects": [1]}),
+            "recipe.selection.expand.left_out_objects[0]:",
+        ),
+        (
+            lambda d: d["fields"][0]["metrics"][1].update({"instances": ["/var", 2]}),
+            "recipe.fields[0].metrics[1].instances[1]:",
+        ),
+        (
+            lambda d: d["object_overrides"][0].update({"remove_metrics": [None]}),
+            "recipe.object_overrides[0].remove_metrics[0]:",
+        ),
+        (
+            lambda d: d["object_overrides"][0].update({"remove_properties": [{}]}),
+            "recipe.object_overrides[0].remove_properties[0]:",
+        ),
         (lambda d: d["plan"].update({"left_out_fields": [True]}), "recipe.plan.left_out_fields[0]:"),
     ],
 )
@@ -488,7 +499,7 @@ def test_auth_calls_are_the_documented_three():
 
 def test_call_list_doc_table_agrees_with_the_json():
     doc = _read(RECIPE_DOC_PATH)
-    section = doc[doc.index("## 2."): doc.index("## 3.")]
+    section = doc[doc.index("## 2.") : doc.index("## 3.")]
     rows = re.findall(r"^\| `([a-z_]+)` \| `(GET|POST) ([^`]+)` \|", section, re.M)
     assert {r[0] for r in rows} == {call["id"] for call in c.OPS_CALLS}
     assert len(rows) == len(c.OPS_CALLS)

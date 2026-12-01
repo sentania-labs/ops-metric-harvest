@@ -217,9 +217,7 @@ def _check_timestamp(value: Any, path: str, errors: List[str]) -> None:
         except ValueError:
             valid = False
     if not valid:
-        errors.append(
-            f"{path}: expected an RFC 3339 UTC timestamp with milliseconds and Z, found {value!r}"
-        )
+        errors.append(f"{path}: expected an RFC 3339 UTC timestamp with milliseconds and Z, found {value!r}")
 
 
 def _check_str_list(value: Any, path: str, errors: List[str]) -> None:
@@ -296,15 +294,13 @@ def _validate_expand(value: Any, path: str, errors: List[str]) -> None:
     how_far = expand.get("how_far")
     if how_far not in OIE_RECIPE_EXPAND_HOW_FAR:
         errors.append(
-            f"{path}.how_far: expected one of "
-            f"{'|'.join(OIE_RECIPE_EXPAND_HOW_FAR)}, found {_type_name(how_far)}"
+            f"{path}.how_far: expected one of {'|'.join(OIE_RECIPE_EXPAND_HOW_FAR)}, found {_type_name(how_far)}"
         )
     _check_int(expand.get("max_depth"), f"{path}.max_depth", errors, 1, _MAX_EXPAND_DEPTH)
     direction = expand.get("direction")
     if direction not in OIE_RECIPE_EXPAND_DIRECTIONS:
         errors.append(
-            f"{path}.direction: expected one of "
-            f"{'|'.join(OIE_RECIPE_EXPAND_DIRECTIONS)}, found {_type_name(direction)}"
+            f"{path}.direction: expected one of {'|'.join(OIE_RECIPE_EXPAND_DIRECTIONS)}, found {_type_name(direction)}"
         )
     kinds = expand.get("export_kinds")
     if kinds is not None:
@@ -336,13 +332,13 @@ def _validate_resolved_seen(value: Any, path: str, errors: List[str]) -> None:
     )
     _check_timestamp(resolved_obj.get("at"), f"{path}.at", errors)
     _check_str(resolved_obj.get("ids_sha256"), f"{path}.ids_sha256", errors)
-    _check_int(resolved_obj.get("objects"), f"{path}.objects", errors, 0, 10 ** 12)
+    _check_int(resolved_obj.get("objects"), f"{path}.objects", errors, 0, 10**12)
     _check_int(
         resolved_obj.get("failed_relationship_queries"),
         f"{path}.failed_relationship_queries",
         errors,
         0,
-        10 ** 12,
+        10**12,
     )
     by_kind = resolved_obj.get("by_kind")
     if by_kind is None:
@@ -352,10 +348,7 @@ def _validate_resolved_seen(value: Any, path: str, errors: List[str]) -> None:
     else:
         for key, count in by_kind.items():
             if isinstance(count, bool) or not isinstance(count, int) or count < 0:
-                errors.append(
-                    f"{path}.by_kind[{key}]: expected a non-negative integer, "
-                    f"found {_type_name(count)}"
-                )
+                errors.append(f"{path}.by_kind[{key}]: expected a non-negative integer, found {_type_name(count)}")
 
 
 def _validate_fields(value: Any, path: str, errors: List[str]) -> None:
@@ -410,9 +403,7 @@ def _validate_fields(value: Any, path: str, errors: List[str]) -> None:
 
         if properties is not None:
             if not isinstance(properties, list):
-                errors.append(
-                    f"{item_path}.properties: expected an array, found {_type_name(properties)}"
-                )
+                errors.append(f"{item_path}.properties: expected an array, found {_type_name(properties)}")
             else:
                 for p_index, prop in enumerate(properties):
                     p_path = f"{item_path}.properties[{p_index}]"
@@ -444,9 +435,7 @@ def _validate_plan(value: Any, path: str, errors: List[str]) -> None:
     obj = _expect_object(value, path, errors)
     if obj is None:
         return
-    _check_keys(
-        obj, ["metrics", "properties", "time", "samples", "share_safe", "left_out_fields"], path, errors
-    )
+    _check_keys(obj, ["metrics", "properties", "time", "samples", "share_safe", "left_out_fields"], path, errors)
     for key in ("metrics", "properties", "share_safe"):
         flag = obj.get(key)
         if not isinstance(flag, bool):
@@ -475,8 +464,7 @@ def _validate_plan(value: Any, path: str, errors: List[str]) -> None:
         mode = samples.get("mode")
         if mode not in OIE_RECIPE_SAMPLE_MODES:
             errors.append(
-                f"{path}.samples.mode: expected one of {'|'.join(OIE_RECIPE_SAMPLE_MODES)}, "
-                f"found {_type_name(mode)}"
+                f"{path}.samples.mode: expected one of {'|'.join(OIE_RECIPE_SAMPLE_MODES)}, found {_type_name(mode)}"
             )
         if mode == "averaged":
             _check_int(
@@ -484,7 +472,7 @@ def _validate_plan(value: Any, path: str, errors: List[str]) -> None:
                 f"{path}.samples.interval_seconds",
                 errors,
                 1,
-                10 ** 9,
+                10**9,
             )
 
     _check_str_list(obj.get("left_out_fields"), f"{path}.left_out_fields", errors)

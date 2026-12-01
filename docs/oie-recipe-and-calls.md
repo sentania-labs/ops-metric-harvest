@@ -12,7 +12,8 @@ Machine-readable companions to this page:
 A recipe is JSON. It holds choices and what was seen when they were made. It never holds
 a user name, password, token or authentication source. `ops_metric_harvest
 .oie_contract.validate_recipe` returns a list of `path: message` strings, empty when the
-document is valid.
+document is valid. A key not listed below is an error at every level, which is how a
+credential key is refused.
 
 | Path | Type | Notes |
 |---|---|---|
@@ -45,7 +46,7 @@ document is valid.
 | `object_overrides[]` | array | Optional. Each entry has `id`, and optional `remove_metrics` and `remove_properties`. |
 | `plan.metrics` | boolean | |
 | `plan.properties` | boolean | |
-| `plan.time` | object | `{"preset": "30d"}` or `{"start": ..., "end": ...}` with RFC 3339 UTC values. |
+| `plan.time` | object | `{"preset": "30d"}` or `{"start": ..., "end": ...}` with RFC 3339 UTC values, never both. The range includes `start` and excludes `end`, so `start` must be before `end`. |
 | `plan.samples` | object | `{"mode": "as_collected"}` or `{"mode": "averaged", "interval_seconds": 3600}`. |
 | `plan.share_safe` | boolean | |
 | `plan.left_out_fields[]` | array | Optional. Keys the operator excluded. |
