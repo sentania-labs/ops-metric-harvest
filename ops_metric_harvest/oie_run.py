@@ -16,6 +16,7 @@ import json
 import math
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 from threading import Event
 import time
@@ -137,6 +138,14 @@ class ScaleRun:
             raise ValueError('Invalid export name')
         path = Path(first.directory) / (first.stem + '.run.incomplete')
         path.mkdir(parents=True, exist_ok=False)
+        try:
+            return cls._build(path, client, first, plans, settings)
+        except BaseException:
+            shutil.rmtree(path, ignore_errors=True)
+            raise
+
+    @classmethod
+    def _build(cls, path, client, first, plans, settings):
         (path / 'README.txt').write_text('NOT FINISHED\nResume this run to fetch missing series.\n', encoding='utf-8')
         db = sqlite3.connect(path / 'run.sqlite')
         try:
@@ -301,12 +310,13 @@ class ScaleRun:
                 # Read the edge even from an API whose end is exclusive.
                 query_end = end + 1 if end < plan.end else end
                 stats = history(reads, plan.obj, key, begin, query_end, plan.rollup, plan.interval)
+                for stat in stats:
+                    if len(stat.get('timestamps', [])) != len(stat.get('data', [])):
+                        raise ValueError('History response has unequal timestamp and value counts')
                 samples = pending
                 pending = {}
                 for stat in stats:
                     stamps, values = stat.get('timestamps', []), stat.get('data', [])
-                    if len(stamps) != len(values):
-                        raise ValueError('History response has unequal timestamp and value counts')
                     metadata = {k: stat[k] for k in ('rollUpType', 'intervalUnit', 'intervalQuantifier') if k in stat}
                     for stamp, value in zip(stamps, values):
                         if begin <= stamp <= end and stamp < plan.end and value is not None:

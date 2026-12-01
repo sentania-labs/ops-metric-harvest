@@ -324,6 +324,36 @@ def test_invalid_sample_reports_only_written_range(tmp_path):
     run.close()
 
 
+def test_unequal_counts_keep_held_window_edge(tmp_path):
+    class Unequal(Reads):
+        def _request(self, method, path, params=None, body=None, **options):
+            data = super()._request(method, path, params, body, **options)
+            if isinstance(data, dict) and data.get('values') and body['begin'] == 2000:
+                data['values'][0]['stat-list']['stat'][0]['data'].pop()
+            return data
+    client = Unequal()
+    run = ScaleRun.create(client, [plan(tmp_path)], RunSettings(1, 2))
+    result = run.run(client)
+    assert result.status == 'PARTIAL'
+    assert [int(r['value']) for r in rows(result, 'metrics.csv')] == [0, 1, 2]
+    assert rows(result, 'coverage.csv')[0]['samples'] == '3'
+    run.close()
+
+
+def test_failed_create_leaves_no_run_folder_and_can_be_retried(tmp_path):
+    client = Reads()
+    bad = replace(plan(tmp_path), begin=6000, end=0)
+    with pytest.raises(ValueError):
+        ScaleRun.create(client, [bad], RunSettings(1, 2))
+    assert not (tmp_path / 'run.run.incomplete').exists()
+    with pytest.raises(ValueError):
+        ScaleRun.create(client, [replace(plan(tmp_path), metrics=(), props=())], RunSettings(1, 2))
+    assert not (tmp_path / 'run.run.incomplete').exists()
+    run = ScaleRun.create(client, [plan(tmp_path)], RunSettings(1, 2))
+    assert run.run(client).status == 'COMPLETE'
+    run.close()
+
+
 @pytest.mark.parametrize('stage', ['aggregate', 'zip'])
 def test_cancel_while_saving_never_publishes_complete_and_resumes_without_reads(tmp_path, stage):
     client, cancel = Reads(), Event()

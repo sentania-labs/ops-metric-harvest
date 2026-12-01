@@ -346,7 +346,7 @@ class MainWindow(QMainWindow):
         worker = self.start_job('login', self.login_bar, 'Log in', work, done, self.login, keep_cancelled=True)
         if worker:
             worker.update.connect(self.login_stage)
-            worker.finished.connect(lambda: self.session_button.setText('Not connected') if self.session is None else None)
+            worker.finished.connect(self._login_finished)
 
     def show_forbidden(self, error):
         info = self.session.info
@@ -378,6 +378,11 @@ class MainWindow(QMainWindow):
             self.load_filters()
         self.start_job('probe', self.forbidden_bar, 'Inventory read', lambda stop, update: inv.probe(), done,
                        self.retry_inventory)
+
+    def _login_finished(self):
+        self.pending_resume = None
+        if self.session is None:
+            self.session_button.setText('Not connected')
 
     def login_stage(self, current):
         stages = ['Connect', 'TLS certificate', 'Acquire token', 'Version', 'Permissions']
@@ -1145,6 +1150,7 @@ class MainWindow(QMainWindow):
 
     def _finish_logout(self):
         self._logout_pending = False
+        self.pending_resume = None
         session, self.session = self.session, None
         self.trusted_certificate = None
         self.password_edit.clear()
