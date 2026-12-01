@@ -113,13 +113,13 @@ class Session:
 
     def logout(self) -> bool:
         """Release the token on the server and drop it locally. True when the server confirmed."""
-        released = False
-        if self.client is not None:
-            released = self.client.release_token()
-        self.client = None
+        client, self.client = self.client, None
         self._info = None
         self.state = "closed"
-        return released
+        if client is None:
+            return False
+        client.on_session_expired = None
+        return client.release_token()
 
 
 __all__ = ["Session", "SessionInfo", "SessionExpiredError", "OpsAuthError"]

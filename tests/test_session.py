@@ -114,6 +114,16 @@ def test_logout_drops_token_when_release_fails(server):
     assert client.token is None and "Authorization" not in client.headers
 
 
+def test_logout_with_server_expired_token_does_not_signal_expiry(server):
+    s = make()
+    seen = []
+    s.on_expired(seen.append)
+    s.login("ops-reader", PASSWORD, "Local")
+    server.revoked = True
+    assert s.logout() is False
+    assert seen == [] and s.state == "closed" and s.expired_at is None
+
+
 def test_sliding_expiry_moves_forward_on_use(server):
     clock = Clock(1000.0)
     s = make(clock)
