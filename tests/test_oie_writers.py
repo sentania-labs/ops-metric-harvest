@@ -446,6 +446,19 @@ def test_a_file_that_appears_mid_run_is_refused_before_anything_is_closed(tmp_pa
     assert validate_csv_file(result.path) == 1
 
 
+def test_an_earlier_partial_zip_blocks_a_new_export_up_front(tmp_path):
+    (tmp_path / "export-PARTIAL.zip").write_bytes(b"earlier")
+    with pytest.raises(FileExistsError):
+        finish_simple(tmp_path)
+    assert (tmp_path / "export-PARTIAL.zip").read_bytes() == b"earlier"
+
+
+def test_a_stem_with_a_trailing_newline_is_refused(tmp_path):
+    with pytest.raises(ValueError):
+        ExportWriter(str(tmp_path), "abc\n", files=["metrics.csv"])
+    assert os.listdir(tmp_path) == []
+
+
 def test_a_second_zip_export_into_the_same_folder_is_refused_up_front(tmp_path):
     build_full(tmp_path, "COMPLETE").finish("COMPLETE")
     with pytest.raises(FileExistsError):

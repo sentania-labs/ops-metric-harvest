@@ -25,7 +25,7 @@ from .version import __version__
 
 INCOMPLETE_SUFFIX = ".incomplete"
 _SECRET_WORDS = re.compile(r"password|passwd|token|secret|credential|authorization|api[_-]?key|cookie", re.I)
-_STEM = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._ -]*$")
+_STEM = re.compile(r"[A-Za-z0-9][A-Za-z0-9._ -]*")
 
 _FILE_PURPOSE = {
     "metrics.csv": "One row per returned metric sample.",
@@ -94,7 +94,7 @@ class ExportWriter:
         run_info: Optional[Dict[str, Any]] = None,
         failed_relationship_queries: Optional[List[str]] = None,
     ):
-        if not _STEM.match(stem):
+        if not _STEM.fullmatch(stem):
             raise ValueError(f"stem {stem!r}: use letters, digits, dot, dash, underscore and space only")
         unknown = [name for name in files if name not in WRITABLE_FILES or name == "coverage.csv"]
         if unknown or not files:
@@ -114,7 +114,8 @@ class ExportWriter:
         self._tally = _Tally()
         self._done = False
         os.makedirs(directory, exist_ok=True)
-        self._refuse_existing(self._final_path("COMPLETE"))
+        for status in c.OIE_EXPORT_STATUSES:
+            self._refuse_existing(self._final_path(status))
         if os.path.exists(self.work_dir):
             raise FileExistsError(f"{self.work_dir} exists: an earlier export was left unfinished")
         os.mkdir(self.work_dir)
@@ -227,8 +228,13 @@ class ExportWriter:
 
     @staticmethod
     def _publish(source: str, final: str) -> None:
-        # A hard link fails if ``final`` appeared meanwhile; os.replace would overwrite it.
-        os.link(source, final)
+        with open(source, "rb") as reader, open(final, "xb") as writer:
+            try:
+                shutil.copyfileobj(reader, writer)
+            except BaseException:
+                writer.close()
+                os.unlink(final)
+                raise
         os.unlink(source)
 
     # -- read-me and manifest -----------------------------------------------
