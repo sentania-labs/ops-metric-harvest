@@ -1,0 +1,303 @@
+"""Stream an Operations Inventory Explorer export to disk and package it.
+
+Rows go to ``<stem>.incomplete/`` as they arrive. ``finish`` turns that folder into the
+deliverable: a plain ``metrics.csv`` when one file is enough, otherwise a ZIP holding the
+CSVs and a ``README.txt`` (and ``manifest.json`` when asked for). A run that did not
+finish cleanly is never named like one that did: the ZIP is ``<stem>-PARTIAL.zip`` or
+``<stem>-CANCELLED.zip``, its read-me and ZIP comment say so on the first line, and
+``coverage.csv`` carries the object and field pairs that were not returned.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import zipfile
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Set
+
+from . import oie_contract as c
+from .oie_csv import GAP_OUTCOMES, WRITABLE_FILES, TableWriter, format_timestamp
+from .version import __version__
+
+INCOMPLETE_SUFFIX = ".incomplete"
+_SECRET_WORDS = re.compile(r"password|passwd|token|secret|credential|authorization|api[_-]?key|cookie", re.I)
+_STEM = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._ -]*$")
+
+_FILE_PURPOSE = {
+    "metrics.csv": "One row per returned metric sample.",
+    "properties.csv": "One row per requested property that the object has.",
+    "objects.csv": "One row per exported object.",
+    "coverage.csv": "One row per requested object and field pair, with its outcome.",
+}
+
+_SPELLED = ["no", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"]
+
+
+def count_phrase(count: int, singular: str, plural: Optional[str] = None) -> str:
+    """Spell out one to nine and use digits from 10 up, with the noun in agreement."""
+    noun = singular if count == 1 else (plural or singular + "s")
+    number = _SPELLED[count] if 0 <= count <= 9 else f"{count:,}".replace(",", "")
+    return f"{number} {noun}"
+
+
+@dataclass
+class ExportResult:
+    status: str
+    path: str
+    files: Dict[str, Dict[str, Any]]
+    outcomes: Dict[str, int]
+    packaged: bool
+
+
+@dataclass
+class _Tally:
+    passes: Set[int] = field(default_factory=set)
+    outcomes: Dict[str, int] = field(default_factory=dict)
+
+
+def _walk_for_secrets(value: Any, path: str = "run_info") -> None:
+    if isinstance(value, dict):
+        for key, inner in value.items():
+            if _SECRET_WORDS.search(str(key)):
+                raise ValueError(f"{path}.{key}: credentials and tokens never go in an export")
+            _walk_for_secrets(inner, f"{path}.{key}")
+    elif isinstance(value, list):
+        for index, inner in enumerate(value):
+            _walk_for_secrets(inner, f"{path}[{index}]")
+
+
+def _one_line(text: str) -> str:
+    return " ".join(str(text).split())
+
+
+class ExportWriter:
+    """Streaming writer for one export.
+
+    ``files`` names the data files this export carries; ``coverage.csv`` is always kept.
+    A plain single ``metrics.csv`` results only when ``files`` is just ``metrics.csv``,
+    the export is not expanded, not share-safe, has no manifest, and finishes COMPLETE.
+    """
+
+    def __init__(
+        self,
+        directory: str,
+        stem: str,
+        *,
+        files: List[str],
+        expanded: bool = False,
+        share_safe: bool = False,
+        manifest: bool = False,
+        run_info: Optional[Dict[str, Any]] = None,
+        failed_relationship_queries: Optional[List[str]] = None,
+    ):
+        if not _STEM.match(stem):
+            raise ValueError(f"stem {stem!r}: use letters, digits, dot, dash, underscore and space only")
+        unknown = [name for name in files if name not in WRITABLE_FILES or name == "coverage.csv"]
+        if unknown or not files:
+            raise ValueError("files: name one or more of metrics.csv, properties.csv, objects.csv")
+        _walk_for_secrets(run_info or {})
+        self.directory = directory
+        self.stem = stem
+        self.share_safe = share_safe
+        self.manifest = manifest
+        self.expanded = expanded
+        self.run_info = dict(run_info or {})
+        self.failed_relationship_queries = [_one_line(q) for q in (failed_relationship_queries or [])]
+        self.started_at = datetime.now(timezone.utc)
+        self.work_dir = os.path.join(directory, stem + INCOMPLETE_SUFFIX)
+        self.simple = list(files) == ["metrics.csv"] and not (expanded or share_safe or manifest)
+        self._files = list(dict.fromkeys(list(files) + ["coverage.csv"]))
+        self._tally = _Tally()
+        self._done = False
+        os.makedirs(directory, exist_ok=True)
+        if os.path.exists(self.work_dir):
+            raise FileExistsError(f"{self.work_dir} exists: an earlier export was left unfinished")
+        os.mkdir(self.work_dir)
+        self._tables: Dict[str, TableWriter] = {}
+        try:
+            for name in self._files:
+                self._tables[name] = TableWriter(name, os.path.join(self.work_dir, name))
+        except BaseException:
+            self.close_tables()
+            raise
+
+    # -- rows ---------------------------------------------------------------
+
+    def _table(self, name: str) -> TableWriter:
+        if self._done:
+            raise RuntimeError("the export is finished")
+        table = self._tables.get(name)
+        if table is None:
+            raise ValueError(f"{name} is not part of this export")
+        return table
+
+    def metric(self, **row: Any) -> None:
+        self._table("metrics.csv").write(**row)
+        self._tally.passes.add(int(row["pass"]))
+
+    def property(self, **row: Any) -> None:
+        self._table("properties.csv").write(**row)
+        self._tally.passes.add(int(row["pass"]))
+
+    def object(self, **row: Any) -> None:
+        if self.share_safe and row.get("identifiers") not in (None, ""):
+            raise ValueError("objects.csv identifiers: left out of a share-safe export")
+        self._table("objects.csv").write(**row)
+
+    def coverage(self, **row: Any) -> None:
+        cells = self._table("coverage.csv").write(**row)
+        outcome = cells["outcome"]
+        self._tally.outcomes[outcome] = self._tally.outcomes.get(outcome, 0) + 1
+        self._tally.passes.add(int(cells["pass"]))
+
+    # -- finishing ----------------------------------------------------------
+
+    def close_tables(self) -> Dict[str, str]:
+        return {name: table.close() for name, table in self._tables.items()}
+
+    def __enter__(self) -> "ExportWriter":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        # Leave the .incomplete folder in place: an unfinished run must look unfinished.
+        if not self._done:
+            self.close_tables()
+
+    def finish(self, status: str) -> ExportResult:
+        """Close the files and produce the deliverable. ``status`` is one of
+        ``COMPLETE``, ``PARTIAL`` or ``CANCELLED``."""
+        if self._done:
+            raise RuntimeError("the export is finished")
+        if status not in c.OIE_EXPORT_STATUSES:
+            raise ValueError(f"status: expected one of {'|'.join(c.OIE_EXPORT_STATUSES)}, found {status!r}")
+        outcomes = self._tally.outcomes
+        gaps = sum(outcomes.get(name, 0) for name in GAP_OUTCOMES)
+        if status == "COMPLETE" and gaps:
+            raise ValueError("COMPLETE: coverage.csv holds rows with outcome failed, denied or cancelled")
+        if status == "PARTIAL" and not gaps:
+            raise ValueError("PARTIAL: coverage.csv holds no row with outcome failed, denied or cancelled")
+        if status == "CANCELLED" and not outcomes.get("cancelled"):
+            raise ValueError("CANCELLED: coverage.csv holds no row with outcome cancelled")
+
+        hashes = self.close_tables()
+        self._done = True
+        finished_at = datetime.now(timezone.utc)
+        info = {
+            name: {"rows": self._tables[name].rows, "sha256": hashes[name]} for name in self._files
+        }
+
+        if self.simple and status == "COMPLETE":
+            final = os.path.join(self.directory, "metrics.csv")
+            self._refuse_existing(final)
+            os.replace(os.path.join(self.work_dir, "metrics.csv"), final)
+            shutil.rmtree(self.work_dir)
+            info = {"metrics.csv": info["metrics.csv"]}
+            return ExportResult(status, final, info, dict(outcomes), False)
+
+        suffix = "" if status == "COMPLETE" else "-" + status
+        final = os.path.join(self.directory, f"{self.stem}{suffix}.zip")
+        self._refuse_existing(final)
+        staging = os.path.join(self.work_dir, "package.zip")
+        readme = self._readme(status, info)
+        manifest = self._manifest(status, info, finished_at) if self.manifest else None
+        stamp = finished_at.timetuple()[:6]
+        with zipfile.ZipFile(staging, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.comment = f"{c.OIE_CSV_SCHEMA} {status}".encode("ascii")
+            archive.writestr(zipfile.ZipInfo("README.txt", stamp), readme, zipfile.ZIP_DEFLATED)
+            for name in self._files:
+                archive.write(os.path.join(self.work_dir, name), name)
+            if manifest is not None:
+                archive.writestr(zipfile.ZipInfo("manifest.json", stamp), manifest, zipfile.ZIP_DEFLATED)
+        os.replace(staging, final)
+        shutil.rmtree(self.work_dir)
+        return ExportResult(status, final, info, dict(outcomes), True)
+
+    @staticmethod
+    def _refuse_existing(path: str) -> None:
+        if os.path.exists(path):
+            raise FileExistsError(f"{path} exists; an export never overwrites a file")
+
+    # -- read-me and manifest -----------------------------------------------
+
+    def _status_lines(self, status: str) -> List[str]:
+        outcomes = self._tally.outcomes
+        if status == "COMPLETE":
+            return [
+                "Every requested object and field pair was fetched.",
+                "Complete means complete against the requested export. coverage.csv lists the outcome "
+                "of each pair, including pairs that returned no samples or do not exist on the object.",
+            ]
+        missing = sum(outcomes.get(name, 0) for name in GAP_OUTCOMES)
+        pairs = count_phrase(missing, "object and field pair")
+        word = "Cancelled export" if status == "CANCELLED" else "Partial export"
+        lines = [
+            f"{word}. {pairs} {'is' if missing == 1 else 'are'} missing from the files.",
+            "Filter coverage.csv on outcome failed, denied or cancelled to list them. "
+            "Totals computed from these files are lower bounds.",
+        ]
+        return lines
+
+    def _readme(self, status: str, info: Dict[str, Dict[str, Any]]) -> str:
+        lines = [f"{c.OIE_CSV_SCHEMA} {status}"]
+        if self.failed_relationship_queries:
+            lines.append("Not in scope: " + "; ".join(self.failed_relationship_queries))
+        lines.append("")
+        lines.append("Status")
+        lines.extend(self._status_lines(status))
+        lines.append("")
+        lines.append("Files")
+        for name in self._files:
+            lines.append(f"{name}: {_FILE_PURPOSE[name]} {count_phrase(info[name]['rows'], 'row')}.")
+        if self.manifest:
+            lines.append("manifest.json: Export details and the SHA-256 of each file.")
+        lines.append("")
+        lines.append("Joins")
+        lines.append("object_id is the join key in every file.")
+        if "objects.csv" in self._files:
+            lines.append("Join metrics.csv or properties.csv to objects.csv on object_id for name and kind.")
+        lines.append("Filter coverage.csv to outcome <> 'returned' to see what is missing before trusting a total.")
+        lines.append("")
+        lines.append("Format")
+        lines.append("UTF-8, comma separated, one header row, line ends are \\n.")
+        lines.append("Timestamps are UTC with milliseconds, for example 2026-11-30T13:55:00.000Z.")
+        lines.append("A time range includes its start and excludes its end.")
+        lines.append("An empty cell means no value. A missing sample is a missing row, never a zero.")
+        lines.append("")
+        lines.append("Spreadsheet safety")
+        lines.append(
+            "A text value set in the source system that starts with =, +, -, @, a tab or a carriage "
+            "return is written with a leading apostrophe. Keys, IDs, numbers and timestamps are not changed."
+        )
+        if self.share_safe:
+            lines.append("")
+            lines.append("Share-safe")
+            lines.append(
+                "Object names, source names and source IDs are pseudonyms, the same in every file. "
+                "identifiers are left out. Free-text values are not replaced and still need review."
+            )
+        lines.append("")
+        return "\n".join(lines)
+
+    def _manifest(self, status: str, info: Dict[str, Dict[str, Any]], finished_at: datetime) -> str:
+        document: Dict[str, Any] = {
+            "schema": c.OIE_CSV_SCHEMA,
+            "app_version": __version__,
+            "status": status,
+            "started_at": format_timestamp(self.started_at),
+            "finished_at": format_timestamp(finished_at),
+            "identifiers": "share_safe" if self.share_safe else "vcf_operations",
+            "failed_relationship_queries": self.failed_relationship_queries,
+            "passes": sorted(self._tally.passes),
+            "coverage_outcomes": dict(sorted(self._tally.outcomes.items())),
+            "files": info,
+        }
+        for key, value in self.run_info.items():
+            document.setdefault(key, value)
+        return json.dumps(document, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+
+
+__all__ = ["ExportWriter", "ExportResult", "count_phrase"]

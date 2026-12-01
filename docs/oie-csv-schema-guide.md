@@ -144,6 +144,15 @@ objects, with no expansion, can be saved as a single `metrics.csv`. Anything wit
 properties, expansion or share-safe is the ZIP. The ZIP is only packaging for several
 CSVs.
 
+A run that did not finish cleanly is never named like one that did. While it runs, the
+files are in a folder named `<name>.incomplete`. A run that ends `PARTIAL` or `CANCELLED`
+is always a ZIP, even when the finished export would have been a single CSV, so that
+`coverage.csv` travels with it: the file is `<name>-PARTIAL.zip` or `<name>-CANCELLED.zip`,
+the ZIP comment and the first line of `README.txt` carry the status, and `coverage.csv`
+holds a `failed`, `denied` or `cancelled` row for every object and field pair that is
+missing. A `COMPLETE` export has no such row, and a `PARTIAL` or `CANCELLED` one has at
+least one. An export never overwrites an existing file.
+
 The ZIP also carries:
 
 - `README.txt`: the first line is the schema and the status (`COMPLETE`, `PARTIAL` or
