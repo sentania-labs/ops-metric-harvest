@@ -150,8 +150,11 @@ is always a ZIP, even when the finished export would have been a single CSV, so 
 `coverage.csv` travels with it: the file is `<name>-PARTIAL.zip` or `<name>-CANCELLED.zip`,
 the ZIP comment and the first line of `README.txt` carry the status, and `coverage.csv`
 holds a `failed`, `denied` or `cancelled` row for every object and field pair that is
-missing. A `COMPLETE` export has no such row, and a `PARTIAL` or `CANCELLED` one has at
-least one. An export never overwrites an existing file.
+missing. `coverage.csv` keeps the rows of every pass as history, and a pair counts as
+missing only when its row in the highest pass that covers it is `failed`, `denied` or
+`cancelled`, so a later pass that returns a pair clears an earlier failure of that pair.
+A `COMPLETE` export has no missing pair, and a `PARTIAL` or `CANCELLED` one has at least
+one. An export never overwrites an existing file.
 
 The ZIP also carries:
 
@@ -174,8 +177,8 @@ Free-text values are not pseudonymized and still need review.
 - `metrics` to `objects` on `object_id` for name and kind.
 - `metrics` to `roots` on `object_id` to group by root. An object under two appears in
   both groups, by design.
-- `coverage` filtered to `outcome <> 'returned'` to see what is missing before trusting a
-  total.
+- `coverage` filtered to `outcome <> 'returned'` in the highest pass of each pair to see
+  what is missing before trusting a total.
 
 ## 10. Worked example (invented data)
 

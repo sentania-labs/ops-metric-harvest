@@ -317,7 +317,7 @@ class TableWriter:
         self.path = path
         self.rows = 0
         self._sha = hashlib.sha256()
-        self._buffer: List[str] = []
+        self._buffer: List[bytes] = []
         self._buffered = 0
         self._handle: Optional[BinaryIO] = open(path, "wb")
         self._emit(encode_row(c.OIE_CSV_COLUMNS[file_name]))
@@ -330,14 +330,15 @@ class TableWriter:
         return dict(zip(c.OIE_CSV_COLUMNS[self.file_name], cells))
 
     def _emit(self, line: str) -> None:
-        self._buffer.append(line)
-        self._buffered += len(line)
+        data = line.encode("utf-8")
+        self._buffer.append(data)
+        self._buffered += len(data)
         if self._buffered >= FLUSH_BYTES:
             self._flush()
 
     def _flush(self) -> None:
         if self._buffer and self._handle is not None:
-            data = "".join(self._buffer).encode("utf-8")
+            data = b"".join(self._buffer)
             self._handle.write(data)
             self._sha.update(data)
             self._buffer = []

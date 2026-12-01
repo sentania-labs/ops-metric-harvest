@@ -17,7 +17,7 @@ import shutil
 import zipfile
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from . import oie_contract as c
 from .oie_csv import GAP_OUTCOMES, WRITABLE_FILES, TableWriter, format_timestamp
@@ -113,6 +113,7 @@ class ExportWriter:
         self.simple = list(files) == ["metrics.csv"] and not (expanded or share_safe or manifest)
         self._files = list(dict.fromkeys(list(files) + ["coverage.csv"]))
         self._tally = _Tally()
+        self._latest: Dict[Tuple[str, str, str], Tuple[int, str]] = {}
         self._done = False
         os.makedirs(directory, exist_ok=True)
         for status in c.OIE_EXPORT_STATUSES:
@@ -155,7 +156,18 @@ class ExportWriter:
         cells = self._table("coverage.csv").write(**row)
         outcome = cells["outcome"]
         self._tally.outcomes[outcome] = self._tally.outcomes.get(outcome, 0) + 1
-        self._tally.passes.add(int(cells["pass"]))
+        number = int(cells["pass"])
+        self._tally.passes.add(number)
+        pair = (cells["object_id"], cells["field_type"], cells["field_key"])
+        earlier = self._latest.get(pair)
+        if earlier is None or number >= earlier[0]:
+            self._latest[pair] = (number, outcome)
+
+    def _current_outcomes(self) -> Dict[str, int]:
+        counts: Dict[str, int] = {}
+        for _, outcome in self._latest.values():
+            counts[outcome] = counts.get(outcome, 0) + 1
+        return counts
 
     # -- finishing ----------------------------------------------------------
 
@@ -178,13 +190,14 @@ class ExportWriter:
         if status not in c.OIE_EXPORT_STATUSES:
             raise ValueError(f"status: expected one of {'|'.join(c.OIE_EXPORT_STATUSES)}, found {status!r}")
         outcomes = self._tally.outcomes
-        gaps = sum(outcomes.get(name, 0) for name in GAP_OUTCOMES)
+        current = self._current_outcomes()
+        gaps = sum(current.get(name, 0) for name in GAP_OUTCOMES)
         if status == "COMPLETE" and gaps:
-            raise ValueError("COMPLETE: coverage.csv holds rows with outcome failed, denied or cancelled")
+            raise ValueError("COMPLETE: a pair in coverage.csv still has outcome failed, denied or cancelled in its latest pass")
         if status == "PARTIAL" and not gaps:
-            raise ValueError("PARTIAL: coverage.csv holds no row with outcome failed, denied or cancelled")
-        if status == "CANCELLED" and not outcomes.get("cancelled"):
-            raise ValueError("CANCELLED: coverage.csv holds no row with outcome cancelled")
+            raise ValueError("PARTIAL: no pair in coverage.csv has outcome failed, denied or cancelled in its latest pass")
+        if status == "CANCELLED" and not current.get("cancelled"):
+            raise ValueError("CANCELLED: no pair in coverage.csv has outcome cancelled in its latest pass")
 
         final = self._final_path(status)
         self._refuse_existing(final)
@@ -249,7 +262,7 @@ class ExportWriter:
     # -- read-me and manifest -----------------------------------------------
 
     def _status_lines(self, status: str) -> List[str]:
-        outcomes = self._tally.outcomes
+        outcomes = self._current_outcomes()
         if status == "COMPLETE":
             return [
                 "Every requested object and field pair was fetched.",
@@ -258,10 +271,11 @@ class ExportWriter:
             ]
         missing = sum(outcomes.get(name, 0) for name in GAP_OUTCOMES)
         pairs = count_phrase(missing, "object and field pair")
+        pairs = pairs[0].upper() + pairs[1:]
         word = "Cancelled export" if status == "CANCELLED" else "Partial export"
         lines = [
             f"{word}. {pairs} {'is' if missing == 1 else 'are'} missing from the files.",
-            "Filter coverage.csv on outcome failed, denied or cancelled to list them. "
+            "Filter coverage.csv on outcome failed, denied or cancelled in the latest pass of each pair to list them. "
             "Totals computed from these files are lower bounds.",
         ]
         return lines
@@ -284,7 +298,7 @@ class ExportWriter:
         lines.append("object_id is the join key in every file.")
         if "objects.csv" in self._files:
             lines.append("Join metrics.csv or properties.csv to objects.csv on object_id for name and kind.")
-        lines.append("Filter coverage.csv to outcome <> 'returned' to see what is missing before trusting a total.")
+        lines.append("Filter coverage.csv to outcome <> 'returned' in the latest pass of each pair to see what is missing before trusting a total.")
         lines.append("")
         lines.append("Format")
         lines.append("UTF-8, comma separated, one header row, line ends are \\n.")

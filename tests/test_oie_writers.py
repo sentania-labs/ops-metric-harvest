@@ -382,7 +382,7 @@ def test_unfinished_export_is_unmistakable(tmp_path, status):
     assert lines[0] == f"oie-csv/1.0 {status}"
     assert lines[1] == "Not in scope: descendants of esx-quay-b-07"
     assert any(r["outcome"] in ("failed", "cancelled") for r in coverage)
-    assert "one object and field pair is missing" in "\n".join(lines)
+    assert "One object and field pair is missing" in "\n".join(lines)
 
 
 def test_a_cancelled_single_metrics_file_still_becomes_a_zip(tmp_path):
@@ -491,6 +491,59 @@ def test_run_info_that_cannot_be_json_is_refused_up_front(tmp_path, bad):
     with pytest.raises((TypeError, ValueError)):
         ExportWriter(str(tmp_path), "export", files=["metrics.csv"], manifest=True, run_info=bad)
     assert os.listdir(tmp_path) == []
+
+
+FAILED = dict(outcome="failed", samples=None, first_timestamp=None, last_timestamp=None, requested_rollup=None,
+              requested_interval_seconds=None, actual_interval_seconds=None, largest_gap_seconds=None)
+
+
+def test_a_later_pass_that_returns_a_pair_clears_its_gap(tmp_path):
+    writer = ExportWriter(str(tmp_path), "export", files=["metrics.csv"], manifest=True)
+    writer.metric(**metric_row())
+    writer.coverage(**coverage_row(**FAILED))
+    writer.coverage(**coverage_row(**{"pass": 2}))
+    result = writer.finish("COMPLETE")
+    with zipfile.ZipFile(result.path) as archive:
+        rows = list(csv.DictReader(archive.read("coverage.csv").decode().splitlines()))
+    assert [(r["pass"], r["outcome"]) for r in rows] == [("1", "failed"), ("2", "returned")]
+
+
+def test_a_pair_that_still_fails_in_the_latest_pass_stays_a_gap(tmp_path):
+    writer = ExportWriter(str(tmp_path), "export", files=["metrics.csv"])
+    writer.coverage(**coverage_row(**FAILED))
+    writer.coverage(**coverage_row(**{"pass": 2}, **FAILED))
+    with pytest.raises(ValueError):
+        writer.finish("COMPLETE")
+    with zipfile.ZipFile(writer.finish("PARTIAL").path) as archive:
+        assert "One object and field pair is missing" in archive.read("README.txt").decode()
+
+
+def test_a_pair_returned_then_failed_in_a_later_pass_is_a_gap(tmp_path):
+    writer = ExportWriter(str(tmp_path), "export", files=["metrics.csv"])
+    writer.coverage(**coverage_row())
+    writer.coverage(**coverage_row(**{"pass": 2}, **FAILED))
+    with pytest.raises(ValueError):
+        writer.finish("COMPLETE")
+
+
+def test_a_cancelled_pair_is_not_cleared_by_another_pairs_return(tmp_path):
+    writer = ExportWriter(str(tmp_path), "export", files=["metrics.csv"])
+    writer.coverage(**coverage_row(**dict(FAILED, outcome="cancelled")))
+    writer.coverage(**coverage_row(object_id=OBJ_B, **{"pass": 2}))
+    with pytest.raises(ValueError):
+        writer.finish("COMPLETE")
+    assert writer.finish("CANCELLED").path.endswith("export-CANCELLED.zip")
+
+
+def test_text_that_cannot_be_utf8_is_refused_at_write_time(tmp_path):
+    writer = ExportWriter(str(tmp_path), "export", files=["objects.csv"])
+    with pytest.raises(ValueError):
+        writer.object(**object_row(name="vm\ud800"))
+    writer.object(**object_row())
+    writer.coverage(**coverage_row())
+    result = writer.finish("COMPLETE")
+    with zipfile.ZipFile(result.path) as archive:
+        assert len(archive.read("objects.csv").decode("utf-8").splitlines()) == 2
 
 
 def test_a_second_zip_export_into_the_same_folder_is_refused_up_front(tmp_path):
