@@ -48,7 +48,7 @@ def test_client_secret_redaction():
 
 def test_client_pagination(mock_client):
     # HostSystem is configured across 2 pages of 2 items each
-    hosts = mock_client.search_resources("HostSystem", page_size=2)
+    hosts = mock_client.search_resources("HostSystem", page_size=2, adapter_kind="VMWARE")
     assert len(hosts) == 4
     names = [h["name"] for h in hosts]
     assert "esx-prod-01.int.sentania.net" in names

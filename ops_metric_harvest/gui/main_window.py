@@ -305,7 +305,7 @@ class MainWindow(QMainWindow):
             if request.get("relation"):
                 rid, direction = request["relation"]
                 return client.relationship_page(rid, direction, request["page"])
-            return client.resource_page(selector.resource_kind, selector.adapter_kind,
+            return client.resource_page(selector.resource_kind, selector.adapter_kind or "VMWARE",
                                         request["query"], request["page"])
         def show(result):
             if "resolve" not in request and not request.get("relation"):
@@ -351,7 +351,7 @@ class MainWindow(QMainWindow):
                 if stop():
                     break
                 if selector.selection_mode in ("all", "search"):
-                    result = client.resource_page(selector.resource_kind, selector.adapter_kind,
+                    result = client.resource_page(selector.resource_kind, selector.adapter_kind or "VMWARE",
                                                   selector.search_query, page_size=1)
                     counts[self.count_key(selector)] = result["total"]
             return counts
