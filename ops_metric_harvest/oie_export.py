@@ -228,12 +228,20 @@ class ExportWriter:
 
     @staticmethod
     def _publish(source: str, final: str) -> None:
-        with open(source, "rb") as reader, open(final, "xb") as writer:
+        try:
+            os.link(source, final)
+        except FileExistsError:
+            raise
+        except OSError:
+            part = final + ".part"
             try:
-                shutil.copyfileobj(reader, writer)
+                with open(source, "rb") as reader, open(part, "xb") as writer:
+                    shutil.copyfileobj(reader, writer)
+                ExportWriter._refuse_existing(final)
+                os.replace(part, final)
             except BaseException:
-                writer.close()
-                os.unlink(final)
+                if os.path.lexists(part):
+                    os.unlink(part)
                 raise
         os.unlink(source)
 

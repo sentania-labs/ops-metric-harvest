@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import json
 import os
+import shutil
 import subprocess
 import sys
 import textwrap
@@ -457,6 +458,32 @@ def test_a_stem_with_a_trailing_newline_is_refused(tmp_path):
     with pytest.raises(ValueError):
         ExportWriter(str(tmp_path), "abc\n", files=["metrics.csv"])
     assert os.listdir(tmp_path) == []
+
+
+def test_a_filesystem_without_hard_links_still_publishes_whole_files(tmp_path, monkeypatch):
+    def no_links(source, final):
+        raise OSError(1, "Operation not permitted")
+
+    monkeypatch.setattr(os, "link", no_links)
+    result = finish_simple(tmp_path).finish("COMPLETE")
+    assert validate_csv_file(result.path) == 1
+    assert sorted(os.listdir(tmp_path)) == ["metrics.csv"]
+
+
+def test_a_failed_copy_leaves_nothing_under_the_deliverable_name(tmp_path, monkeypatch):
+    def no_links(source, final):
+        raise OSError(1, "Operation not permitted")
+
+    def broken_copy(reader, writer):
+        writer.write(b"half")
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(os, "link", no_links)
+    monkeypatch.setattr(shutil, "copyfileobj", broken_copy)
+    with pytest.raises(OSError):
+        finish_simple(tmp_path).finish("COMPLETE")
+    assert not (tmp_path / "metrics.csv").exists()
+    assert not (tmp_path / "metrics.csv.part").exists()
 
 
 def test_a_second_zip_export_into_the_same_folder_is_refused_up_front(tmp_path):
