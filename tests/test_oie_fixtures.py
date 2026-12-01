@@ -488,7 +488,7 @@ def test_ip_addresses_are_unique_per_object(server):
     ids = [row["identifier"] for row in server.world.objects if row["resourceKindKey"] == "VirtualMachine"]
     body = {"resourceIds": ids, "propertyKeys": ["summary|ipAddress"]}
     values = server.handle("POST", "/resources/properties/latest/query", None, body)["values"]
-    addresses = [row["property-list"][0]["values"][0] for row in values]
+    addresses = [row["property-list"][0]["values"][0]["values"][0] for row in values]
     assert len(addresses) == len(ids) == len(set(addresses))
 
 
@@ -798,7 +798,9 @@ def test_properties_query_separates_text_numbers_empty_and_null(server):
             ],
         },
     )
-    listed = {row["key"]: row for row in payload["values"][0]["property-list"]}
+    listed = {row["key"]: row["values"] for row in payload["values"][0]["property-list"]}
+    assert all(len(samples) == 1 for samples in listed.values())
+    listed = {key: samples[0] for key, samples in listed.items()}
     assert listed["summary|guest|fullName"]["values"] == ["Ubuntu 22.04.3 LTS"]
     assert listed["config|hardware|numVirtualPhysDisk"]["data"] == [2]
     assert listed["summary|nics"]["values"] == [""]
@@ -826,7 +828,7 @@ def test_a_property_that_is_structured_json_round_trips(server):
     )
     import json
 
-    row = payload["values"][0]["property-list"][0]["values"][0]
+    row = payload["values"][0]["property-list"][0]["values"][0]["values"][0]
     assert json.loads(row) == [fx.CYCLE_VOLUME, fx.CYCLE_POOL]
 
 

@@ -1132,14 +1132,14 @@ class FixtureServer:
             listed = []
             for key in keys:
                 value, kind = _property_value(obj, key)
-                entry: Dict[str, Any] = {"key": key, "timestamps": [EPOCH_MS]}
+                sample: Dict[str, Any] = {"timestamps": [EPOCH_MS]}
                 if kind == "number":
-                    entry["data"] = [value]
+                    sample["data"] = [value]
                 elif kind == "null":
-                    entry["values"] = [None]
+                    sample["values"] = [None]
                 else:
-                    entry["values"] = ["" if value is None else value]
-                listed.append(entry)
+                    sample["values"] = ["" if value is None else value]
+                listed.append({"key": key, "values": [sample]})
             if listed:
                 values.append({"objectId": identifier, "property-list": listed})
         return {"values": values}
