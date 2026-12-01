@@ -78,7 +78,7 @@ EDGE_SAMPLE = EPOCH_MS - 43200000
 #: Objects with a named quirk, listed by ``describe_fixture``.
 QUIRKS: Dict[str, str] = {
     "ds-0001": "Datastore under both Quay-A and Quay-B: a shared descendant of two roots",
-    "vm-dup-01": "Duplicate name build-agent, first of three under Quay-A",
+    "vm-dup-01": "Duplicate name build-agent, first of three under Quay-A, Quay-B and Quay-C",
     "vm-ledger-01": "Duplicate name ledger-db-01, first of two in the vCenter source",
     "vol-ledger": "Duplicate name ledger-db-01 in the storage source",
     "vm-0003": "3-hour hole in the middle of the range, 5-minute keys",
@@ -293,7 +293,7 @@ _STATKEYS: Dict[str, List[Dict[str, Any]]] = {
             "defaultMonitored": False,
         },
         {
-            "key": "pool:iops",
+            "key": "pool:*|iops",
             "name": "Pool IOPS",
             "unit": "number/sec",
             "dataType": "numeric",
@@ -333,7 +333,7 @@ _STATKEYS: Dict[str, List[Dict[str, Any]]] = {
             "defaultMonitored": False,
         },
         {
-            "key": "pool:iops",
+            "key": "pool:*|iops",
             "name": "Pool IOPS",
             "unit": "number/sec",
             "dataType": "numeric",
@@ -353,7 +353,7 @@ _STATKEYS: Dict[str, List[Dict[str, Any]]] = {
             "defaultMonitored": True,
         },
         {
-            "key": "volume:iops",
+            "key": "volume:*|iops",
             "name": "Volume IOPS",
             "unit": "number/sec",
             "dataType": "numeric",
@@ -362,7 +362,7 @@ _STATKEYS: Dict[str, List[Dict[str, Any]]] = {
             "defaultMonitored": False,
         },
         {
-            "key": "volume:latency",
+            "key": "volume:*|latency",
             "name": "Volume Latency",
             "unit": "ms",
             "dataType": "numeric",
@@ -437,9 +437,9 @@ _INSTANCES: Dict[str, Dict[str, List[str]]] = {
     "mem:*|usage_average": {"VirtualMachine": ["nic0", "nic1", "nic2"]},
     "guestfilesystem:*|usage": {"VirtualMachine": ["/", "/var", "/tmp"]},
     # Invented kinds carry instance names of their own, so no code path relies on a vSphere shape.
-    "pool:iops": {"VirtualMachine": ["0", "1"], "StoragePool": ["0", "1"], "ResPool": ["0", "1", "2"]},
-    "volume:iops": {"StorageVolume": ["0", "1"]},
-    "volume:latency": {"StorageVolume": ["0", "1", "2"]},
+    "pool:*|iops": {"VirtualMachine": ["0", "1"], "StoragePool": ["0", "1"], "ResPool": ["0", "1", "2"]},
+    "volume:*|iops": {"StorageVolume": ["0", "1"]},
+    "volume:*|latency": {"StorageVolume": ["0", "1", "2"]},
 }
 
 #: Ordinal 1 is the newest object. cpu 4, 4, 2, 8, 4, 4   mem 3, 1, 3, 2, 3, 3
@@ -618,6 +618,7 @@ class _World:
     def __init__(self, counts: Dict[str, int]) -> None:
         self.counts = counts
         self.objects: List[Dict[str, Any]] = []
+        self.by_id: Dict[str, Dict[str, Any]] = {}
         self.children: Dict[str, List[str]] = {}
         self.parents: Dict[str, List[str]] = {}
         self.stat_keys: Dict[str, List[str]] = {}
@@ -677,6 +678,7 @@ class _World:
             "resourceIdentifiers": [{"name": "Unit Number", "value": str(self._index), "encoded": False}],
         }
         self.objects.append(obj)
+        self.by_id[identifier] = obj
         self.children[identifier] = []
         self.parents[identifier] = list(parents)
         for parent in parents:
@@ -840,10 +842,7 @@ def _world(size: str = "small") -> _World:
 
 
 def _object_by_id(world: _World, identifier: str) -> Optional[Dict[str, Any]]:
-    for obj in world.objects:
-        if obj["identifier"] == identifier:
-            return obj
-    return None
+    return world.by_id.get(identifier)
 
 
 # ---------------------------------------------------------------------------

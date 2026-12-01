@@ -199,7 +199,7 @@ def test_two_unrelated_hierarchies_have_their_own_keys(server):
     vm_keys = {row["key"] for row in vm["resourceTypeAttributes"]}
     volume_keys = {row["key"] for row in volume["resourceTypeAttributes"]}
     assert {"cpu|usage_average", "guestfilesystem:*|usage"} <= vm_keys
-    assert {"volume|used", "volume:iops"} <= volume_keys
+    assert {"volume|used", "volume:*|iops"} <= volume_keys
     assert not vm_keys & volume_keys
 
 
@@ -498,6 +498,18 @@ def test_cpu_and_memory_usage_samples_follow_the_usage_rule_for_instanced_keys_t
     # The usage rule runs from 17.5 to 24.5 percent; the generic rule climbs to 99.
     assert stat["data"]
     assert all(17.5 <= value <= 24.5 for value in stat["data"])
+
+
+@pytest.mark.parametrize("size", ["small", "large"])
+def test_no_object_lists_a_stat_key_twice(size):
+    server = fx.make_server(size)
+    for identifier in ("sap-0001", "pool-0001", "vm-0001", "vol-0001", "vol-ledger", "snap-0001"):
+        keys = list(server.handle("GET", f"/resources/{identifier}/statkeys"))
+        assert len(keys) == len(set(keys)), identifier
+    volume = server.handle("GET", "/resources/vol-0001/statkeys")
+    assert {"volume:0|iops", "volume:1|iops", "volume:0|latency", "volume:2|latency"} <= set(volume)
+    latest = server.handle("GET", "/resources/vol-0001/stats/latest")
+    assert len(latest["values"]) == len(volume)
 
 
 def test_a_template_lists_no_keys_at_all(server):
