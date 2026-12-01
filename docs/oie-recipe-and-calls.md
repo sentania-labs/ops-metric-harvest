@@ -170,18 +170,19 @@ and the objects holding an awkward shape.
 | Template with no data | `vm-tpl-0001` |
 | Instanced keys with differing counts | `vm-0001` to `vm-0006` |
 | Key present on most objects, not all | `cpu\|readyPct`, absent on `vm-0001` to `vm-0006` |
-| Children call answers 403 | `host-0003` |
+| Children call answers 403 | `host-0003`, on `relationships` and on `bulk_relationships` with `CHILD` or `DESCENDANT` |
 | Property call answers 403 | `host-0004` |
 | History call never succeeds | `vm-0006` |
 | 429 with a `Retry-After` header on the third history call | once per server |
-| Sample on a window edge, one differing value | `vm-0010`, `vm-0011` at `2025-11-30T01:20:00.000Z` |
+| Sample on a window edge, one differing value | `vm-0011`, key `cpu\|usage_average`, at `2025-11-30T01:20:00.000Z`: a window that begins exactly on it returns a different value than a window that begins earlier |
 | Server-side page cap below what is asked | any paged call, cap 1000 |
 
 `stats_query` also answers `intervalQuantifier` as an integer count of seconds, beside
-the `intervalUnit` the request asked for. The count is the cadence the samples were
-collected at, whatever interval was requested: the fixture does not roll samples up, so the
-labelled interval always matches the spacing of the timestamps. With `NONE` there is no
-`intervalQuantifier`. Times on the wire are integer epoch
+the `intervalUnit` the request asked for, so the two are not a count and its unit: read
+`intervalQuantifier` as seconds alone. The count is the cadence the samples were collected at
+(the most common spacing of the timestamps), whatever interval was requested: the fixture does
+not roll samples up. With `NONE` there is no `intervalQuantifier` and `intervalUnit` is the
+unit the samples were collected in. Times on the wire are integer epoch
 milliseconds throughout.
 
 ## 3. Authentication

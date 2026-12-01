@@ -72,7 +72,7 @@ LARGE_COUNTS: Dict[str, int] = {
 #: The pool holding a branch of volumes, and its first volume, whose child list repeats the pool.
 CYCLE_POOL = "sap-0001"
 CYCLE_VOLUME = "vol-0001"
-#: The last volume of the first pool, whose samples fall exactly on a 12-hour window edge.
+#: The sample 12 hours before ``EPOCH_MS``: the one ``vm-0011`` returns differently when a window begins on it.
 EDGE_SAMPLE = EPOCH_MS - 43200000
 
 #: Objects with a named quirk, listed by ``describe_fixture``.
@@ -87,7 +87,7 @@ QUIRKS: Dict[str, str] = {
     "vm-0005": "hourly disk|requests beside 5-minute keys",
     "vm-0006": "history call never succeeds",
     "vol-0001": "child list repeats the pool sap-0001: a cycle",
-    "vm-0011": "one sample at the 12-hour window edge differs between passes",
+    "vm-0011": "the sample at the 12-hour edge has a different value when a window begins exactly on it",
     "host-0003": "children call answers 403",
     "host-0004": "property call answers 403",
     "vm-tpl-0001": "template with no data at all",
@@ -456,7 +456,7 @@ _NO_SAMPLES = {"vm-0004": {"disk|requests"}}
 #: 5-minute samples for the last 14 days, hourly before that.
 _MIXED = {"vm-0001": {"cpu|usage_average"}}
 _HOLED = {"vm-0003": {"cpu|usage_average", "mem|usage_average"}}
-#: A sample that differs between two fetches: the value on vm-0011 at ``EDGE_SAMPLE``.
+#: The value on vm-0011 at ``EDGE_SAMPLE`` is offset when the window begins on it, so two overlapping fetches disagree.
 _EDGE_CONFLICT_OFFSET = 1.5
 _EDGE_CONFLICT = "vm-0011"
 
@@ -547,8 +547,7 @@ def _series(obj_id: str, key: str, begin: int, end: int):
         return stamps, data, actual, gap, "MINUTES", 60
 
     pairs = _pairs(SAMPLES_5M, INTERVAL_MS, key)
-    if obj_id == _EDGE_CONFLICT and key == "cpu|usage_average":
-        # One sample differs between the two passes, so a conflict is recorded at the join.
+    if obj_id == _EDGE_CONFLICT and key == "cpu|usage_average" and begin == EDGE_SAMPLE:
         pairs = list(pairs)
         for position, (stamp, value) in enumerate(pairs):
             if stamp == EDGE_SAMPLE:
@@ -1217,6 +1216,8 @@ class FixtureServer:
         requested = [item for item in (body.get("resourceIds") or []) if _object_by_id(self.world, item)]
         if not requested:
             raise FixtureError(404, "no such object")
+        if relation in {"CHILD", "DESCENDANT"} and "host-0003" in requested:
+            raise FixtureError(403, "Forbidden")
         deep = relation in {"DESCENDANT", "ANCESTOR"}
         depth = int(body.get("hierarchyDepth", 10) or 10) if deep else 1
         upward = relation in {"PARENT", "ANCESTOR"}

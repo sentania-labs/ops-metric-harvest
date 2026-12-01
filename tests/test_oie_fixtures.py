@@ -401,6 +401,15 @@ def test_bulk_descendant_walk_terminates_on_a_cycle_in_both_sizes(size):
     assert sum(1 for row in rows if row["resource"]["identifier"] == fx.CYCLE_POOL) == 1
 
 
+@pytest.mark.parametrize("relation", ["CHILD", "DESCENDANT"])
+def test_a_bulk_children_query_on_host_0003_is_403(server, relation):
+    with pytest.raises(fx.FixtureError) as info:
+        _bulk(server, relation, ["host-0003"])
+    assert info.value.status == 403
+    assert _bulk(server, "PARENT", ["host-0003"])["resourcesRelations"]
+    assert _bulk(server, "CHILD", ["host-0001"])["resourcesRelations"]
+
+
 def test_bulk_relationships_404_when_no_id_exists(server):
     with pytest.raises(fx.FixtureError) as info:
         server.handle(
@@ -581,7 +590,7 @@ def test_the_interval_quantifier_is_the_collected_cadence_in_seconds_whatever_wa
     stats = _history(server, "vm-0002", ["cpu|usage_average"], unit, quantifier)
     stat = stats["cpu|usage_average"]
     stamps = stat["timestamps"]
-    # The labelled interval is the real spacing of the samples, not the requested one.
+    # The quantifier counts seconds and is the real spacing of the samples, not the requested one.
     assert {stamps[i + 1] - stamps[i] for i in range(len(stamps) - 1)} == {stat["intervalQuantifier"] * 1000}
     assert stat["intervalQuantifier"] == 300
     assert stat["intervalUnit"] == unit
@@ -677,27 +686,32 @@ def test_samples_exactly_on_window_edges(server):
     assert stat["timestamps"] == [boundary]
 
 
-def test_one_sample_differs_between_two_fetches(server):
-    boundary = fx.EPOCH_MS - 43200000
-    first = server.handle(
+def _edge_value(resource, begin):
+    payload = fx.make_server("small").handle(
         "POST",
         "/resources/stats/query",
         None,
         {
-            "resourceId": ["vm-0010", "vm-0011"],
+            "resourceId": [resource],
             "statKey": ["cpu|usage_average"],
-            "begin": boundary - 300000,
-            "end": boundary + 300000,
+            "begin": begin,
+            "end": fx.EDGE_SAMPLE + 300000,
             "intervalType": "MINUTES",
             "intervalQuantifier": 5,
             "rollUpType": "AVG",
         },
     )
-    values = {entry["resourceId"]: entry["stat-list"]["stat"][0] for entry in first["values"]}
-    same_time = {stamp for stamp in values["vm-0010"]["timestamps"]} & set(values["vm-0011"]["timestamps"])
-    assert boundary in same_time
-    index = values["vm-0011"]["timestamps"].index(boundary)
-    assert values["vm-0011"]["data"][index] != values["vm-0010"]["data"][index]
+    stat = payload["values"][0]["stat-list"]["stat"][0]
+    return stat["data"][stat["timestamps"].index(fx.EDGE_SAMPLE)]
+
+
+def test_one_sample_differs_between_two_fetches_of_the_same_object_and_time():
+    # The same object, key and time, fetched by a window that contains it and by one that begins on it.
+    wide = _edge_value("vm-0011", fx.EDGE_SAMPLE - 3600000)
+    narrow = _edge_value("vm-0011", fx.EDGE_SAMPLE)
+    assert wide != narrow
+    assert _edge_value("vm-0011", fx.EDGE_SAMPLE - 3600000) == wide
+    assert _edge_value("vm-0010", fx.EDGE_SAMPLE - 3600000) == _edge_value("vm-0010", fx.EDGE_SAMPLE)
 
 
 # ---------------------------------------------------------------------------
