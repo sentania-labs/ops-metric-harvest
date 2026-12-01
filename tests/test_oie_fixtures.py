@@ -744,6 +744,23 @@ def test_stats_latest_honours_max_samples_and_current_only(server):
     assert [len(row["timestamp"]) for row in trimmed["values"]] == [1]
 
 
+def test_a_1000_id_latest_query_on_the_large_estate_returns_the_last_6_hours(large):
+    ids = [f"vm-{n:04d}" for n in range(1, 1001)]
+    payload = large.handle(
+        "POST",
+        "/resources/stats/latest/query",
+        None,
+        {"resourceIds": ids, "statKeys": ["cpu|usage_average", "mem|usage_average", "cpu|corecount_provisioned"], "maxSamples": 500},
+    )
+    assert len(payload["values"]) == 1000
+    for entry in payload["values"][:3]:
+        for stat in entry["stat-list"]:
+            stamps = [row["timestamp"] for row in stat["values"]]
+            assert len(stamps) == 6 * 12
+            assert stamps[-1] == fx.EPOCH_MS - fx.INTERVAL_MS
+            assert stamps[0] == fx.EPOCH_MS - 6 * 3600000
+
+
 def test_stats_latest_query_carries_object_id_and_per_key_values(server):
     payload = server.handle(
         "POST",

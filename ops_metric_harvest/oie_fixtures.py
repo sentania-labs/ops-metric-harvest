@@ -491,9 +491,12 @@ def _value_for(key: str, index: int) -> float:
     return round(float(index % 100) + 0.25, 2)
 
 
-def _pairs(count: int, step_ms: int, key: str) -> List[Tuple[int, float]]:
+def _pairs(count: int, step_ms: int, key: str, begin: int, end: int) -> List[Tuple[int, float]]:
+    """The samples of one series that fall in ``[begin, end)``; only those are generated."""
     start = _start_for(count, step_ms)
-    return [(start + index * step_ms, _value_for(key, index)) for index in range(count)]
+    first = max(0, -((start - begin) // step_ms))
+    last = min(count, -((start - end) // step_ms))
+    return [(start + index * step_ms, _value_for(key, index)) for index in range(first, last)]
 
 
 def _modal(spacings: List[int]) -> int:
@@ -521,44 +524,37 @@ def _series(obj_id: str, key: str, begin: int, end: int):
 
     if key == "disk|requests" and obj_id.startswith("vm-"):
         # An hourly key beside the 5-minute keys.
-        pairs = _pairs(SAMPLES_1H, 3600000, key)
-        stamps, data, actual, gap = _summarize(_clip(pairs, begin, end), 3600000)
+        pairs = _pairs(SAMPLES_1H, 3600000, key, begin, end)
+        stamps, data, actual, gap = _summarize(pairs, 3600000)
         return stamps, data, actual, gap, "HOURS", 3600
 
     if _MIXED.get(obj_id) and key in _MIXED[obj_id]:
-        hourly = _pairs(SAMPLES_1H, 3600000, key)
-        five = _pairs(DAY_SAMPLES, INTERVAL_MS, key)
-        boundary = five[0][0]
-        pairs = [pair for pair in hourly if pair[0] < boundary] + [pair for pair in five if pair[0] >= boundary]
-        stamps, data, _actual, gap = _summarize(_clip(pairs, begin, end), INTERVAL_MS)
+        boundary = _start_for(DAY_SAMPLES, INTERVAL_MS)
+        hourly = [pair for pair in _pairs(SAMPLES_1H, 3600000, key, begin, end) if pair[0] < boundary]
+        five = _pairs(DAY_SAMPLES, INTERVAL_MS, key, begin, end)
+        stamps, data, _actual, gap = _summarize(hourly + five, INTERVAL_MS)
         # The modal spacing of a mixed series is the collected 5 minutes, which is what is reported.
         return stamps, data, INTERVAL_MS, gap, "MINUTES", 60
 
     if _HOLED.get(obj_id) and key in _HOLED[obj_id]:
-        pairs = []
-        hole_start = None
-        for stamp, value in _pairs(SAMPLES_5M, INTERVAL_MS, key):
-            if hole_start is None:
-                hole_start = stamp + (SAMPLES_5M // 2) * INTERVAL_MS
-            if hole_start < stamp < hole_start + HOLE_MS:
-                continue
-            pairs.append((stamp, value))
-        stamps, data, actual, gap = _summarize(_clip(pairs, begin, end), INTERVAL_MS)
+        hole_start = _start_for(SAMPLES_5M, INTERVAL_MS) + (SAMPLES_5M // 2) * INTERVAL_MS
+        pairs = [
+            (stamp, value)
+            for stamp, value in _pairs(SAMPLES_5M, INTERVAL_MS, key, begin, end)
+            if not hole_start < stamp < hole_start + HOLE_MS
+        ]
+        stamps, data, actual, gap = _summarize(pairs, INTERVAL_MS)
         return stamps, data, actual, gap, "MINUTES", 60
 
-    pairs = _pairs(SAMPLES_5M, INTERVAL_MS, key)
+    pairs = _pairs(SAMPLES_5M, INTERVAL_MS, key, begin, end)
     if obj_id == _EDGE_CONFLICT and key == "cpu|usage_average" and begin == EDGE_SAMPLE:
         pairs = list(pairs)
         for position, (stamp, value) in enumerate(pairs):
             if stamp == EDGE_SAMPLE:
                 pairs[position] = (stamp, round(value + _EDGE_CONFLICT_OFFSET, 1))
                 break
-    stamps, data, actual, gap = _summarize(_clip(pairs, begin, end), INTERVAL_MS)
+    stamps, data, actual, gap = _summarize(pairs, INTERVAL_MS)
     return stamps, data, actual, gap, "MINUTES", 60
-
-
-def _clip(pairs: List[Tuple[int, float]], begin: int, end: int) -> List[Tuple[int, float]]:
-    return [pair for pair in pairs if begin <= pair[0] < end]
 
 
 def _property_value(obj: Dict[str, Any], key: str) -> Tuple[Any, str]:
