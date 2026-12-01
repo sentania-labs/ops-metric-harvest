@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import pytest
 
-from ops_metric_harvest import oie_contract as c
 from ops_metric_harvest import oie_fixtures as fx
 
 
