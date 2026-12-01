@@ -9,7 +9,7 @@ def run_gui(theme="light", screenshot=None):
     from .main_window import MainWindow
 
     app = QApplication.instance() or QApplication([sys.argv[0]])
-    app.setApplicationName("VCF Operations Metrics Explorer")
+    app.setApplicationName("Operations Inventory Explorer")
     app.setOrganizationName("sentania-labs")
     if sys.platform == "win32" and getattr(sys, "frozen", False):
         # Hide only the console created for an Explorer launch. A caller's terminal

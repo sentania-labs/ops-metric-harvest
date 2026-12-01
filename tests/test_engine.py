@@ -1,162 +1,133 @@
-"""Unit tests for CollectionEngine."""
+"""Single-object task against real loopback HTTP and the frozen CSV schema oracle."""
+import csv
+from dataclasses import replace
+import io
+import zipfile
+from uuid import UUID
 
 import pytest
-from unittest.mock import patch
 
-from ops_metric_harvest.engine import CollectionEngine, EngineError
-from ops_metric_harvest.models import (
-    CollectionGroup,
-    CollectionJob,
-    MetricSet,
-    ObjectSelector,
-    TimeRange,
-)
+from ops_metric_harvest.session import Session
+from ops_metric_harvest.engine import Inventory, ExportPlan, export_object, metric_samples
+from ops_metric_harvest.oie_fixtures import EPOCH_MS
+from ops_metric_harvest.oie_csv import validate_csv_file
+from tests.fixtures.oie_http import serve_fixture
 
 
-def test_engine_resolve_objects_all(mock_client):
-    engine = CollectionEngine(client=mock_client)
-    grp = CollectionGroup(
-        name="All Hosts",
-        resource_kind="HostSystem",
-        selector=ObjectSelector(resource_kind="HostSystem", selection_mode="all"),
-        metric_set=MetricSet(stat_keys=["cpu|capacity_usagepct_average"]),
-    )
-    cache = {}
-    objs, warns, errs = engine.resolve_group_objects(grp, cache)
-    assert len(objs) == 4
-    assert not warns
-    assert not errs
+@pytest.fixture
+def connected():
+    with serve_fixture() as (url, fixture, calls, control):
+        session = Session(url, retries=1)
+        session.login('harbor-operator', 'invented-password', 'Local Users')
+        yield session, fixture, calls, control
+        session.logout()
 
 
-def test_engine_resolve_objects_search(mock_client):
-    engine = CollectionEngine(client=mock_client)
-    grp = CollectionGroup(
-        name="Filtered VMs",
-        resource_kind="VirtualMachine",
-        selector=ObjectSelector(
-            resource_kind="VirtualMachine",
-            selection_mode="search",
-            search_query="app",
-        ),
-        metric_set=MetricSet(stat_keys=["cpu|usage_average"]),
-    )
-    cache = {}
-    objs, warns, errs = engine.resolve_group_objects(grp, cache)
-    assert len(objs) == 2
-    names = [o["name"] for o in objs]
-    assert "app-vm-01" in names
-    assert "app-vm-02" in names
+def task(session, tmp_path, name='ledger-db-01'):
+    inv = Inventory(session.client)
+    obj = next(o for o in inv.search(name) if o['resourceKey']['resourceKindKey'] == 'VirtualMachine')
+    metrics, props = inv.fields(obj)
+    metric = next(m for m in metrics if m['key'] == 'cpu|usage_average')
+    prop = next(p for p in props if p['key'] == 'summary|guest|fullName')
+    return ExportPlan(obj, (metric,), (prop,), EPOCH_MS-86400000, EPOCH_MS, 'NONE', None, str(tmp_path), 'ledger')
 
 
-def test_engine_resolve_objects_csv_header_handling(mock_client):
-    """Verify that CSV with headers does NOT parse the header row as a data record."""
-    engine = CollectionEngine(client=mock_client)
-    csv_text = "ObjectName,ResourceKind\napp-vm-01,VirtualMachine\napp-vm-02,VirtualMachine\n"
-    grp = CollectionGroup(
-        name="CSV VMs",
-        resource_kind="VirtualMachine",
-        selector=ObjectSelector(
-            resource_kind="VirtualMachine",
-            selection_mode="imported",
-            csv_content=csv_text,
-        ),
-        metric_set=MetricSet(stat_keys=["cpu|usage_average"]),
-    )
-    cache = {}
-    objs, warns, errs = engine.resolve_group_objects(grp, cache)
-    assert len(objs) == 2
-    names = [o["name"] for o in objs]
-    assert "ObjectName" not in names
-    assert "app-vm-01" in names
-    assert "app-vm-02" in names
+def read_zip(result):
+    with zipfile.ZipFile(result.path) as archive:
+        return {name: list(csv.DictReader(io.StringIO(archive.read(name).decode())))
+                for name in archive.namelist() if name.endswith('.csv')}
 
 
-def test_engine_resolve_objects_ambiguous_name(mock_client):
-    """Verify ambiguous names (multiple objects sharing name) are flagged."""
-    engine = CollectionEngine(client=mock_client)
-    grp = CollectionGroup(
-        name="Dup Test",
-        resource_kind="VirtualMachine",
-        selector=ObjectSelector(
-            resource_kind="VirtualMachine",
-            selection_mode="explicit",
-            names=["duplicate-vm"],
-        ),
-        metric_set=MetricSet(stat_keys=["cpu|usage_average"]),
-    )
-    # Supply duplicate inventory cache
-    cache = {
-        "VirtualMachine": [
-            {"resourceId": "id-1", "name": "duplicate-vm", "adapterKind": "VMWARE", "resourceKind": "VirtualMachine"},
-            {"resourceId": "id-2", "name": "duplicate-vm", "adapterKind": "VMWARE", "resourceKind": "VirtualMachine"},
-        ]
-    }
-    objs, warns, errs = engine.resolve_group_objects(grp, cache)
-    assert len(objs) == 0
-    assert any("Ambiguous name match" in w for w in warns)
+def test_single_object_task_and_schema(connected, tmp_path):
+    session, fixture, calls, _ = connected
+    plan = task(session, tmp_path)
+    assert fixture.history_calls == 0, 'Discovery must not fetch history'
+    result, detail = export_object(session.client, plan)
+    assert result.status == 'COMPLETE'
+    rows = read_zip(result)
+    assert len(rows['metrics.csv']) == 288  # 24 hours, five-minute fixture samples, exclusive end
+    assert len(rows['properties.csv']) == 1
+    assert len(rows['objects.csv']) == 1
+    assert len(rows['coverage.csv']) == 2
+    assert {r['object_id'] for file in rows.values() for r in file} == {plan.obj['identifier']}
+    assert all(int(r['pass']) == 1 for r in rows['metrics.csv'])
+    assert detail[0]['actual_interval_seconds'] == 300
+    with zipfile.ZipFile(result.path) as archive:
+        archive.extractall(tmp_path/'read')
+    for name, data in rows.items():
+        assert validate_csv_file(str(tmp_path/'read'/name)) == len(data)
+    assert calls.count(('POST', '/auth/token/acquire')) == 1
 
 
-def test_engine_cancellation(mock_client):
-    engine = CollectionEngine(client=mock_client, should_stop=lambda: True)
-    grp = CollectionGroup(
-        name="Test",
-        resource_kind="HostSystem",
-        selector=ObjectSelector(resource_kind="HostSystem", selection_mode="all"),
-        metric_set=MetricSet(stat_keys=["cpu|capacity_usagepct_average"]),
-    )
-    job = CollectionJob(name="Cancel Job", groups=[grp], time_range=TimeRange())
-    with pytest.raises(EngineError) as exc_info:
-        engine.execute(job)
-    assert "cancelled" in str(exc_info.value).lower()
+def test_property_only_has_no_history(connected, tmp_path):
+    session, fixture, _, _ = connected
+    plan = replace(task(session, tmp_path), metrics=())
+    result, _ = export_object(session.client, plan)
+    assert result.status == 'COMPLETE'
+    assert fixture.history_calls == 0
+    assert 'metrics.csv' not in result.files
+    assert len(read_zip(result)['properties.csv']) == 1
 
 
-def test_engine_resolve_objects_csv_with_resource_ids(mock_client):
-    """Verify that CSV with ResourceId / ID columns resolves objects by identifier."""
-    engine = CollectionEngine(client=mock_client)
-    # vm-001-uuid is in VMS_INVENTORY with name 'app-vm-01'
-    csv_text = "ResourceId,ResourceKind\nvm-001-uuid,VirtualMachine\n"
-    grp = CollectionGroup(
-        name="CSV by ID",
-        resource_kind="VirtualMachine",
-        selector=ObjectSelector(
-            resource_kind="VirtualMachine",
-            selection_mode="imported",
-            csv_content=csv_text,
-        ),
-        metric_set=MetricSet(stat_keys=["cpu|usage_average"]),
-    )
-    cache = {}
-    objs, warns, errs = engine.resolve_group_objects(grp, cache)
-    assert len(objs) == 1
-    assert objs[0]["resourceId"] == "vm-001-uuid"
-    assert objs[0]["name"] == "app-vm-01"
-    assert len(errs) == 0
+def test_metrics_only_plain_csv(connected, tmp_path):
+    session, _, _, _ = connected
+    plan = replace(task(session, tmp_path), props=(), objects=False)
+    result, _ = export_object(session.client, plan)
+    assert not result.packaged
+    assert validate_csv_file(result.path) == 288
 
 
-def test_engine_collection_status_error_when_all_stats_fail(mock_client):
-    from ops_metric_harvest.client import OpsClientError
-
-    engine = CollectionEngine(client=mock_client)
-    grp = CollectionGroup(
-        name="Test",
-        resource_kind="VirtualMachine",
-        selector=ObjectSelector(resource_kind="VirtualMachine", selection_mode="explicit", names=["app-vm-01"]),
-        metric_set=MetricSet(stat_keys=["cpu|usage_average"]),
-    )
-    job = CollectionJob(name="Fail Job", groups=[grp], time_range=TimeRange())
-
-    # Case 1: Stats retrieval specifically fails after objects resolve
-    with patch.object(mock_client, "get_resources_stats", side_effect=OpsClientError("Stats endpoint down")):
-        result = engine.execute(job)
-        assert result.status == "error"
-        assert len(result.errors) > 0
-        assert len(result.samples) == 0
-
-    # Case 2: Entire API fails (inventory resolution fails)
-    with patch.object(mock_client, "_request", side_effect=OpsClientError("API connection reset")):
-        result2 = engine.execute(job)
-        assert result2.status == "error"
-        assert len(result2.errors) > 0
-        assert len(result2.samples) == 0
+def test_cancel_keeps_finished_series_and_marks_rest(connected, tmp_path):
+    session, _, _, _ = connected
+    plan = task(session, tmp_path)
+    progress = []
+    result, _ = export_object(session.client, plan, lambda: bool(progress and progress[-1] == 1),
+                              lambda done, total, key: progress.append(done))
+    assert result.status == 'CANCELLED'
+    rows = read_zip(result)
+    assert len(rows['metrics.csv']) == 288
+    assert [r['outcome'] for r in rows['coverage.csv']] == ['returned', 'cancelled']
+    assert result.path.endswith('-CANCELLED.zip')
 
 
+def test_failed_history_names_object_and_http_reason(connected, tmp_path):
+    session, _, _, control = connected
+    plan = task(session, tmp_path)
+    control['failure'] = ('/resources/stats/query', 503, 'Service Unavailable')
+    result, details = export_object(session.client, plan)
+    assert result.status == 'PARTIAL'
+    assert 'ledger-db-01' in details[0]['reason'] and 'HTTP 503' in details[0]['reason']
+    assert details[1]['outcome'] == 'returned'
+    assert read_zip(result)['coverage.csv'][0]['detail'] == 'HTTP 503'
+
+
+def test_expiry_stops_remaining_requests(connected, tmp_path):
+    session, _, calls, control = connected
+    plan = task(session, tmp_path)
+    before = len(calls)
+    control['failure'] = ('/resources/stats/query', 401, 'Unauthorized')
+    result, details = export_object(session.client, plan)
+    assert session.state == 'expired'
+    assert result.status == 'CANCELLED'
+    assert [d['outcome'] for d in details] == ['denied', 'cancelled']
+    assert calls[before:] == [('POST', '/resources/stats/query')]
+
+
+def test_uuid_identity_roundtrip_and_non_vmware_kind(connected):
+    session, _, _, _ = connected
+    inv = Inventory(session.client)
+    kinds, sources = inv.filters()
+    assert len(sources) == 2 and 'StorageVolume' in kinds
+    obj = inv.search('ledger-db-01', kind='StorageVolume')[0]
+    UUID(obj['identifier'])
+    assert inv.search(obj['identifier']) == [obj]
+    assert inv.details(obj)['PARENT']
+    metrics, props = inv.fields(obj)
+    assert metrics and props
+
+
+def test_samples_deduplicate_trim_and_keep_conflicts():
+    stats = [{'timestamps': [0, 1, 1, 2, 3], 'data': [9, 10, 10, 12, 13]},
+             {'timestamps': [1, 2], 'data': [11, 12]}]
+    rows = list(metric_samples(stats, 1, 3))
+    assert [(t, v, conflict) for t, v, _, conflict in rows] == [(1, 10, 1), (1, 11, 1), (2, 12, 0)]

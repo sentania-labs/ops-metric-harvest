@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import re
+from uuid import NAMESPACE_URL, uuid5
 from typing import Any, Dict, List, Optional, Tuple
 
 from ops_metric_harvest.oie_contract import OPS_CALLS
@@ -904,13 +905,36 @@ def _stat_keys_for(world: _World, obj: Dict[str, Any]) -> List[str]:
 class FixtureServer:
     """Answers the frozen call list for one invented estate. No step or timer is needed."""
 
-    def __init__(self, size: str = "small") -> None:
+    def __init__(self, size: str = "small", *, uuid_ids: bool = True) -> None:
         self.size = size if size in {"small", "large"} else "small"
         self.world = _world(self.size)
+        self.uuid_ids = uuid_ids
+        self._public_ids = {key: str(uuid5(NAMESPACE_URL, 'https://harbor.example/objects/' + key))
+                            for key in [*self.world.by_id, *(r['identifier'] for r in self.world._adapter_rows)]}
+        self._internal_ids = {value: key for key, value in self._public_ids.items()}
         self.history_calls = 0
         self.throttle_served = False
 
     def handle(self, method: str, path: str, query: Any = None, body: Any = None) -> Any:
+        """Public IDs are stable UUIDs, matching the frozen CSV schema. Named aliases
+        remain available to focused fixture tests through uuid_ids=False."""
+        if not self.uuid_ids:
+            return self._handle(method, path, query, body)
+
+        def translate(value, mapping):
+            if isinstance(value, str):
+                return mapping.get(value, value)
+            if isinstance(value, list):
+                return [translate(v, mapping) for v in value]
+            if isinstance(value, dict):
+                return {mapping.get(k, k): translate(v, mapping) for k, v in value.items()}
+            return value
+
+        path = '/'.join(self._internal_ids.get(part, part) for part in path.split('/'))
+        result = self._handle(method, path, translate(query, self._internal_ids), translate(body, self._internal_ids))
+        return translate(result, self._public_ids)
+
+    def _handle(self, method: str, path: str, query: Any = None, body: Any = None) -> Any:
         """Return the documented response for one call, or raise ``FixtureError``."""
         query = dict(query or {})
         body = body if isinstance(body, dict) else {}
@@ -1273,9 +1297,9 @@ def _resource_payload(obj: Dict[str, Any]) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def make_server(size: str = "small") -> FixtureServer:
+def make_server(size: str = "small", *, uuid_ids: bool = True) -> FixtureServer:
     """Return a fixture server for one invented estate: ``small`` or ``large``."""
-    return FixtureServer(size)
+    return FixtureServer(size, uuid_ids=uuid_ids)
 
 
 def call_list() -> List[Dict[str, Any]]:

@@ -19,6 +19,7 @@ def apply_theme(app, theme="light"):
     filename = "lattice.qss" if theme == "light" else "lattice-dark.qss"
     # Give native checkbox indicators a visible outline on the Lattice surface.
     indicators = """
+    QLabel[heading="true"] { font-size: 16px; font-weight: 600; }
     QCheckBox::indicator { width: 14px; height: 14px; border: 1px solid palette(mid); border-radius: 2px; background: palette(base); }
     QCheckBox::indicator:checked { background: palette(highlight); border-color: palette(highlight); }
     """

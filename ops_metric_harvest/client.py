@@ -114,6 +114,8 @@ class OpsClient:
 
         # SSL context
         self.trust = "not verified" if not verify else ("system trust store and CA file" if ca_bundle else "system trust store")
+        if self.server.startswith("http://"):
+            self.trust = "HTTP (no TLS)"
         self.ctx = _make_ssl_context(verify, ca_bundle)
         if not verify:
             sys.stderr.write("WARNING: TLS certificate verification is disabled. Connection is insecure.\n")
@@ -209,7 +211,7 @@ class OpsClient:
 
             except (urllib.error.URLError, TimeoutError, ConnectionError, ssl.SSLError) as e:
                 if isinstance(e, ssl.SSLCertVerificationError) or "certificate verify failed" in str(e):
-                    raise OpsClientError(f"TLS certificate verification failed connecting to {self.server}. Add a CA file or disable certificate validation.") from None
+                    raise OpsClientError(f"TLS certificate verification failed connecting to {self.server}. Add a CA bundle or trust this certificate until log out.") from None
 
                 if attempt == self.retries:
                     clean = self._redact(str(e))

@@ -9,7 +9,8 @@ a = Analysis(
     [str(root / 'ops_metric_harvest' / 'cli.py')],
     pathex=[str(root)],
     binaries=[],
-    datas=collect_data_files('ops_metric_harvest.gui') + collect_data_files('tzdata'),
+    datas=collect_data_files('ops_metric_harvest.gui') + collect_data_files('tzdata')
+          + [(str(root / 'ops_metric_harvest' / 'oie_calls.json'), 'ops_metric_harvest')],
     hiddenimports=['ops_metric_harvest.gui.app', 'PySide6.QtWidgets', 'yaml'],
     hookspath=[],
     hooksconfig={},

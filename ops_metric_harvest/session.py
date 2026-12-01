@@ -35,6 +35,7 @@ class Session:
     """Holds a logged-in client. State is one of: closed, open, expired."""
     server: str
     ca_bundle: Optional[str] = None
+    trusted_certificate: Optional[str] = field(default=None, repr=False)
     verify: bool = True
     timeout: int = 120
     retries: int = 3
@@ -49,6 +50,11 @@ class Session:
     def _new_client(self) -> OpsClient:
         client = self.client_factory(self.server, verify=self.verify, timeout=self.timeout,
                                      retries=self.retries, ca_bundle=self.ca_bundle)
+        if self.trusted_certificate:
+            import ssl
+            client.ctx.load_verify_locations(cadata=self.trusted_certificate)
+            client.ctx.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
+            client.trust = "certificate trusted until log out"
         client._clock = self.clock
         return client
 
@@ -56,15 +62,18 @@ class Session:
         """Sources offered on the log in form. The call needs no token."""
         return self._new_client().list_auth_sources(password_only=True)
 
-    def login(self, username: str, password: str, auth_source: Optional[str] = None) -> SessionInfo:
+    def login(self, username: str, password: str, auth_source: Optional[str] = None, progress: Callable = lambda stage: None) -> SessionInfo:
         if self.state == "open":
             self.logout()
         client = self._new_client()
         client.on_session_expired = self._on_expired
         acquired = self.clock()
-        client.login(username, password, auth_source)
         try:
+            progress('Acquire token')
+            client.login(username, password, auth_source)
+            progress('Version')
             version = client.server_version()
+            progress('Permissions')
             user = client.current_user()
         except Exception:
             client.release_token()
@@ -115,6 +124,7 @@ class Session:
         """Release the token on the server and drop it locally. True when the server confirmed."""
         client, self.client = self.client, None
         self._info = None
+        self.trusted_certificate = None
         self.state = "closed"
         if client is None:
             return False

@@ -82,10 +82,10 @@ jobs:
         run: |
           if [ "${{ runner.os }}" = "Windows" ]; then
             ./dist/ops-metric-harvest.exe --help
-            ./dist/ops-metric-harvest.exe profiles validate examples/profiles/scenario_a_all_hosts.json
+            ./dist/ops-metric-harvest.exe recipe-check examples/sample-recipe.json
           else
             ./dist/ops-metric-harvest --help
-            ./dist/ops-metric-harvest profiles validate examples/profiles/scenario_a_all_hosts.json
+            ./dist/ops-metric-harvest recipe-check examples/sample-recipe.json
           fi
 
       - name: Install headless GUI runtime (Linux)
