@@ -396,6 +396,8 @@ class MainWindow(QMainWindow):
         main.addLayout(find)
         self.filter_bar = QueryBar()
         main.addWidget(self.filter_bar)
+        self.source_filter_bar = QueryBar()
+        main.addWidget(self.source_filter_bar)
         self.search_bar = QueryBar()
         main.addWidget(self.search_bar)
         self.objects_table = table(['Name', 'Resource kind', 'Adapter instance › path', 'Resource ID'])
@@ -428,19 +430,38 @@ class MainWindow(QMainWindow):
         self.pages.addWidget(page)
 
     def load_filters(self):
+        self.load_resource_kinds()
+        self.load_adapter_instances()
+
+    def load_resource_kinds(self):
+        if not self.session or not self.session.is_open():
+            return
         inv = Inventory(self.session.client)
-        def done(value):
-            self.kinds, self.sources = value
+        def done(kinds):
+            selected = self.kind_filter.currentData()
+            self.kinds = kinds
             self.kind_filter.clear()
             self.kind_filter.addItem('All resource kinds', '')
-            for key, name in sorted(self.kinds.items()):
+            for key, name in sorted(kinds.items()):
                 self.kind_filter.addItem(name, key)
+            self.kind_filter.setCurrentIndex(max(0, self.kind_filter.findData(selected)))
+        self.start_job('kind_filters', self.filter_bar, 'Resource kind query',
+                       lambda stop, update: inv.resource_kinds(stop), done, self.load_resource_kinds)
+
+    def load_adapter_instances(self):
+        if not self.session or not self.session.is_open():
+            return
+        client = self.session.client
+        def done(sources):
+            selected = self.source_filter.currentData()
+            self.sources = sources
             self.source_filter.clear()
             self.source_filter.addItem('All adapter instances', '')
-            for key, name in self.sources.items():
+            for key, name in sources.items():
                 self.source_filter.addItem(name, key)
-        self.start_job('filters', self.filter_bar, 'Adapter instance and resource kind query',
-                       lambda stop, update: inv.filters(stop), done, self.load_filters)
+            self.source_filter.setCurrentIndex(max(0, self.source_filter.findData(selected)))
+        self.start_job('source_filters', self.source_filter_bar, 'Adapter instance query',
+                       lambda stop, update: client.list_adapter_instances(), done, self.load_adapter_instances)
 
     def search(self):
         if not self.session or not self.session.is_open():
@@ -466,6 +487,11 @@ class MainWindow(QMainWindow):
                 (paths or {}).get(o['identifier']) or (self.sources.get(o.get('adapterInstanceId'), o.get('adapterInstanceId', 'Unknown'))
                     if names[object_name(o)] == 1 or paths is not None else 'Path query failed'),
                 o['identifier']] for o in rows])
+            # A new result at the same row must still be selectable by a click.
+            self.objects_table.blockSignals(True)
+            self.objects_table.clearSelection()
+            self.objects_table.setCurrentCell(-1, -1)
+            self.objects_table.blockSignals(False)
             self.object_count.setText(count(len(rows), 'object') if rows else 'No objects match.')
         self.start_job('search', self.search_bar, 'Inventory query · ' + (query or 'all objects'),
                        work, done, self.search)
@@ -520,6 +546,7 @@ class MainWindow(QMainWindow):
         self.selected_text.setText('0 objects')
         self.details_text.clear()
         self.fields_title.setText('Metrics and Properties')
+        self.properties_bar.finish()
         self.preview_title.setText('Select a row.')
         self.preview_value.clear()
         self.preview_table.setRowCount(0)
@@ -534,6 +561,8 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.fields_title)
         self.fields_bar = QueryBar()
         layout.addWidget(self.fields_bar)
+        self.properties_bar = QueryBar()
+        layout.addWidget(self.properties_bar)
         split = QSplitter()
         fields, main = pane('Metrics and Properties')
         filter_row = QHBoxLayout()
@@ -605,7 +634,10 @@ class MainWindow(QMainWindow):
         def done(data):
             if generation != self.generation:
                 return
-            self.metrics, self.props = data
+            self.metrics, self.props, property_error = data
+            self.properties_bar.finish(
+                f'Property query · {object_name(obj)}: {property_error}' if property_error else '',
+                self.load_fields if property_error else None)
             self.picked_metrics.intersection_update(m['key'] for m in self.metrics)
             self.picked_props.intersection_update(p['key'] for p in self.props)
             metric_rows = []
@@ -1081,6 +1113,13 @@ class MainWindow(QMainWindow):
         self.clear_forbidden()
         self.clear_selection()
         self.search_rows = []
+        self.kinds, self.sources = {}, {}
+        for widget, text in ((self.kind_filter, 'All resource kinds'),
+                             (self.source_filter, 'All adapter instances')):
+            widget.clear()
+            widget.addItem(text, '')
+        for bar in (self.filter_bar, self.source_filter_bar, self.properties_bar):
+            bar.finish()
         self.objects_table.setRowCount(0)
         self.pages.setCurrentIndex(0)
         self.session_button.setText('Not connected')

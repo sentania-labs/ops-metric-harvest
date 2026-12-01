@@ -42,7 +42,9 @@ Request settings take effect at the next log in.
 Queries run independently and can be cancelled. Navigation and already loaded data
 remain available. Cancellation takes effect after an in-flight request returns;
 request timeout and attempts are in Settings. Failed queries identify the object and
-HTTP reason and offer Retry. Export cancellation keeps returned data, marks unqueried
+HTTP reason and offer Retry. An adapter-instance query failure leaves resource-kind
+filters usable. A property query failure leaves discovered metrics available for
+selection, preview and export. Export cancellation keeps returned data, marks unqueried
 pairs cancelled, and saves a clearly named partial ZIP. An expired session stops
 further export requests, marks the unrequested pairs failed with the detail `session
 expired`, and saves a `-PARTIAL.zip` whose read-me and manifest say it stopped because

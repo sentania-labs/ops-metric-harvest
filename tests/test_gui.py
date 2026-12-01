@@ -361,3 +361,96 @@ def test_metric_without_samples_is_tagged_no_data_six_hours(qtbot, window):
         assert window.metric_table.item(row, 5).text() == 'No data · 6 h'
         window.logout()
         wait_idle(qtbot, window)
+
+
+@pytest.mark.parametrize('status,reason', [(403, 'Forbidden'), (404, 'Not Found')])
+def test_adapter_lookup_failure_keeps_kind_filters_and_retries_alone(qtbot, window, status, reason):
+    with serve_fixture() as (url, _, calls, control):
+        control['failure'] = ('/adapters', status, reason)
+        login(qtbot, window, url)
+        assert window.kind_filter.count() > 1
+        assert window.source_filter.count() == 1
+        assert 'Adapter instance query' in window.source_filter_bar.message.text()
+        assert f'HTTP {status} on GET /adapters' in window.source_filter_bar.message.text()
+        assert window.source_filter_bar.retry.isVisible()
+        index = window.kind_filter.findData('VirtualMachine')
+        assert index > 0
+        window.kind_filter.setCurrentIndex(index)
+        window.search_edit.setText('ledger-db-01')
+        qtbot.mouseClick(window.search_button, Qt.LeftButton)
+        wait_idle(qtbot, window)
+        assert window.search_rows
+        assert all(o['resourceKey']['resourceKindKey'] == 'VirtualMachine' for o in window.search_rows)
+        before = len(calls)
+        control['failure'] = None
+        qtbot.mouseClick(window.source_filter_bar.retry, Qt.LeftButton)
+        wait_idle(qtbot, window)
+        assert calls[before:] == [('GET', '/adapters')]
+        assert window.source_filter.count() > 1
+        assert window.kind_filter.currentData() == 'VirtualMachine'
+        assert not window.source_filter_bar.isVisible()
+        window.logout()
+        wait_idle(qtbot, window)
+
+
+@pytest.mark.parametrize('endpoint', ['catalogue', 'object', 'latest'])
+def test_property_denial_keeps_metrics_available_and_retry_recovers(qtbot, window, tmp_path, endpoint):
+    with serve_fixture() as (url, _, _, control):
+        login(qtbot, window, url)
+        select_ledger(qtbot, window)
+        obj = window.selected
+        rk = obj['resourceKey']
+        paths = {
+            'catalogue': f"/adapterkinds/{rk['adapterKindKey']}/resourcekinds/{rk['resourceKindKey']}/properties",
+            'object': f"/resources/{obj['identifier']}/properties",
+            'latest': '/resources/properties/latest/query',
+        }
+        control['failure'] = (paths[endpoint], 403, 'Forbidden')
+        window.load_fields()
+        wait_idle(qtbot, window)
+        assert window.metrics and not window.props
+        assert window.metric_table.rowCount() > 0
+        assert window.property_table.rowCount() == 0
+        assert 'Property query · ledger-db-01' in window.properties_bar.message.text()
+        assert 'HTTP 403' in window.properties_bar.message.text()
+        assert window.properties_bar.retry.isVisible()
+        pick_cpu(window)
+        row = next(i for i, m in enumerate(window.metrics) if m['key'] == 'cpu|usage_average')
+        window.metric_table.selectRow(row)
+        qtbot.mouseClick(window.preview_button, Qt.LeftButton)
+        wait_idle(qtbot, window)
+        assert window.preview_table.rowCount() == 72
+        qtbot.mouseClick(window.plan_button, Qt.LeftButton)
+        window.output_edit.setText(str(tmp_path))
+        qtbot.mouseClick(window.export_button, Qt.LeftButton)
+        wait_idle(qtbot, window)
+        assert window.result.status == 'COMPLETE'
+        assert window.result.files['metrics.csv']['rows'] == 288
+        window.navigate(1)
+        control['failure'] = None
+        qtbot.mouseClick(window.properties_bar.retry, Qt.LeftButton)
+        wait_idle(qtbot, window)
+        assert window.props and not window.properties_bar.isVisible()
+        assert 'cpu|usage_average' in window.picked_metrics
+        window.logout()
+        wait_idle(qtbot, window)
+
+
+def test_new_search_result_at_same_row_selects_the_new_object(qtbot, window):
+    with serve_fixture('large') as (url, _, _, _):
+        login(qtbot, window, url)
+        for name in ('ledger-db-01', 'esx-harbor-04'):
+            window.search_edit.setText(name)
+            qtbot.mouseClick(window.search_button, Qt.LeftButton)
+            wait_idle(qtbot, window)
+            rect = window.objects_table.visualItemRect(window.objects_table.item(0, 0))
+            qtbot.mouseClick(window.objects_table.viewport(), Qt.LeftButton, pos=rect.center())
+            wait_idle(qtbot, window)
+            assert window.selected['resourceKey']['name'] == name
+        qtbot.mouseClick(window.fields_button, Qt.LeftButton)
+        wait_idle(qtbot, window)
+        assert window.metrics and not window.props
+        assert 'esx-harbor-04' in window.properties_bar.message.text()
+        assert 'HTTP 403' in window.properties_bar.message.text()
+        window.logout()
+        wait_idle(qtbot, window)

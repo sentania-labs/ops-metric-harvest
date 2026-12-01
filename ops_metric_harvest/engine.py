@@ -9,7 +9,7 @@ from typing import Callable
 from urllib.parse import quote
 from uuid import UUID
 
-from .client import OpsAuthError, SessionExpiredError
+from .client import OpsAuthError, OpsClientError, SessionExpiredError
 from .oie_csv import classify_property_value, format_timestamp
 from .oie_export import ExportWriter
 
@@ -90,7 +90,7 @@ class Inventory:
                 return rows
             page += 1
 
-    def filters(self, stop=lambda: False):
+    def resource_kinds(self, stop=lambda: False):
         kinds = {}
         for adapter in self.client.list_adapter_kinds():
             check_cancel(stop)
@@ -99,7 +99,7 @@ class Inventory:
             for kind in data.get('resourceKind', []):
                 kinds[kind.get('key') or kind['resourceKindKey']] = kind.get('name') or kind.get('key')
         check_cancel(stop)
-        return kinds, self.client.list_adapter_instances()
+        return kinds
 
     def probe(self):
         self.client._request('GET', '/resources', params={'page': 0, 'pageSize': 1})
@@ -148,8 +148,6 @@ class Inventory:
         check_cancel(stop)
         metrics = self.client._request('GET', path + '/statkeys').get('resourceTypeAttributes', [])
         check_cancel(stop)
-        props = self.client._request('GET', path + '/properties').get('resourceTypeAttributes', [])
-        check_cancel(stop)
         keys = self.client._request('GET', '/resources/' + quote(obj['identifier'], safe='') + '/statkeys')
         catalog = {entry['key']: entry for entry in metrics}
         # Full keys are returned by the object, never invented from the catalogue.
@@ -176,6 +174,20 @@ class Inventory:
                     if group_key in groups:
                         groups[group_key]['latest'][stat['key']] = stat.get('values', [])
         check_cancel(stop)
+        metrics = sorted(groups.values(), key=lambda m: m['name'])
+        try:
+            return metrics, self.property_fields(obj, stop), None
+        except SessionExpiredError:
+            raise
+        except OpsClientError as error:
+            return metrics, [], error
+
+    def property_fields(self, obj, stop=lambda: False):
+        rk = obj['resourceKey']
+        path = '/adapterkinds/' + quote(rk['adapterKindKey'], safe='') + '/resourcekinds/' + quote(rk['resourceKindKey'], safe='')
+        check_cancel(stop)
+        props = self.client._request('GET', path + '/properties').get('resourceTypeAttributes', [])
+        check_cancel(stop)
         actual = self.client._request('GET', '/resources/' + quote(obj['identifier'], safe='') + '/properties')
         available = {p['name'] for p in actual}
         values = properties(self.client, obj, sorted(available)) if available else {}
@@ -187,7 +199,7 @@ class Inventory:
             prop_rows.append({'key': key, 'name': entry.get('name', key), 'value': value,
                               'timestamp': stamp, 'source_type': entry.get('dataType', '')})
         check_cancel(stop)
-        return sorted(groups.values(), key=lambda m: m['name']), prop_rows
+        return prop_rows
 
     def preview(self, obj, key, end_ms, stop=lambda: False):
         check_cancel(stop)

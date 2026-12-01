@@ -27,7 +27,8 @@ def connected():
 def task(session, tmp_path, name='ledger-db-01'):
     inv = Inventory(session.client)
     obj = next(o for o in inv.search(name) if o['resourceKey']['resourceKindKey'] == 'VirtualMachine')
-    metrics, props = inv.fields(obj)
+    metrics, props, error = inv.fields(obj)
+    assert error is None
     metric = next(m for m in metrics if m['key'] == 'cpu|usage_average')
     prop = next(p for p in props if p['key'] == 'summary|guest|fullName')
     return ExportPlan(obj, (metric,), (prop,), EPOCH_MS-86400000, EPOCH_MS, 'NONE', None, str(tmp_path), 'ledger')
@@ -148,14 +149,15 @@ def test_uuid_identity_roundtrip_and_non_vmware_kind(connected):
     session, _, calls, _ = connected
     inv = Inventory(session.client)
     before = len(calls)
-    kinds, sources = inv.filters()
+    kinds, sources = inv.resource_kinds(), session.client.list_adapter_instances()
     assert sorted(sources.values()) == ['sa-harbor-01', 'vc-harbor-01'] and 'StorageVolume' in kinds
     assert ('GET', '/adapters') in calls[before:] and ('GET', '/resources') not in calls[before:]
     obj = inv.search('ledger-db-01', kind='StorageVolume')[0]
     UUID(obj['identifier'])
     assert inv.search(obj['identifier']) == [obj]
     assert inv.details(obj)['PARENT']
-    metrics, props = inv.fields(obj)
+    metrics, props, error = inv.fields(obj)
+    assert error is None
     assert metrics and props
 
 
@@ -169,7 +171,7 @@ def test_samples_deduplicate_trim_and_keep_conflicts():
 def test_duplicate_names_are_told_apart_by_adapter_instance_and_path(connected):
     session, _, _, _ = connected
     inv = Inventory(session.client)
-    _, sources = inv.filters()
+    sources = session.client.list_adapter_instances()
     rows = inv.search('ledger-db-01')
     paths = inv.paths(rows, sources)
     assert len(rows) >= 2 and set(paths) == {o['identifier'] for o in rows}
