@@ -174,9 +174,24 @@ def test_guide_coverage_example_puts_each_value_under_its_column():
 def test_guide_lists_spreadsheet_safe_columns():
     guide = _read(GUIDE_PATH)
     section = guide[guide.index("## 1."): guide.index("## 2.")]
-    guard = re.search(r"untrusted text only: ([^.]+)\.", section).group(1)
-    guarded = [part.strip().strip("`") for part in guard.split(",")]
+    guarded = {}
+    unguarded_kinds = []
+    for file_name, rest in re.findall(r"^  - `([a-z]+\.csv)`: (.+)$", section, re.M):
+        for kind in re.findall(r"not when `value_kind` is `([^`]+)`", rest):
+            unguarded_kinds.append(kind)
+        guarded[file_name] = re.findall(r"`([^`]+)`", re.sub(r"\([^)]*\)", "", rest))
     assert guarded == c.OIE_SPREADSHEET_SAFE_COLUMNS
+    assert unguarded_kinds == c.OIE_SPREADSHEET_UNGUARDED_VALUE_KINDS
+
+
+def test_spreadsheet_guard_never_covers_numbers_keys_or_app_written_columns():
+    for file_name, columns in c.OIE_SPREADSHEET_SAFE_COLUMNS.items():
+        assert set(columns) <= set(c.OIE_CSV_COLUMNS[file_name])
+        assert not set(columns) & set(c.OIE_CSV_KEYS[file_name])
+        assert not set(columns) & {"timestamp", "observed_at", "source_timestamp", "outcome", "data_status"}
+    assert "value" not in c.OIE_SPREADSHEET_SAFE_COLUMNS["metrics.csv"]
+    assert c.OIE_SPREADSHEET_UNGUARDED_VALUE_KINDS == ["number"]
+    assert set(c.OIE_SPREADSHEET_UNGUARDED_VALUE_KINDS) <= set(c.OIE_VALUE_KIND_VALUES)
 
 
 # ---------------------------------------------------------------------------
@@ -357,6 +372,24 @@ def test_recipe_rejects_credentials_at_every_level(where, prefix, key):
         (
             lambda d: d["plan"].update({"time": {"start": "2026-10-31T14:00:00.000Z", "end": 5}}),
             "recipe.plan.time.end:",
+        ),
+        (
+            lambda d: d["plan"].update({"time": {"preset": "30d", "start": "2026-10-31T14:00:00.000Z"}}),
+            "recipe.plan.time:",
+        ),
+        (lambda d: d["plan"].update({"time": {"start": "2026-10-31T14:00:00.000Z"}}), "recipe.plan.time:"),
+        (lambda d: d["plan"].update({"time": {}}), "recipe.plan.time:"),
+        (
+            lambda d: d["plan"].update(
+                {"time": {"start": "2026-11-30T14:00:00.000Z", "end": "2026-11-30T14:00:00.000Z"}}
+            ),
+            "recipe.plan.time:",
+        ),
+        (
+            lambda d: d["plan"].update(
+                {"time": {"start": "2026-11-30T15:00:00.000Z", "end": "2026-11-30T14:00:00.000Z"}}
+            ),
+            "recipe.plan.time:",
         ),
         (lambda d: d["selection"]["expand"].update({"left_out_objects": [1]}), "recipe.selection.expand.left_out_objects[0]:"),
         (lambda d: d["fields"][0]["metrics"][1].update({"instances": ["/var", 2]}), "recipe.fields[0].metrics[1].instances[1]:"),

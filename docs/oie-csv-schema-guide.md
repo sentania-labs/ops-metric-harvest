@@ -22,10 +22,14 @@ The machine-readable source of truth for column lists and enum values is
   edges. The app trims to that, so 24 hours of 5-minute samples is 288 rows, not 289.
 - Empty means "no value". A missing sample is a missing row in `metrics.csv`, never a
   zero and never an empty value.
-- Spreadsheet safety applies to text columns carrying untrusted text only: `name`,
-  `value`, `unit`, `detail`. A value whose first character is `=`, `+`, `-`,
-  `@`, tab or carriage return is written with a leading apostrophe. Keys, IDs, enums,
-  numbers and timestamps are never altered.
+- Spreadsheet safety applies to text columns carrying text set in the source system, and
+  to nothing else. A value in one of them whose first character is `=`, `+`, `-`, `@`,
+  tab or carriage return is written with a leading apostrophe. Keys, IDs, enums, numbers,
+  timestamps and values the app writes itself are never altered. The columns:
+  - `objects.csv`: `name`, `kind_name`, `source_name`, `identifiers`
+  - `metrics.csv`: `instance`, `unit`
+  - `properties.csv`: `value` (not when `value_kind` is `number`), `source_type`
+  - `coverage.csv`: `detail`
 - Column order is fixed per file. New columns are added at the end and bump the minor
   version. `schema` in `manifest.json` and the first line of `README.txt` is
   `oie-csv/1.0`.

@@ -128,10 +128,18 @@ OIE_COVERAGE_OUTCOME_VALUES: List[str] = [
     "cancelled",
 ]
 
-#: Text columns carrying untrusted text, which take the spreadsheet-safety guard:
-#: the names, the property and metric values, the units and the error detail.
-#: Keys, IDs, enums, numbers and timestamps never do.
-OIE_SPREADSHEET_SAFE_COLUMNS: List[str] = ["name", "value", "unit", "detail"]
+#: Columns carrying text set in the source system, which take the spreadsheet-safety
+#: guard, per file. Numbers, keys, IDs, enums, timestamps and values the app writes
+#: itself are never guarded.
+OIE_SPREADSHEET_SAFE_COLUMNS: Dict[str, List[str]] = {
+    "objects.csv": ["name", "kind_name", "source_name", "identifiers"],
+    "metrics.csv": ["instance", "unit"],
+    "properties.csv": ["value", "source_type"],
+    "coverage.csv": ["detail"],
+}
+
+#: properties.csv ``value`` is not guarded when ``value_kind`` is one of these.
+OIE_SPREADSHEET_UNGUARDED_VALUE_KINDS: List[str] = ["number"]
 
 # ---------------------------------------------------------------------------
 # Recipe contract (oie-recipe/1). Prose authority: docs/oie-recipe-and-calls.md
@@ -447,15 +455,19 @@ def _validate_plan(value: Any, path: str, errors: List[str]) -> None:
     time_obj = _expect_object(obj.get("time"), f"{path}.time", errors)
     if time_obj is not None:
         _check_keys(time_obj, ["preset", "start", "end"], f"{path}.time", errors)
-        has_preset = "preset" in time_obj
-        has_range = "start" in time_obj and "end" in time_obj
-        if has_preset == has_range:
-            errors.append(f"{path}.time: expected either 'preset' or 'start' and 'end', not both or neither")
-        if has_preset:
+        if "preset" in time_obj:
+            if "start" in time_obj or "end" in time_obj:
+                errors.append(f"{path}.time: expected either 'preset' or 'start' and 'end', not both")
             _check_str(time_obj.get("preset"), f"{path}.time.preset", errors)
         else:
+            if "start" not in time_obj or "end" not in time_obj:
+                errors.append(f"{path}.time: expected either 'preset' or 'start' and 'end'")
+            range_errors: List[str] = []
             for key in ("start", "end"):
-                _check_timestamp(time_obj.get(key), f"{path}.time.{key}", errors)
+                _check_timestamp(time_obj.get(key), f"{path}.time.{key}", range_errors)
+            errors.extend(range_errors)
+            if not range_errors and time_obj["start"] >= time_obj["end"]:
+                errors.append(f"{path}.time: expected start before end, found an empty or inverted range")
 
     samples = _expect_object(obj.get("samples"), f"{path}.samples", errors)
     if samples is not None:
