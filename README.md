@@ -206,8 +206,8 @@ payload = server.handle("GET", "/resources", {"name": "web-01", "page": 0, "page
 describe_fixture("small")                # counts, adapter instances, awkward cases
 ```
 
-Non-200 answers arrive as `FixtureError` with its `status` and `reason`. The token is held in memory
-only and redacted from any text the server produces.
+Non-200 answers arrive as `FixtureError` with its `status`, `reason` and `headers` (a 429 carries
+`Retry-After`). Paths off the call list answer 404.
 
 ---
 

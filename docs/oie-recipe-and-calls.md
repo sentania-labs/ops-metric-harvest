@@ -135,7 +135,7 @@ and `Z`. On the wire a time is `int-ms`; in a recipe, a manifest or a CSV column
 | `resources_search` | `GET /resources` | query `name` or `regex`, `adapterKind`, `resourceKind`, `adapterInstanceId`, `resourceId`, `page` (default 0), `pageSize` (default 1000) | `{resourceList: [...], pageInfo: {page, pageSize, totalCount}, links}`. `name` takes one value; `regex` is a Java regex and loses to `name` if both are sent. |
 | `resources_query` | `POST /resources/query` | query `page`, `pageSize`; body `{resourceId: [...]}` plus the same filters | Same shape as `resources_search`. |
 | `relationships` | `GET /resources/{id}/relationships` | path `id`; query `relationshipType` (`PARENT`, `CHILD`, `ALL`), `page`, `pageSize` | `{resourceList: [...], pageInfo: {...}, links}` |
-| `bulk_relationships` | `POST /resources/bulk/relationships` | query `page`, `pageSize`; body `{relationshipType, resourceIds: [...], hierarchyDepth?, resourceQuery?}` | `{resourcesRelations: [{resource, relatedResources: [...]}], pageInfo: {...}, links}`. With `CHILD`, `relatedResources` names which requested ID each row relates to. `DESCENDANT` takes `hierarchyDepth` (default 10). 404 when none of the IDs exist. |
+| `bulk_relationships` | `POST /resources/bulk/relationships` | query `page`, `pageSize`; body `{relationshipType, resourceIds: [...], hierarchyDepth?, resourceQuery?}` | `{resourcesRelations: [{resource, relatedResources: [...]}], pageInfo: {...}, links}`. With `CHILD`, `relatedResources` names which requested ID each row relates to. `CHILD` and `PARENT` answer one level and never a row for the requested ID itself. `DESCENDANT` and `ANCESTOR` take `hierarchyDepth` (default 10). 404 when none of the IDs exist. |
 | `resource_statkeys` | `GET /resources/{id}/statkeys` | path `id` | `{"<stat-key>": [{"key": "cpu|demand"}]}`. Keys only: no label, unit or instance flag. |
 | `stats_latest` | `GET /resources/{id}/stats/latest` | path `id`; query `statKey`, `maxSamples` (default 1), `currentOnly` | `{values: [{timestamp, data}]}` per key; `timestamp` is `int-ms` |
 | `stats_latest_query` | `POST /resources/stats/latest/query` | body `{resourceIds: [1 to 1000 IDs], statKeys, maxSamples?, currentOnly?}` | `{values: [{objectId, stat-list: [{key, values: [{timestamp, data}]}]}]}`; `timestamp` is `int-ms` |
@@ -162,7 +162,7 @@ and the objects holding an awkward shape.
 | Datastore under two clusters | `ds-0001` |
 | Duplicate name in one source | `vm-dup-01`, `vm-dup-02`, `vm-dup-03` (`build-agent`) |
 | Duplicate name across sources | `vm-ledger-01`, `vm-ledger-02`, `vol-ledger` (`ledger-db-01`) |
-| Cycle in the storage source | `vol-0003` lists `sap-0002` as its child |
+| Cycle in the storage source | `vol-0001` lists `sap-0001` as its child, in both sizes |
 | 3-hour hole in a 5-minute series | `vm-0003` |
 | 5-minute samples for 14 days, hourly before | `vm-0001` |
 | Hourly key beside 5-minute keys | `vm-0005`, key `disk\|requests` |
@@ -173,12 +173,15 @@ and the objects holding an awkward shape.
 | Children call answers 403 | `host-0003` |
 | Property call answers 403 | `host-0004` |
 | History call never succeeds | `vm-0006` |
-| 429 with `Retry-After` on the third history call | once per server |
+| 429 with a `Retry-After` header on the third history call | once per server |
 | Sample on a window edge, one differing value | `vm-0010`, `vm-0011` at `2025-11-30T01:20:00.000Z` |
 | Server-side page cap below what is asked | any paged call, cap 1000 |
 
 `stats_query` also answers `intervalQuantifier` as an integer count of seconds, beside
-the `intervalUnit` the request asked for. Times on the wire are integer epoch
+the `intervalUnit` the request asked for. The count is the cadence the samples were
+collected at, whatever interval was requested: the fixture does not roll samples up, so the
+labelled interval always matches the spacing of the timestamps. With `NONE` there is no
+`intervalQuantifier`. Times on the wire are integer epoch
 milliseconds throughout.
 
 ## 3. Authentication

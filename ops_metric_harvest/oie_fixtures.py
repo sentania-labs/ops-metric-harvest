@@ -2,7 +2,8 @@
 
 Serves the calls in ``ops_metric_harvest/oie_calls.json`` and nothing else, with the
 documented response shapes. Two sizes: ``small`` for unit tests, ``large`` for the scale
-walk. Both come from the same generator, so the small estate is a prefix of the large one.
+walk. Both come from the same generator and start with the same leading objects; the counts
+per kind differ, so placement beyond those differs too.
 
 The estate is named Harbor. All names, addresses, users, versions and values are invented.
 Times on the wire are integer epoch milliseconds; ``EPOCH_MS`` is the observation time the
@@ -22,7 +23,7 @@ from ops_metric_harvest.oie_contract import OPS_CALLS
 #: Every call path sits under this prefix.
 BASE_PATH = "/suite-api/api"
 
-#: 2026-11-30T14:00:00.000Z, the observation time the fixture series end at.
+#: 2025-11-30T13:20:00.000Z, the observation time the fixture series end at.
 EPOCH_MS = 1764508800000
 #: The collected cadence: 5 minutes, 8,640 samples over 30 days.
 INTERVAL_MS = 300000
@@ -30,7 +31,7 @@ SAMPLES_5M = 8640
 #: An hourly key over the same 30 days.
 SAMPLES_1H = 720
 #: Last 14 days at 5 minutes, before that hourly.
-DAY_SAMPLES = 288
+DAY_SAMPLES = 14 * 288
 #: The 3-hour hole in the sparse object.
 HOLE_MS = 10800000
 
@@ -45,13 +46,12 @@ FIXTURE_TOKEN = "oie-fixture-token-1"
 TOKEN_VALIDITY_MS = 21600000
 TOKEN_EXPIRES_AT = EPOCH_MS + TOKEN_VALIDITY_MS
 
-#: Small is a prefix of large: the same objects in the same order with the same keys.
+#: Object counts per kind for the small estate.
 SMALL_COUNTS: Dict[str, int] = {
     "ClusterComputeResource": 3,
     "HostSystem": 4,
     "VirtualMachine": 12,
     "Datastore": 6,
-    "ResPool": 5,
     "StorageArray": 2,
     "StoragePool": 2,
     "StorageVolume": 4,
@@ -63,18 +63,15 @@ LARGE_COUNTS: Dict[str, int] = {
     "HostSystem": 24,
     "VirtualMachine": 4900,
     "Datastore": 90,
-    "ResPool": 40,
     "StorageArray": 2,
     "StoragePool": 2,
     "StorageVolume": 5000,
     "StorageSnapshot": 30,
 }
 
-#: The pool holding the 2,500-volume branch, and the volume whose child list repeats the pool.
-CYCLE_POOL = "sap-0002"
-CYCLE_VOLUME = "vol-0003"
-#: The branch with 2,500 volumes, to exercise paging.
-BULK_VOLUME_COUNT = 2500
+#: The pool holding a branch of volumes, and its first volume, whose child list repeats the pool.
+CYCLE_POOL = "sap-0001"
+CYCLE_VOLUME = "vol-0001"
 #: The last volume of the first pool, whose samples fall exactly on a 12-hour window edge.
 EDGE_SAMPLE = EPOCH_MS - 43200000
 
@@ -89,7 +86,7 @@ QUIRKS: Dict[str, str] = {
     "vm-0004": "disk|requests listed, no samples in any range",
     "vm-0005": "hourly disk|requests beside 5-minute keys",
     "vm-0006": "history call never succeeds",
-    "vol-0003": "child list repeats the pool sap-0002: a cycle",
+    "vol-0001": "child list repeats the pool sap-0001: a cycle",
     "vm-0011": "one sample at the 12-hour window edge differs between passes",
     "host-0003": "children call answers 403",
     "host-0004": "property call answers 403",
@@ -110,12 +107,13 @@ _KINDEX: Dict[str, Tuple[str, str]] = {
 
 
 class FixtureError(Exception):
-    """A non-200 answer: an HTTP status with the reason the server gives."""
+    """A non-200 answer: an HTTP status, the reason the server gives and any response headers."""
 
-    def __init__(self, status: int, reason: str) -> None:
+    def __init__(self, status: int, reason: str, headers: Optional[Dict[str, str]] = None) -> None:
         super().__init__(f"HTTP {status}: {reason}")
         self.status = status
         self.reason = reason
+        self.headers: Dict[str, str] = dict(headers or {})
 
 
 # ---------------------------------------------------------------------------
@@ -572,7 +570,8 @@ def _property_value(obj: Dict[str, Any], key: str) -> Tuple[Any, str]:
     if key == "summary|hostname":
         return f"{obj['name']}.harbor.example", "text"
     if key == "summary|ipAddress":
-        return f"10.10.{_ordinal(obj['identifier']) % 250 or 1}.1", "text"
+        unit = int(obj["resourceIdentifiers"][0]["value"])
+        return f"10.10.{unit // 250}.{unit % 250 + 1}", "text"
     if key == "summary|nics":
         return "", "empty"
     if key == "sys|shortVersion":
@@ -592,16 +591,14 @@ def _property_value(obj: Dict[str, Any], key: str) -> Tuple[Any, str]:
     if key == "volume|replicaGroup":
         return json.dumps([obj["identifier"], CYCLE_POOL], separators=(",", ":")), "json"
     if key == "snapshot|created":
-        return "2026-11-29T06:00:00.000Z", "text"
+        return "2025-11-29T06:00:00.000Z", "text"
     return "", "empty"
 
 
-def _ordinal(identifier: str) -> int:
-    tail = identifier.split("-")[-1]
-    try:
-        return int(tail)
-    except ValueError:
-        return 0
+def _vm_ordinal(identifier: str) -> int:
+    """The number in a ``vm-NNNN`` ID, or 0 for any other object."""
+    match = re.fullmatch(r"vm-(\d{4})", identifier)
+    return int(match.group(1)) if match else 0
 
 
 def _regex_match(pattern: str, value: str) -> bool:
@@ -798,8 +795,7 @@ class _World:
                 "STORAGE",
                 (f"sa-{pool_number:04d}",),
             )
-            branch = BULK_VOLUME_COUNT if pool["identifier"] == CYCLE_POOL else per_pool
-            for _ in range(branch):
+            for _ in range(per_pool):
                 if volume_index >= counts["StorageVolume"]:
                     break
                 volume_index += 1
@@ -810,11 +806,10 @@ class _World:
                     "STORAGE",
                     (pool["identifier"],),
                 )
-            if pool["identifier"] == CYCLE_POOL and CYCLE_VOLUME in self.children:
+            if pool["identifier"] == CYCLE_POOL:
                 # The volume's child list repeats the pool: a cycle the walk must end.
-                if CYCLE_POOL not in self.children[CYCLE_VOLUME]:
-                    self.children[CYCLE_VOLUME].append(CYCLE_POOL)
-                    self.parents[CYCLE_POOL].append(CYCLE_VOLUME)
+                self.children[CYCLE_VOLUME].append(CYCLE_POOL)
+                self.parents[CYCLE_POOL].append(CYCLE_VOLUME)
         for index in range(1, counts["StorageSnapshot"] + 1):
             self._add(
                 "StorageSnapshot",
@@ -864,7 +859,7 @@ def _instances_for(obj: Dict[str, Any], base_key: str) -> List[str]:
     kind_names = names.get(obj["resourceKindKey"])
     if kind_names is None:
         return []
-    ordinal = _ordinal(obj["identifier"])
+    ordinal = _vm_ordinal(obj["identifier"])
     if obj["resourceKindKey"] == "VirtualMachine" and 1 <= ordinal <= 6:
         return kind_names[: _INSTANCE_COUNTS[base_key][ordinal - 1]]
     return kind_names
@@ -880,7 +875,7 @@ def _stat_keys_for(world: _World, obj: Dict[str, Any]) -> List[str]:
         world.stat_keys[identifier] = []
         return []
     catalogue = _STATKEYS.get(f"{obj['adapterKindKey']}/{obj['resourceKindKey']}", [])
-    ordinal = _ordinal(identifier)
+    ordinal = _vm_ordinal(identifier)
     keys: List[str] = []
     for entry in catalogue:
         base = entry["key"]
@@ -982,43 +977,33 @@ class FixtureServer:
 
     def _kind_routes(self, path: str) -> Any:
         parts = [part for part in path.split("/") if part]
-        if len(parts) < 2 or parts[1] not in self.world.resource_kinds:
+        if len(parts) < 3 or parts[0] != "adapterkinds" or parts[2] != "resourcekinds":
             raise FixtureError(404, path)
         adapter = parts[1]
-        if len(parts) == 3 and parts[2] == "resourcekinds":
+        if adapter not in self.world.resource_kinds:
+            raise FixtureError(404, path)
+        if len(parts) == 3:
             return self._resource_kinds(adapter)
-        if parts[2] != "resourcekinds" or len(parts) < 4:
+        if len(parts) != 5 or parts[4] not in {"statkeys", "properties"}:
             raise FixtureError(404, path)
         kind = parts[3]
-        if len(parts) == 4:
-            return self._single_kind(adapter, kind)
-        if parts[4] == "statkeys":
-            attributes = _STATKEYS.get(f"{adapter}/{kind}")
-            if attributes is None:
-                raise FixtureError(404, kind)
-            return {"resourceTypeAttributes": [dict(entry) for entry in attributes]}
-        if parts[4] == "properties":
-            attributes = _PROPERTIES.get(f"{adapter}/{kind}")
-            if attributes is None:
-                raise FixtureError(404, kind)
-            return {"resourceTypeAttributes": [dict(entry) for entry in attributes]}
-        raise FixtureError(404, path)
+        catalogue = _STATKEYS if parts[4] == "statkeys" else _PROPERTIES
+        attributes = catalogue.get(f"{adapter}/{kind}")
+        if attributes is None:
+            raise FixtureError(404, kind)
+        return {"resourceTypeAttributes": [dict(entry) for entry in attributes]}
 
     def _resource_kinds(self, adapter: str):
         return {
             "resourceKind": [{"key": kind, "name": _KINDEX[kind][0]} for kind in self.world.resource_kinds[adapter]]
         }
 
-    def _single_kind(self, adapter: str, kind: str):
-        known = {key for key in self.world.resource_kinds[adapter]}
-        if kind not in known:
-            raise FixtureError(404, kind)
-        return {"key": kind, "name": _KINDEX[kind][0], "adapterKind": adapter}
-
     # -- resources -----------------------------------------------------------
 
     def _resource_routes(self, path: str, query) -> Any:
         parts = [part for part in path.split("/") if part]
+        if len(parts) < 2:
+            raise FixtureError(404, path)
         identifier = parts[1]
         obj = _object_by_id(self.world, identifier)
         if obj is None:
@@ -1171,11 +1156,10 @@ class FixtureServer:
         self.history_calls += 1
         if self.history_calls == THROTTLED_CALL_INDEX and not self.throttle_served:
             self.throttle_served = True
-            raise FixtureError(429, "Too Many Requests")
+            raise FixtureError(429, "Too Many Requests", {"Retry-After": "1"})
         end = int(body.get("end", EPOCH_MS) or EPOCH_MS)
         begin = int(body.get("begin", end - 86400000) or end - 86400000)
         rollup = body.get("rollUpType", "NONE")
-        interval = int(body.get("intervalQuantifier", 1) or 1)
         interval_unit = body.get("intervalType", "MINUTES")
         keys = body.get("statKey") or []
         values = []
@@ -1190,30 +1174,25 @@ class FixtureServer:
             for key in keys:
                 if key not in available:
                     continue
-                stamps, data, actual, _gap, unit, unit_seconds = _series(identifier, key, begin, end)
+                stamps, data, actual, _gap, unit, _unit_seconds = _series(identifier, key, begin, end)
                 if not stamps:
                     continue
-                applied, interval_seconds = _applied_rollup(rollup, interval, interval_unit, actual)
                 entry: Dict[str, Any] = {
                     "statKey": {"key": key},
                     "timestamps": stamps,
                     "data": data,
-                    "rollUpType": applied,
-                    "intervalUnit": unit if interval_seconds is None else interval_unit,
+                    "rollUpType": rollup,
+                    "intervalUnit": unit if rollup == "NONE" else interval_unit,
                 }
-                if interval_seconds is not None:
-                    entry["intervalQuantifier"] = interval_seconds
-                    if interval_seconds % 60 == 0:
-                        entry["intervalUnit"] = "HOURS" if interval_seconds % 3600 == 0 else "MINUTES"
+                if rollup != "NONE":
+                    entry["intervalQuantifier"] = actual // 1000
                 stats.append(entry)
             if stats:
                 values.append({"resourceId": identifier, "stat-list": {"stat": stats}})
         return {"values": values}
 
     def _walk(self, root: str, upward: bool, depth: int) -> List[Dict[str, Any]]:
-        rows: List[Dict[str, Any]] = [
-            {"resource": _resource_payload(_object_by_id(self.world, root)), "relatedResources": [root]}
-        ]
+        rows: List[Dict[str, Any]] = []
         frontier = [root]
         visited = {root}
         level = 0
@@ -1240,7 +1219,8 @@ class FixtureServer:
         requested = [item for item in (body.get("resourceIds") or []) if _object_by_id(self.world, item)]
         if not requested:
             raise FixtureError(404, "no such object")
-        depth = int(body.get("hierarchyDepth", 10) or 10)
+        deep = relation in {"DESCENDANT", "ANCESTOR"}
+        depth = int(body.get("hierarchyDepth", 10) or 10) if deep else 1
         upward = relation in {"PARENT", "ANCESTOR"}
         rows: List[Dict[str, Any]] = []
         for root in requested:
@@ -1253,28 +1233,6 @@ class FixtureServer:
             "pageInfo": {"page": page, "pageSize": size, "totalCount": len(rows)},
             "links": [],
         }
-
-
-def _applied_rollup(rollup, interval, interval_unit, actual_ms) -> Tuple[str, Optional[int]]:
-    if rollup == "NONE":
-        return "NONE", None
-    seconds = int(interval or 1) * _unit_seconds(interval_unit)
-    if seconds and actual_ms and seconds < actual_ms:
-        # A finer request than the data returns is answered at the collected cadence.
-        return rollup, actual_ms // 1000
-    return rollup, seconds
-
-
-def _unit_seconds(unit) -> int:
-    return {
-        "SECONDS": 1,
-        "MINUTES": 60,
-        "HOURS": 3600,
-        "DAYS": 86400,
-        "WEEKS": 604800,
-        "MONTHS": 2592000,
-        "YEARS": 31536000,
-    }.get(str(unit), 60)
 
 
 def _resource_payload(obj: Dict[str, Any]) -> Dict[str, Any]:
