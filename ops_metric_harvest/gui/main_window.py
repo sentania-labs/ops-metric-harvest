@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
 from ..session import Session
 from ..client import OpsAuthError, OpsClientError, SessionExpiredError
 from ..engine import Inventory, Cancelled, check_cancel, ExportPlan, object_name, metric_samples
-from ..oie_run import RunSettings, export_object
+from ..oie_run import recovery_note, RunSettings, export_object
 from ..oie_csv import format_timestamp
 from .theme import apply_theme
 from .workers import Worker
@@ -983,12 +983,18 @@ class MainWindow(QMainWindow):
             nav_button.setChecked(index == 2)
         self.progress.setValue(0)
         self.progress.setFormat('%p%')
+        recovery = Path(plan.directory) / (plan.stem + '.run.incomplete')
+        def retry_failed():
+            if (recovery / 'run.sqlite').is_file():
+                self.retry_export(plan, client.server)
+            else:
+                self.back_to_plan()
         def failed(cancelled):
             self.progress.setRange(0, 100)
             self.progress.setValue(0)
             self.progress.setFormat('NOT FINISHED')
             self.result_title.setText('Export cancelled' if cancelled else 'Export failed')
-            self.output_result.clear()
+            self.output_result.setText(recovery_note(recovery) if (recovery / 'run.sqlite').is_file() else '')
         def done(value):
             result, details = value
             self.result = result
@@ -1006,6 +1012,8 @@ class MainWindow(QMainWindow):
                 d['reason'] or d['outcome'], d.get('actual_interval_seconds', ''),
                 (format_timestamp(d['first_timestamp']) + ' to ' + format_timestamp(d['last_timestamp'])) if d.get('first_timestamp') is not None else ''] for d in details])
             self.output_result.setText(result.path + '\n\n' + '\n'.join(f'{name} · {count(info["rows"], "row")}' for name, info in result.files.items()))
+            if result.recovery_path:
+                self.output_result.setText(self.output_result.text() + '\n\n' + recovery_note(result.recovery_path, result.status == 'COMPLETE'))
             if result.status != 'COMPLETE':
                 self.export_bar.finish('Partial output saved.', lambda: self.retry_export(plan, client.server))
                 missing = sum(d['outcome'] in ('failed', 'denied', 'cancelled') for d in details)
@@ -1014,7 +1022,7 @@ class MainWindow(QMainWindow):
             self.check_session()
         worker = self.start_job('export', self.export_bar, 'Export · ' + object_name(obj),
             lambda stop, update: export_object(client, plan, stop, update, settings, resume),
-            done, self.back_to_plan, keep_cancelled=True, on_fail=failed)
+            done, retry_failed, keep_cancelled=True, on_fail=failed)
         if worker:
             def show_progress(value):
                 if value.phase == 'package':

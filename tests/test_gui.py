@@ -516,3 +516,36 @@ def test_session_ended_login_and_resume_keeps_original_range(qtbot, window, tmp_
             assert b'PARTIAL' in archive.comment
         window.logout()
         wait_idle(qtbot, window)
+
+
+
+def test_packaging_failure_retry_uses_saved_journal(qtbot, window, tmp_path, monkeypatch):
+    from ops_metric_harvest.oie_export import ExportWriter
+    finish = ExportWriter.finish
+    def fail(*args, **kwargs):
+        raise OSError('Output disk unavailable')
+    with serve_fixture() as (url, fixture, _, _):
+        login(qtbot, window, url)
+        select_ledger(qtbot, window)
+        pick_cpu(window)
+        qtbot.mouseClick(window.plan_button, Qt.LeftButton)
+        window.output_edit.setText(str(tmp_path))
+        window.stem_edit.setText('recover-failure')
+        monkeypatch.setattr(ExportWriter, 'finish', fail)
+        qtbot.mouseClick(window.export_button, Qt.LeftButton)
+        wait_idle(qtbot, window)
+        assert window.result_title.text() == 'Export failed'
+        journal = tmp_path / 'recover-failure.run.incomplete'
+        assert journal.is_dir()
+        assert str(journal) in window.output_result.text()
+        assert 'can be removed' in window.output_result.text()
+        assert window.export_bar.retry.isVisible()
+        before = fixture.history_calls
+        monkeypatch.setattr(ExportWriter, 'finish', finish)
+        qtbot.mouseClick(window.export_bar.retry, Qt.LeftButton)
+        wait_idle(qtbot, window)
+        assert window.result.status == 'COMPLETE'
+        assert window.result.files['metrics.csv']['rows'] == 288
+        assert fixture.history_calls == before
+        assert not list(tmp_path.glob('*.incomplete'))
+        assert not window.result.recovery_path

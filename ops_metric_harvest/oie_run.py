@@ -12,6 +12,7 @@ from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -21,6 +22,7 @@ import sqlite3
 from threading import Event
 import time
 from urllib.parse import quote
+import zipfile
 
 from .client import RequestCancelledError, SessionExpiredError
 from .engine import Cancelled, ExportPlan, history, object_name, properties, split_key
@@ -136,6 +138,10 @@ class ScaleRun:
             raise ValueError('Select at least one object and field pair.')
         if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._ -]*', first.stem):
             raise ValueError('Invalid export name')
+        for suffix in ('.zip', '-PARTIAL.zip', '-CANCELLED.zip'):
+            target = Path(first.directory) / (first.stem + suffix)
+            if target.exists():
+                raise FileExistsError(f'{target} exists: choose another export name')
         path = Path(first.directory) / (first.stem + '.run.incomplete')
         path.mkdir(parents=True, exist_ok=False)
         try:
@@ -146,7 +152,7 @@ class ScaleRun:
 
     @classmethod
     def _build(cls, path, client, first, plans, settings):
-        (path / 'README.txt').write_text('NOT FINISHED\nResume this run to fetch missing series.\n', encoding='utf-8')
+        (path / 'README.txt').write_text('NOT FINISHED\n' + recovery_note(path) + '\n', encoding='utf-8')
         db = sqlite3.connect(path / 'run.sqlite')
         try:
             db.executescript('''
@@ -203,6 +209,11 @@ class ScaleRun:
                 add(plan)
             if not db.execute('SELECT count(*) FROM pairs').fetchone()[0]:
                 raise ValueError('Select at least one metric or property.')
+            if (not first.manifest and not first.objects and
+                    db.execute('SELECT count(*) FROM objects').fetchone()[0] == 1 and
+                    not db.execute("SELECT 1 FROM pairs WHERE type <> 'metric'").fetchone() and
+                    (Path(first.directory) / 'metrics.csv').exists()):
+                raise FileExistsError(f'{Path(first.directory) / "metrics.csv"} exists: choose another output folder')
             db.commit()
         finally:
             db.close()
@@ -349,9 +360,51 @@ class ScaleRun:
         lock = sqlite3.connect(self.path / 'lock.sqlite', timeout=0)
         try:
             lock.execute('BEGIN EXCLUSIVE')
-            return self._run(client, stop, progress)
+            result = self._run(client, stop, progress)
         finally:
             lock.close()
+        if result.status == 'COMPLETE':
+            self._remove_recovery(result)
+        else:
+            result.recovery_path = str(self.path.absolute())
+        return result
+
+    @staticmethod
+    def _verify_published(result):
+        def verify(source, expected):
+            digest = hashlib.sha256()
+            while chunk := source.read(1 << 16):
+                digest.update(chunk)
+            if digest.hexdigest() != expected:
+                raise ValueError('Published export checksum does not match; recovery files kept')
+        if result.packaged:
+            with zipfile.ZipFile(result.path) as archive:
+                for name, info in result.files.items():
+                    with archive.open(name) as source:
+                        verify(source, info['sha256'])
+                if not archive.read('README.txt').splitlines()[0].endswith(b' COMPLETE'):
+                    raise ValueError('Published export is not marked COMPLETE; recovery files kept')
+                if 'manifest.json' in archive.namelist():
+                    manifest = json.loads(archive.read('manifest.json'))
+                    if manifest['status'] != 'COMPLETE' or manifest['files'] != result.files:
+                        raise ValueError('Published manifest does not match; recovery files kept')
+        else:
+            with open(result.path, 'rb') as source:
+                verify(source, result.files['metrics.csv']['sha256'])
+
+    def _remove_recovery(self, result):
+        # Keep only metadata for callers iterating coverage after run(). Observations
+        # never enter memory. Close both Windows file handles before removing files.
+        metadata = sqlite3.connect(':memory:')
+        metadata.row_factory = sqlite3.Row
+        self.db.backup(metadata)
+        self.db.close()
+        self.db = metadata
+        try:
+            shutil.rmtree(self.path)
+        except OSError:
+            # The verified deliverable is still usable if a filesystem denies cleanup.
+            result.recovery_path = str(self.path.absolute())
 
     def _run(self, client, stop, progress):
         missing = self.db.execute("SELECT count(*) FROM pairs WHERE outcome IN ('failed','denied','cancelled')").fetchone()[0]
@@ -365,7 +418,7 @@ class ScaleRun:
         number = self.db.execute('SELECT coalesce(max(number),0)+1 FROM passes').fetchone()[0]
         self.db.execute('INSERT INTO passes VALUES (?)', (number,))
         self.db.commit()
-        (self.path / 'README.txt').write_text('NOT FINISHED\nExport running; coverage is provisional.\n', encoding='utf-8')
+        (self.path / 'README.txt').write_text('NOT FINISHED\nExport running; coverage is provisional.\n' + recovery_note(self.path) + '\n', encoding='utf-8')
         total = self.db.execute('SELECT count(*) FROM pairs').fetchone()[0]
         completed, failures, empty = total - missing, 0, 0
         samples = self.db.execute('SELECT coalesce(sum(rows),0) FROM results').fetchone()[0]
@@ -441,13 +494,15 @@ class ScaleRun:
         try:
             result = self._package(number, status, expired, check)
         except Cancelled:
-            (self.path / 'README.txt').write_text('NOT FINISHED\nSaving cancelled. Resume to save the export.\n', encoding='utf-8')
+            (self.path / 'README.txt').write_text('NOT FINISHED\nSaving cancelled. Resume to save the export.\n' + recovery_note(self.path) + '\n', encoding='utf-8')
             outcomes = dict(self.db.execute('SELECT outcome,count(*) FROM pairs GROUP BY outcome'))
             return ExportResult('CANCELLED', str(self.path), {}, outcomes, False)
+        if status == 'COMPLETE':
+            self._verify_published(result)
         self.db.execute('INSERT INTO publications VALUES (?,?)', (number, result.path))
         self.db.commit()
         (self.path / 'README.txt').write_text(
-            ('COMPLETE' if status == 'COMPLETE' else 'NOT FINISHED · ' + status) + '\n' + result.path + '\n', encoding='utf-8')
+            ('COMPLETE' if status == 'COMPLETE' else 'NOT FINISHED · ' + status) + '\n' + result.path + '\n' + recovery_note(self.path, status == 'COMPLETE') + '\n', encoding='utf-8')
         return result
 
     def _record(self, pair, number, row, fragment, count, sha):
@@ -463,15 +518,17 @@ class ScaleRun:
         stem = self.meta['stem'] + (f'-pass-{number}' if number > 1 else '')
         original_stem, recovery = stem, 0
         while any((Path(self.meta['directory']) / (stem + suffix)).exists()
-                  for suffix in ('.incomplete', '.zip', '-PARTIAL.zip', '-CANCELLED.zip')) or (
+                  for suffix in ('.incomplete', '.zip', '-PARTIAL.zip', '-CANCELLED.zip')) or (self.path / (stem + '.incomplete')).exists() or (
                       not recovery and (Path(self.meta['directory']) / 'metrics.csv').exists()):
             recovery += 1
             stem = original_stem + f'-recovery-{recovery}'
         with ExportWriter(self.meta['directory'], stem, files=files, manifest=self.meta['manifest'],
+                          work_parent=str(self.path),
                           expanded=number > 1 or recovery > 0 or self.db.execute('SELECT count(*) FROM objects').fetchone()[0] > 1,
                           run_info={'resume_pass': number, 'begin': self.meta['begin'], 'end': self.meta['end'],
                                     'requested_rollup': self.meta['rollup'],
-                                    'requested_interval_seconds': self.meta['interval']}) as writer:
+                                    'requested_interval_seconds': self.meta['interval'],
+                                    **({'recovery_directory': str(self.path.absolute())} if status != 'COMPLETE' else {})}) as writer:
             for saved, in self.db.execute('SELECT plan FROM objects ORDER BY id'):
                 plan = json.loads(saved)
                 obj = plan['obj']
@@ -490,6 +547,12 @@ class ScaleRun:
                     name = 'metrics.csv' if row['type'] == 'metric' else 'properties.csv'
                     writer.append_table(name, str(self.path / row['fragment']), row['rows'], row['sha'], check)
             return writer.finish(status, 'the session expired' if expired else '', check=check)
+
+
+def recovery_note(path, complete=False):
+    purpose = ("The export was verified. These working files can be removed." if complete else
+               "Keep these files to resume. They can be removed when you no longer need to resume.")
+    return f"Working files: {Path(path).absolute()}\n{purpose}"
 
 
 def export_object(client, plan, stop=lambda: False, progress=lambda value: None, settings=None, resume=False):

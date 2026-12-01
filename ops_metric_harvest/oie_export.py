@@ -53,6 +53,7 @@ class ExportResult:
     files: Dict[str, Dict[str, Any]]
     outcomes: Dict[str, int]
     packaged: bool
+    recovery_path: str = ""
 
 
 @dataclass
@@ -95,6 +96,7 @@ class ExportWriter:
         manifest: bool = False,
         run_info: Optional[Dict[str, Any]] = None,
         failed_relationship_queries: Optional[List[str]] = None,
+        work_parent: Optional[str] = None,
     ):
         if not _STEM.fullmatch(stem):
             raise ValueError(f"stem {stem!r}: use letters, digits, dot, dash, underscore and space only")
@@ -113,7 +115,7 @@ class ExportWriter:
         self.run_info = dict(run_info or {})
         self.failed_relationship_queries = [_one_line(q) for q in (failed_relationship_queries or [])]
         self.started_at = datetime.now(timezone.utc)
-        self.work_dir = os.path.join(directory, stem + INCOMPLETE_SUFFIX)
+        self.work_dir = os.path.join(work_parent or directory, stem + INCOMPLETE_SUFFIX)
         self.simple = list(files) == ["metrics.csv"] and not (expanded or share_safe or manifest)
         self._files = list(dict.fromkeys(list(files) + ["coverage.csv"]))
         self._tally = _Tally()
@@ -337,6 +339,9 @@ class ExportWriter:
         lines.append("")
         lines.append("Status")
         lines.extend(self._status_lines(status))
+        if status != "COMPLETE" and self.run_info.get("recovery_directory"):
+            lines.append("Working files: " + self.run_info["recovery_directory"])
+            lines.append("Keep these files to resume. They can be removed when you no longer need to resume.")
         lines.append("")
         lines.append("Files")
         for name in self._files:
