@@ -187,6 +187,30 @@ Pre-built profiles covering the three primary operational scenarios are included
 
 ---
 
+## Operations Inventory Explorer: fixtures
+
+The Operations Inventory Explorer work builds on the same package. Its contracts are in
+`docs/oie-csv-schema-guide.md` and `docs/oie-recipe-and-calls.md`, and their machine-readable form is
+`ops_metric_harvest/oie_contract.py`.
+
+The fixture server, `ops_metric_harvest/oie_fixtures.py`, is a local stand-in for the VCF Operations
+API that answers the frozen call list and nothing else. No live instance and no credentials are
+needed.
+
+```python
+from ops_metric_harvest.oie_fixtures import make_server, describe_fixture
+
+server = make_server("small")            # 47 objects, for unit tests
+server = make_server("large")            # 5,000-plus objects, for the scale walk
+payload = server.handle("GET", "/resources", {"name": "web-01", "page": 0, "pageSize": 100})
+describe_fixture("small")                # counts, adapter instances, awkward cases
+```
+
+Non-200 answers arrive as `FixtureError` with its `status` and `reason`. The token is held in memory
+only and redacted from any text the server produces.
+
+---
+
 ## Operational & Security Considerations
 
 - **Blast Radius**: `ops-metric-harvest` is read-only against the VCF Operations Suite API. It creates no objects, alters no configurations, and issues only GET requests for inventory and metric data.

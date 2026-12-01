@@ -149,6 +149,38 @@ the depth of every object, which kinds were passed through, and a visited set th
 a cycle harmless. One `DESCENDANT` call per root is the cross-check, and a difference
 between the two is shown rather than resolved silently.
 
+### 2.1 The fixture server
+
+`ops_metric_harvest/oie_fixtures.py` answers the calls above and nothing else, for one
+invented estate named Harbor. Two sizes come from the same generator: `small` for unit
+tests and `large` at 5,000-plus objects for the scale walk. `make_server(size)` returns
+the server; `describe_fixture(size)` lists the object counts, the two adapter instances
+and the objects holding an awkward shape.
+
+| Shape | Object |
+|---|---|
+| Datastore under two clusters | `ds-0001` |
+| Duplicate name in one source | `vm-dup-01`, `vm-dup-02`, `vm-dup-03` (`build-agent`) |
+| Duplicate name across sources | `vm-ledger-01`, `vm-ledger-02`, `vol-ledger` (`ledger-db-01`) |
+| Cycle in the storage source | `vol-0003` lists `sap-0002` as its child |
+| 3-hour hole in a 5-minute series | `vm-0003` |
+| 5-minute samples for 14 days, hourly before | `vm-0001` |
+| Hourly key beside 5-minute keys | `vm-0005`, key `disk\|requests` |
+| Key listed with no samples | `vm-0004`, key `disk\|requests` |
+| Template with no data | `vm-tpl-0001` |
+| Instanced keys with differing counts | `vm-0001` to `vm-0006` |
+| Key present on most objects, not all | `cpu\|readyPct`, absent on `vm-0001` to `vm-0006` |
+| Children call answers 403 | `host-0003` |
+| Property call answers 403 | `host-0004` |
+| History call never succeeds | `vm-0006` |
+| 429 with `Retry-After` on the third history call | once per server |
+| Sample on a window edge, one differing value | `vm-0010`, `vm-0011` at `2025-11-30T01:20:00.000Z` |
+| Server-side page cap below what is asked | any paged call, cap 1000 |
+
+`stats_query` also answers `intervalQuantifier` as an integer count of seconds, beside
+the `intervalUnit` the request asked for. Times on the wire are integer epoch
+milliseconds throughout.
+
 ## 3. Authentication
 
 User name and password with an authentication source only. `GET /auth/sources` lists the
