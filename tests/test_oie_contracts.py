@@ -6,6 +6,8 @@ the module the later writers, the fixture server and their tests import.
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 import os
 import re
@@ -111,32 +113,62 @@ def test_enum_values_are_disjoint_and_non_empty():
         assert all(isinstance(v, str) for v in values), f"{name}: non-string value"
 
 
-def test_coverage_outcomes_cover_every_documented_case():
-    assert c.OIE_COVERAGE_OUTCOME_VALUES == [
-        "returned",
-        "empty",
-        "unsupported",
-        "denied",
-        "failed",
-        "cancelled",
-    ]
+def _guide_enum_values(guide, file_name, column):
+    rows = _section_table_rows(guide, SECTION_FOR_FILE[file_name])
+    for row in rows[1:]:
+        if row[0] == f"`{column}`":
+            if row[1] == "0 or 1":
+                return ["0", "1"]
+            assert row[1] == "enum", f"{file_name}.{column}: not documented as an enum"
+            members = re.split(r"[:.]", row[2], maxsplit=1)[0]
+            return re.findall(r"`([^`]+)`", members)
+    raise AssertionError(f"{file_name}.{column}: no row in the guide")
 
 
-def test_guide_states_the_common_rules():
-    guide = _read(GUIDE_PATH)
-    for fragment in [
-        "no byte-order mark",
-        "Line ends are",
-        "RFC 4180 quoting",
-        "2026-11-30T13:55:00.000Z",
-        "excludes its end",
-        "never a\n  zero and never an empty value",
-        "leading apostrophe",
-        "never altered",
-        "Column order is fixed",
-        "`object_id` is the join key",
-    ]:
-        assert fragment in guide, f"guide missing {fragment!r}"
+@pytest.mark.parametrize(
+    "file_name,column,expected",
+    [
+        ("metrics.csv", "rollup", c.OIE_ROLLUP_VALUES),
+        ("metrics.csv", "conflict", c.OIE_FLAG_VALUES),
+        ("properties.csv", "value_kind", c.OIE_VALUE_KIND_VALUES),
+        ("objects.csv", "selected_as", c.OIE_SELECTED_AS_VALUES),
+        ("roots.csv", "via_unexported", c.OIE_FLAG_VALUES),
+        ("coverage.csv", "field_type", c.OIE_FIELD_TYPE_VALUES),
+        ("coverage.csv", "outcome", c.OIE_COVERAGE_OUTCOME_VALUES),
+    ],
+)
+def test_guide_enum_values_match_the_module(file_name, column, expected):
+    assert _guide_enum_values(_read(GUIDE_PATH), file_name, column) == expected
+
+
+def _guide_csv_blocks(guide):
+    blocks = {}
+    for body in re.findall(r"```csv\n(.*?)```", guide, re.S):
+        rows = list(csv.reader(io.StringIO(body)))
+        blocks[tuple(rows[0])] = rows
+    return blocks
+
+
+def test_guide_worked_examples_parse_to_the_module_columns():
+    blocks = _guide_csv_blocks(_read(GUIDE_PATH))
+    known = {tuple(cols) for cols in c.OIE_CSV_COLUMNS.values()}
+    assert blocks and set(blocks) <= known
+    for header, rows in blocks.items():
+        assert len(rows) >= 2, f"{header[0]}: example has no data row"
+        for row in rows[1:]:
+            assert len(row) == len(header), f"{header[0]}: row has {len(row)} fields, expected {len(header)}"
+
+
+def test_guide_coverage_example_puts_each_value_under_its_column():
+    blocks = _guide_csv_blocks(_read(GUIDE_PATH))
+    header = tuple(c.OIE_CSV_COLUMNS["coverage.csv"])
+    for row in blocks[header][1:]:
+        record = dict(zip(header, row))
+        assert record["outcome"] in c.OIE_COVERAGE_OUTCOME_VALUES
+        assert record["conflicts"] == "0"
+        assert record["detail"] == ""
+        if record["field_type"] == "property":
+            assert record["samples"] == record["largest_gap_seconds"] == ""
 
 
 def test_guide_lists_spreadsheet_safe_columns():
@@ -284,12 +316,68 @@ def test_recipe_validator_accepts_instance_name_list():
     assert c.validate_recipe(doc) == []
 
 
-def test_recipe_holds_no_credentials():
+@pytest.mark.parametrize("key", ["username", "password", "token", "authSource"])
+@pytest.mark.parametrize(
+    "where,prefix",
+    [
+        (lambda d: d, "recipe"),
+        (lambda d: d["server"], "recipe.server"),
+        (lambda d: d["selection"], "recipe.selection"),
+        (lambda d: d["selection"]["picked"][0], "recipe.selection.picked[0]"),
+        (lambda d: d["selection"]["expand"], "recipe.selection.expand"),
+        (lambda d: d["selection"]["expand"]["export_kinds"][0], "recipe.selection.expand.export_kinds[0]"),
+        (lambda d: d["selection"]["resolved_seen"], "recipe.selection.resolved_seen"),
+        (lambda d: d["fields"][0], "recipe.fields[0]"),
+        (lambda d: d["fields"][0]["metrics"][0], "recipe.fields[0].metrics[0]"),
+        (lambda d: d["fields"][0]["properties"][0], "recipe.fields[0].properties[0]"),
+        (lambda d: d["object_overrides"][0], "recipe.object_overrides[0]"),
+        (lambda d: d["plan"], "recipe.plan"),
+        (lambda d: d["plan"]["time"], "recipe.plan.time"),
+        (lambda d: d["plan"]["samples"], "recipe.plan.samples"),
+    ],
+)
+def test_recipe_rejects_credentials_at_every_level(where, prefix, key):
     doc = _sample_recipe()
-    assert set(doc["server"].keys()) == {"address", "version_seen", "build_seen"}
-    for key in ("username", "password", "token", "authSource"):
-        assert key not in doc
-        assert key not in doc["plan"]
+    where(doc)[key] = "secret"
+    assert f"{prefix}.{key}: key is not part of oie-recipe/1" in c.validate_recipe(doc)
+
+
+@pytest.mark.parametrize(
+    "mutate,expected_prefix",
+    [
+        (lambda d: d.update({"saved_at": "yesterday"}), "recipe.saved_at:"),
+        (lambda d: d.update({"saved_at": "2026-11-30T14:05:40Z"}), "recipe.saved_at:"),
+        (lambda d: d.update({"saved_at": "2026-11-30T14:05:40.000+00:00"}), "recipe.saved_at:"),
+        (lambda d: d.update({"saved_at": "2026-13-30T14:05:40.000Z"}), "recipe.saved_at:"),
+        (lambda d: d["selection"]["resolved_seen"].update({"at": "2026-11-30"}), "recipe.selection.resolved_seen.at:"),
+        (
+            lambda d: d["plan"].update({"time": {"start": "2026-10-31", "end": "2026-11-30T14:00:00.000Z"}}),
+            "recipe.plan.time.start:",
+        ),
+        (
+            lambda d: d["plan"].update({"time": {"start": "2026-10-31T14:00:00.000Z", "end": 5}}),
+            "recipe.plan.time.end:",
+        ),
+        (lambda d: d["selection"]["expand"].update({"left_out_objects": [1]}), "recipe.selection.expand.left_out_objects[0]:"),
+        (lambda d: d["fields"][0]["metrics"][1].update({"instances": ["/var", 2]}), "recipe.fields[0].metrics[1].instances[1]:"),
+        (lambda d: d["object_overrides"][0].update({"remove_metrics": [None]}), "recipe.object_overrides[0].remove_metrics[0]:"),
+        (lambda d: d["object_overrides"][0].update({"remove_properties": [{}]}), "recipe.object_overrides[0].remove_properties[0]:"),
+        (lambda d: d["plan"].update({"left_out_fields": [True]}), "recipe.plan.left_out_fields[0]:"),
+    ],
+)
+def test_recipe_validator_checks_timestamps_and_list_members(mutate, expected_prefix):
+    doc = _sample_recipe()
+    mutate(doc)
+    assert any(error.startswith(expected_prefix) for error in c.validate_recipe(doc))
+
+
+def test_invalid_expand_does_not_hide_a_resolved_seen_error():
+    doc = _sample_recipe()
+    doc["selection"]["expand"] = "all"
+    doc["selection"]["resolved_seen"]["at"] = "yesterday"
+    errors = c.validate_recipe(doc)
+    assert any(e.startswith("recipe.selection.expand:") for e in errors)
+    assert any(e.startswith("recipe.selection.resolved_seen.at:") for e in errors)
 
 
 def test_non_object_root_is_rejected():
@@ -348,10 +436,14 @@ def test_call_list_covers_every_workflow_step():
     assert not missing, f"call list missing {sorted(missing)}"
 
 
-def test_no_get_call_declares_a_body_and_no_post_call_is_unshaped():
+def test_get_calls_carry_no_body_and_post_calls_declare_one():
     for call in c.OPS_CALLS:
         if call["method"] == "GET":
             assert call["body"] is None, f"{call['id']}: GET calls carry no body"
+        else:
+            assert call["id"] == "auth_release" or isinstance(call["body"], dict), (
+                f"{call['id']}: POST call declares no body shape"
+            )
 
 
 def test_auth_calls_are_the_documented_three():
@@ -361,8 +453,12 @@ def test_auth_calls_are_the_documented_three():
     assert c.OIE_AUTH_CALL_IDS == ["auth_sources", "auth_acquire", "auth_release"]
 
 
-def test_call_list_doc_and_json_agree_on_ids():
+def test_call_list_doc_table_agrees_with_the_json():
     doc = _read(RECIPE_DOC_PATH)
-    for call in c.OPS_CALLS:
-        assert f"`{call['id']}`" in doc, f"{call['id']} missing from the call list doc"
-        assert f"`{call['method']} {call['path']}`" in doc or call["method"] in doc
+    section = doc[doc.index("## 2."): doc.index("## 3.")]
+    rows = re.findall(r"^\| `([a-z_]+)` \| `(GET|POST) ([^`]+)` \|", section, re.M)
+    assert {r[0] for r in rows} == {call["id"] for call in c.OPS_CALLS}
+    assert len(rows) == len(c.OPS_CALLS)
+    by_id = {call["id"]: call for call in c.OPS_CALLS}
+    for call_id, method, path in rows:
+        assert (method, path) == (by_id[call_id]["method"], by_id[call_id]["path"]), call_id

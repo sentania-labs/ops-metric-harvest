@@ -122,8 +122,8 @@ endpoints. Requests carry `Accept: application/json`; the unsupported header is 
 | `auth_release` | `POST /auth/token/release` | none | `{uuid}` of the released token |
 | `adapter_kinds` | `GET /adapterkinds` | none | `{resourceKind: [{key, name}]}` |
 | `resource_kinds` | `GET /adapterkinds/{adapterKindKey}/resourcekinds` | path `adapterKindKey` | `{resourceKind: [{key, name}]}` |
-| `resource_kind_statkeys` | `GET /adapterkinds/{a}/resourcekinds/{k}/statkeys` | path `a`, `k` | `{resourceTypeAttributes: [{key, name, unit, dataType, instanceType, rollupType, defaultMonitored}]}` |
-| `resource_kind_properties` | `GET /adapterkinds/{a}/resourcekinds/{k}/properties` | path `a`, `k` | `{resourceTypeAttributes: [{key, name, dataType, property}]}` |
+| `resource_kind_statkeys` | `GET /adapterkinds/{adapterKindKey}/resourcekinds/{resourceKindKey}/statkeys` | path `adapterKindKey`, `resourceKindKey` | `{resourceTypeAttributes: [{key, name, unit, dataType, instanceType, rollupType, defaultMonitored}]}` |
+| `resource_kind_properties` | `GET /adapterkinds/{adapterKindKey}/resourcekinds/{resourceKindKey}/properties` | path `adapterKindKey`, `resourceKindKey` | `{resourceTypeAttributes: [{key, name, dataType, property}]}` |
 | `resource` | `GET /resources/{id}` | path `id` | `{identifier, name, resourceKey: {name, adapterKindKey, resourceKindKey, resourceIdentifiers}, resourceStatusStates, adapterInstanceId, creationTime}` |
 | `resources_search` | `GET /resources` | query `name` or `regex`, `adapterKind`, `resourceKind`, `adapterInstanceId`, `resourceId`, `page` (default 0), `pageSize` (default 1000) | `{resourceList: [...], pageInfo: {page, pageSize, totalCount}, links}`. `name` takes one value; `regex` is a Java regex and loses to `name` if both are sent. |
 | `resources_query` | `POST /resources/query` | query `page`, `pageSize`; body `{resourceId: [...]}` plus the same filters | Same shape as `resources_search`. |

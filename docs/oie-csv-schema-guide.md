@@ -193,7 +193,7 @@ pass,object_id,property_key,value,value_kind,source_type,observed_at,source_time
 ```csv
 pass,object_id,field_type,field_key,outcome,samples,first_timestamp,last_timestamp,requested_rollup,requested_interval_seconds,actual_interval_seconds,largest_gap_seconds,conflicts,detail
 1,6a2f0000-0000-4000-8000-0000000000a1,metric,cpu|usage_average,returned,8640,2026-10-31T14:00:00.000Z,2026-11-30T13:55:00.000Z,AVG,300,300,300,0,
-1,6a2f0000-0000-4000-8000-0000000000a1,property,summary|guest|fullName,returned,,,,,,,0,
+1,6a2f0000-0000-4000-8000-0000000000a1,property,summary|guest|fullName,returned,,,,,,,,0,
 ```
 
 Note the quoted JSON in `objects.csv`, and that a `property` coverage row leaves the
