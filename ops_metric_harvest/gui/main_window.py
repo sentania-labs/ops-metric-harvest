@@ -801,6 +801,7 @@ class MainWindow(QMainWindow):
         self.export_button.setVisible(self.export_stack.currentIndex() == 0)
 
     def export(self):
+        self.set_range()
         metrics, props = self.selected_fields()
         obj = deepcopy(self.selected)
         rk = obj['resourceKey']['resourceKindKey']
@@ -872,7 +873,7 @@ class MainWindow(QMainWindow):
         if index == 1 and not self.metrics and not self.props:
             self.load_fields()
         if index == 2:
-            self.update_plan()
+            self.set_range()
         for i, btn in enumerate(self.nav):
             btn.setChecked(i == index)
 

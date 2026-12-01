@@ -17,7 +17,7 @@ Users on Windows, macOS, and Linux do not need Python, PowerShell, Node.js, or a
 To build a standalone executable on the current host:
 
 ```bash
-python3 -m pip install -e ".[yaml]" pyinstaller
+python3 -m pip install -e . pyinstaller
 python3 packaging/build.py
 ```
 

@@ -34,6 +34,7 @@ def test_inspect_trust_and_logout(certificate):
         assert calls == [], 'No HTTP credentials cross a failed TLS handshake'
         details = inspect_certificate(url, 5)
         assert details['pem'] == cert.read_text()
+        assert details['subject'] == details['issuer'] == 'commonName=127.0.0.1'
         assert len(details['thumbprint'].split(':')) == 32
         assert calls == [], 'Inspection sends no HTTP request'
         session.trusted_certificate = details['pem']

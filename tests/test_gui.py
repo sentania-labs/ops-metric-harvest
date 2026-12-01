@@ -211,3 +211,14 @@ def test_partial_export_retry_uses_reviewed_object(qtbot, window, tmp_path):
             assert b'PARTIAL' in archive.comment
         window.logout()
         wait_idle(qtbot, window)
+
+
+def test_preset_range_follows_clock_when_plan_opens(qtbot):
+    now = [EPOCH_MS / 1000]
+    win = MainWindow(clock=lambda: now[0])
+    qtbot.addWidget(win)
+    first = win.to_edit.dateTime().toMSecsSinceEpoch()
+    now[0] += 3 * 3600
+    win.set_range()
+    assert win.to_edit.dateTime().toMSecsSinceEpoch() == first + 3 * 3600 * 1000
+    assert win.to_edit.dateTime().toMSecsSinceEpoch() - win.from_edit.dateTime().toMSecsSinceEpoch() == 86400000

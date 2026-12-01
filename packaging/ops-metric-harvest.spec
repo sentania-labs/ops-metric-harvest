@@ -11,7 +11,7 @@ a = Analysis(
     binaries=[],
     datas=collect_data_files('ops_metric_harvest.gui') + collect_data_files('tzdata')
           + [(str(root / 'ops_metric_harvest' / 'oie_calls.json'), 'ops_metric_harvest')],
-    hiddenimports=['ops_metric_harvest.gui.app', 'PySide6.QtWidgets', 'yaml'],
+    hiddenimports=['ops_metric_harvest.gui.app', 'PySide6.QtWidgets'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
