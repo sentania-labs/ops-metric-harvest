@@ -62,8 +62,9 @@ columns, joins, UTC timestamps, empty values and spreadsheet-safety rules.
 
 Metrics alone, with objects and manifest unchecked, produces a plain `metrics.csv`.
 Other combinations produce a ZIP. Output never overwrites an existing file. Failed
-or expired output uses `-PARTIAL.zip`; output the operator cancelled uses `-CANCELLED.zip`. The result names the
-failure; coverage details omit names and addresses. Credentials and tokens are held
+or expired output uses `-PARTIAL.zip`; output the operator cancelled uses
+`-CANCELLED.zip`. The result names the failure; coverage details omit names and
+addresses. Credentials and tokens are held
 in memory and never written to exports.
 
 The CLI also checks a recipe offline:

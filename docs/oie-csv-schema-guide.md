@@ -162,7 +162,8 @@ The ZIP also carries:
   `CANCELLED`); then what each file is, the join examples, the spreadsheet-safety note,
   and what share-safe changed. A failed relationship query is the second line.
 - `manifest.json`: optional and off by default. When on, it holds the schema version, app
-  version, status, `stopped_because` when the export stopped early (for example `the session expired`), start and end times, Operations version, roots, scope rule, any
+  version, status, `stopped_because` when the export stopped early (for example `the
+  session expired`), start and end times, Operations version, roots, scope rule, any
   relationship query that failed while resolving the scope, time range, rollup, whether
   identifiers are as in VCF Operations or share-safe, the counts shown in the plan,
   per-file row counts and SHA-256, and the passes.
