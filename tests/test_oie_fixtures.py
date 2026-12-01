@@ -426,6 +426,24 @@ def test_a_failed_relationship_query_is_403_and_names_nothing_else(server):
         server.handle("GET", "/resources/host-0003/relationships", {"relationshipType": "CHILD"})
     assert info.value.status == 403
     assert info.value.reason == "Forbidden"
+    for relation in ("ALL",):
+        with pytest.raises(fx.FixtureError):
+            server.handle("GET", "/resources/host-0003/relationships", {"relationshipType": relation})
+    with pytest.raises(fx.FixtureError):
+        server.handle("GET", "/resources/host-0003/relationships")
+    parents = server.handle("GET", "/resources/host-0003/relationships", {"relationshipType": "PARENT"})
+    assert _ids(parents)
+
+
+def test_a_property_key_the_kind_does_not_define_is_not_listed(server):
+    payload = server.handle(
+        "POST",
+        "/resources/properties/latest/query",
+        None,
+        {"resourceIds": ["ds-0001", "vm-0001"], "propertyKeys": ["summary|guest|fullName", "summary|nics"]},
+    )
+    listed = {row["objectId"]: [entry["key"] for entry in row["property-list"]] for row in payload["values"]}
+    assert listed == {"vm-0001": ["summary|guest|fullName", "summary|nics"]}
 
 
 # ---------------------------------------------------------------------------
@@ -617,6 +635,19 @@ def test_an_hourly_key_beside_5_minute_keys_is_labelled_hourly(server):
     assert {hourly[i + 1] - hourly[i] for i in range(len(hourly) - 1)} == {3600000}
 
 
+def test_only_vm_0005_carries_the_hourly_key(server):
+    for identifier in ("vm-0001", "vm-0002", "vm-dup-01"):
+        stat = _history(fx.make_server("small"), identifier, ["disk|requests"], "MINUTES", 5)["disk|requests"]
+        stamps = stat["timestamps"]
+        assert {stamps[i + 1] - stamps[i] for i in range(len(stamps) - 1)} == {300000}, identifier
+
+
+def test_instanced_catalogue_keys_say_so(server):
+    entries = server.handle("GET", "/adapterkinds/STORAGE/resourcekinds/StorageVolume/statkeys")["resourceTypeAttributes"]
+    instanced = {entry["key"]: entry["instanceType"] for entry in entries if "*" in entry["key"]}
+    assert instanced == {"volume:*|iops": "Other", "volume:*|latency": "Other"}
+
+
 def test_no_rollup_has_no_quantifier(server):
     stat = _history(server, "vm-0002", ["cpu|usage_average"], "MINUTES", 5, rollup="NONE")["cpu|usage_average"]
     assert stat["rollUpType"] == "NONE"
@@ -789,7 +820,7 @@ def test_properties_query_separates_text_numbers_empty_and_null(server):
         "/resources/properties/latest/query",
         None,
         {
-            "resourceIds": ["vm-0001"],
+            "resourceIds": ["vm-0001", "ccr-a"],
             "propertyKeys": [
                 "summary|guest|fullName",
                 "config|hardware|numVirtualPhysDisk",
@@ -798,13 +829,15 @@ def test_properties_query_separates_text_numbers_empty_and_null(server):
             ],
         },
     )
-    listed = {row["key"]: row["values"] for row in payload["values"][0]["property-list"]}
+    by_object = {row["objectId"]: row["property-list"] for row in payload["values"]}
+    cluster = {row["key"]: row["values"][0] for row in by_object["ccr-a"]}
+    assert cluster == {"summary|haEnabled": {"timestamps": [fx.EPOCH_MS], "values": [None]}}
+    listed = {row["key"]: row["values"] for row in by_object["vm-0001"]}
     assert all(len(samples) == 1 for samples in listed.values())
     listed = {key: samples[0] for key, samples in listed.items()}
     assert listed["summary|guest|fullName"]["values"] == ["Ubuntu 22.04.3 LTS"]
     assert listed["config|hardware|numVirtualPhysDisk"]["data"] == [2]
     assert listed["summary|nics"]["values"] == [""]
-    assert listed["summary|haEnabled"]["values"] == [None]
     assert all(row["timestamps"] == [fx.EPOCH_MS] for row in listed.values())
 
 

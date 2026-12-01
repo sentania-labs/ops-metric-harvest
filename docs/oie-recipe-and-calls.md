@@ -170,7 +170,7 @@ and the objects holding an awkward shape.
 | Template with no data | `vm-tpl-0001` |
 | Instanced keys with differing counts | `vm-0001` to `vm-0006` |
 | Key present on most objects, not all | `cpu\|readyPct`, absent on `vm-0001` to `vm-0006` |
-| Children call answers 403 | `host-0003`, on `relationships` and on `bulk_relationships` with `CHILD` or `DESCENDANT` |
+| Children call answers 403 | `host-0003`, on `relationships` with `CHILD` or `ALL` and on `bulk_relationships` with `CHILD` or `DESCENDANT`; `PARENT` answers |
 | Property call answers 403 | `host-0004` |
 | History call never succeeds | `vm-0006` |
 | 429 with a `Retry-After` header on the third history call | once per server |

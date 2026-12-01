@@ -357,7 +357,7 @@ _STATKEYS: Dict[str, List[Dict[str, Any]]] = {
             "name": "Volume IOPS",
             "unit": "number/sec",
             "dataType": "numeric",
-            "instanceType": "None",
+            "instanceType": "Other",
             "rollupType": "AVG",
             "defaultMonitored": False,
         },
@@ -366,7 +366,7 @@ _STATKEYS: Dict[str, List[Dict[str, Any]]] = {
             "name": "Volume Latency",
             "unit": "ms",
             "dataType": "numeric",
-            "instanceType": "None",
+            "instanceType": "Other",
             "rollupType": "AVG",
             "defaultMonitored": False,
         },
@@ -522,7 +522,7 @@ def _series(obj_id: str, key: str, begin: int, end: int):
     if obj_id == "vm-tpl-0001":
         return [], [], INTERVAL_MS, INTERVAL_MS, "MINUTES", 60
 
-    if key == "disk|requests" and obj_id.startswith("vm-"):
+    if key == "disk|requests" and obj_id == "vm-0005":
         # An hourly key beside the 5-minute keys.
         pairs = _pairs(SAMPLES_1H, 3600000, key, begin, end)
         stamps, data, actual, gap = _summarize(pairs, 3600000)
@@ -1064,9 +1064,9 @@ class FixtureServer:
         return self._paged(self._matches(rows, query, body), query)
 
     def _relationships(self, identifier: str, query) -> Any:
-        if identifier == "host-0003":
-            raise FixtureError(403, "Forbidden")
         relation = query.get("relationshipType", "CHILD")
+        if identifier == "host-0003" and relation != "PARENT":
+            raise FixtureError(403, "Forbidden")
         if relation == "CHILD":
             ids = list(self.world.children.get(identifier, []))
         elif relation == "PARENT":
@@ -1130,7 +1130,10 @@ class FixtureServer:
             if identifier == "host-0004":
                 raise FixtureError(403, "Forbidden")
             listed = []
+            defined = {entry["key"] for entry in _PROPERTIES.get(f"{obj['adapterKindKey']}/{obj['resourceKindKey']}", [])}
             for key in keys:
+                if key not in defined:
+                    continue
                 value, kind = _property_value(obj, key)
                 sample: Dict[str, Any] = {"timestamps": [EPOCH_MS]}
                 if kind == "number":
