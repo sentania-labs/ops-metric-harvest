@@ -223,6 +223,11 @@ omitted objects. Each root is cross-checked independently with DESCENDANT or ANC
 at the same depth, before output filters. Counts and differences in both directions
 are retained. A failed cross-check has an unknown independent count, never zero.
 
+`ScopeResult.omitted_kinds` tallies the objects traversed but not exported, by
+`(adapter_kind, resource_kind, depth)`, where depth is the level at which the walk
+first reached them (selected objects are level zero). The scope review screen reads it,
+and `write_csv` passes the same tally to the export writer for the README.
+
 `ScopeResult.write_csv` writes the two tables through an `ExportWriter` configured
 with `relationships.csv` and `roots.csv`. The caller supplies `objects.csv` and
 presents scope failures and count differences before data collection. Writing the

@@ -224,3 +224,38 @@ def test_overlapping_roots_preserve_each_depth_limit():
     assert memberships(result) == {('a', 'a'): (0, False), ('a', 'b'): (1, False),
         ('a', 'c'): (2, False), ('c', 'c'): (0, False), ('c', 'd'): (1, False), ('c', 'e'): (2, False)}
     assert result.complete
+
+
+def test_omitted_kinds_tally_by_depth_and_readme_states_it(tmp_path):
+    # Hand-worked: a reaches x1 and x2 (level 1), x1 reaches x3 (level 2), x3 reaches z (level 3).
+    a, x1, x2, x3, z = (str(uuid5(NAMESPACE_URL, f'https://harbor.example/{n}')) for n in ('a', 'x1', 'x2', 'x3', 'z'))
+    client = GraphClient([(a, x1), (a, x2), (x1, x3), (x3, z)], {k: 'omitted' for k in (x1, x2, x3)})
+    result = resolve_scope(client, [obj(a)], direction='down', max_depth=3,
+                           export_kinds=[('invented', 'node')])
+    assert [(o.adapter_kind, o.resource_kind, o.depth, o.count) for o in result.omitted_kinds] == [
+        ('invented', 'omitted', 1, 2), ('invented', 'omitted', 2, 1)]
+    assert set(result.objects) == {a, z}
+    assert memberships(result)[(a, z)] == (3, True)
+    everything = resolve_scope(client, [obj(a)], direction='down', max_depth=3)
+    assert everything.omitted_kinds == []
+    writer = ExportWriter(str(tmp_path), 'scope', files=['relationships.csv', 'roots.csv'], expanded=True)
+    result.write_csv(writer)
+    with zipfile.ZipFile(writer.finish('COMPLETE').path) as archive:
+        readme = archive.read('README.txt').decode()
+    assert 'Traversed but not exported' in readme
+    assert 'invented/omitted at depth 1: 2' in readme and 'invented/omitted at depth 2: 1' in readme
+    writer = ExportWriter(str(tmp_path), 'all', files=['relationships.csv', 'roots.csv'], expanded=True)
+    everything.write_csv(writer)
+    with zipfile.ZipFile(writer.finish('COMPLETE').path) as archive:
+        assert 'Traversed but not exported' not in archive.read('README.txt').decode()
+
+
+def test_omitted_root_and_up_direction_counted_at_their_levels():
+    client = GraphClient([('a', 'b'), ('b', 'c')], {'a': 'top', 'b': 'mid'})
+    result = resolve_scope(client, [obj('c')], direction='up', max_depth=2,
+                           export_kinds=[('invented', 'node')])
+    assert [(o.resource_kind, o.depth, o.count) for o in result.omitted_kinds] == [('mid', 1, 1), ('top', 2, 1)]
+    hidden_root = resolve_scope(client, [obj('a', 'top')], direction='down', max_depth=1,
+                                export_kinds=[('invented', 'node')])
+    assert sorted((o.resource_kind, o.depth, o.count) for o in hidden_root.omitted_kinds) == [
+        ('mid', 1, 1), ('top', 0, 1)]

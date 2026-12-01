@@ -17,7 +17,7 @@ import shutil
 import zipfile
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from . import oie_contract as c
 from .oie_csv import GAP_OUTCOMES, WRITABLE_FILES, TableWriter, format_timestamp
@@ -109,6 +109,7 @@ class ExportWriter:
         self.manifest = manifest
         self.expanded = expanded
         self.scope_status = "COMPLETE"
+        self.omitted_kinds: List[str] = []
         self.run_info = dict(run_info or {})
         self.failed_relationship_queries = [_one_line(q) for q in (failed_relationship_queries or [])]
         self.started_at = datetime.now(timezone.utc)
@@ -151,14 +152,16 @@ class ExportWriter:
         self._table("properties.csv").write(**row)
         self._tally.passes.add(int(row["pass"]))
 
-    def scope(self, status: str, details: List[str]) -> None:
-        """Record an incomplete resolution so its output cannot claim COMPLETE."""
+    def scope(self, status: str, details: List[str], omitted_kinds: Sequence[str] = ()) -> None:
+        """Record an incomplete resolution so its output cannot claim COMPLETE, and the
+        kinds the walk passed through without exporting."""
         if self._done:
             raise RuntimeError("the export is finished")
         if status not in c.OIE_EXPORT_STATUSES:
             raise ValueError("scope: unsupported status")
         self.scope_status = status
         self.failed_relationship_queries = [_one_line(detail) for detail in details]
+        self.omitted_kinds = [_one_line(item) for item in omitted_kinds]
 
     def relationship(self, **row: Any) -> None:
         self._table("relationships.csv").write(**row)
@@ -326,6 +329,12 @@ class ExportWriter:
             lines.append(f"{name}: {_FILE_PURPOSE[name]} {count_phrase(info[name]['rows'], 'row')}.")
         if self.manifest:
             lines.append("manifest.json: Export details and the SHA-256 of each file.")
+        if self.omitted_kinds:
+            lines.append("")
+            lines.append("Traversed but not exported")
+            lines.append("The walk passed through these kinds (kind at depth: objects) and left them out of "
+                         "every file. Objects reached only through them have via_unexported 1 in roots.csv.")
+            lines.extend(self.omitted_kinds)
         lines.append("")
         lines.append("Joins")
         lines.append("object_id is the join key in every file.")

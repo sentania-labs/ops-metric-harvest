@@ -43,6 +43,14 @@ class CrossCheck:
         return self.independent_count is not None and not (self.only_walked or self.only_independent)
 
 
+@dataclass(frozen=True)
+class OmittedKind:
+    adapter_kind: str
+    resource_kind: str
+    depth: int
+    count: int
+
+
 @dataclass
 class ScopeResult:
     objects: dict[str, dict] = field(default_factory=dict)
@@ -51,6 +59,7 @@ class ScopeResult:
     failures: list[RelationshipFailure] = field(default_factory=list)
     cross_checks: list[CrossCheck] = field(default_factory=list)
     traversed_count: int = 0
+    omitted_kinds: list[OmittedKind] = field(default_factory=list)
     cancelled: bool = False
 
     @property
@@ -79,7 +88,9 @@ class ScopeResult:
                 details.append(f"Scope cross-check: {check.root_id} "
                                f"(walked {check.walked_count}, independent {check.independent_count})")
         status = 'CANCELLED' if self.cancelled else ('COMPLETE' if self.complete else 'PARTIAL')
-        writer.scope(status, details)
+        omitted = [f"{o.adapter_kind}/{o.resource_kind} at depth {o.depth}: {o.count}"
+                   for o in self.omitted_kinds]
+        writer.scope(status, details, omitted)
         for (parent, child), observed_at in self.relationships.items():
             writer.relationship(parent_id=parent, child_id=child, observed_at=observed_at)
         for row in self.memberships:
@@ -147,6 +158,7 @@ def resolve_scope(client, roots, *, direction: str, max_depth: int,
     result = ScopeResult()
     objects = dict(root_objects)
     graph, edges = {}, {}
+    levels = dict.fromkeys(root_objects, 0)
     relation = 'CHILD' if direction == 'down' else 'PARENT'
     deep_relation = 'DESCENDANT' if direction == 'down' else 'ANCESTOR'
 
@@ -193,6 +205,7 @@ def resolve_scope(client, roots, *, direction: str, max_depth: int,
                     other = obj['resourceId']
                     if other not in objects:
                         objects[other] = obj
+                        levels[other] = depth + 1
                         nxt.append(other)
                     for source in row['relatedResources']:
                         if source not in batch:
@@ -220,6 +233,12 @@ def resolve_scope(client, roots, *, direction: str, max_depth: int,
         result.cancelled = True
     result.traversed_count = len(objects)
     result.objects = {key: obj for key, obj in objects.items() if included(obj)}
+    tally = {}
+    for key, obj in objects.items():
+        if key not in result.objects:
+            kind = (obj['adapterKind'], obj['resourceKind'], levels[key])
+            tally[kind] = tally.get(kind, 0) + 1
+    result.omitted_kinds = [OmittedKind(*kind, count) for kind, count in sorted(tally.items())]
     result.relationships = {edge: at for edge, at in edges.items()
                             if all(key in result.objects for key in edge)}
     for root in root_objects:
