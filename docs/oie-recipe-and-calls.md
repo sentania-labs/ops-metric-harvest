@@ -113,15 +113,21 @@ endpoints. Requests carry `Accept: application/json`; the unsupported header is 
 `ops_metric_harvest/oie_calls.json` is the machine-readable list, keyed the same way.
 `ops_metric_harvest.oie_contract.OPS_CALLS` is the same content as Python data.
 
+Parameter kinds, in both the table and the JSON: `path` is a path segment, `query` a query
+string parameter, `body` a member of the JSON request body, `int-ms` an integer count of
+milliseconds since the Unix epoch, `rfc3339` an RFC 3339 string in UTC with milliseconds
+and `Z`. On the wire a time is `int-ms`; in a recipe, a manifest or a CSV column it is
+`rfc3339`. The two are not interchangeable.
+
 | id | Method and path | Parameters | Response shape |
 |---|---|---|---|
-| `auth_sources` | `GET /auth/sources` | none | Array of `{name, sourceType}`. Works without a token. |
-| `auth_acquire` | `POST /auth/token/acquire` | body `{username, password, authSource}` | `{token, validity, expiresAt, roles}`. `validity` is epoch ms, "6 hours from the last call". 401 on failure. |
+| `auth_sources` | `GET /auth/sources` | none | `{sources: [{name, sourceType: {key, ...}}]}`. Works without a token. |
+| `auth_acquire` | `POST /auth/token/acquire` | body `{username, password, authSource}` | `{token, validity, expiresAt, roles}`. `validity` and `expiresAt` are `int-ms`, "6 hours from the last call". 401 on failure. |
 | `version_current` | `GET /versions/current` | none | `{releaseName, major, minor, minorMinor, patch, buildNumber?}` |
 | `current_user` | `GET /auth/currentuser` | none | `{username, role-permissions}` |
 | `current_permissions` | `GET /auth/currentuser/permissions` | none | `{role, role-permissions}` |
 | `auth_release` | `POST /auth/token/release` | none | `{uuid}` of the released token |
-| `adapter_kinds` | `GET /adapterkinds` | none | `{resourceKind: [{key, name}]}` |
+| `adapter_kinds` | `GET /adapterkinds` | none | `{adapter-kind: [{key, name}]}` |
 | `resource_kinds` | `GET /adapterkinds/{adapterKindKey}/resourcekinds` | path `adapterKindKey` | `{resourceKind: [{key, name}]}` |
 | `resource_kind_statkeys` | `GET /adapterkinds/{adapterKindKey}/resourcekinds/{resourceKindKey}/statkeys` | path `adapterKindKey`, `resourceKindKey` | `{resourceTypeAttributes: [{key, name, unit, dataType, instanceType, rollupType, defaultMonitored}]}` |
 | `resource_kind_properties` | `GET /adapterkinds/{adapterKindKey}/resourcekinds/{resourceKindKey}/properties` | path `adapterKindKey`, `resourceKindKey` | `{resourceTypeAttributes: [{key, name, dataType, property}]}` |
@@ -131,11 +137,11 @@ endpoints. Requests carry `Accept: application/json`; the unsupported header is 
 | `relationships` | `GET /resources/{id}/relationships` | path `id`; query `relationshipType` (`PARENT`, `CHILD`, `ALL`), `page`, `pageSize` | `{resourceList: [...], pageInfo: {...}, links}` |
 | `bulk_relationships` | `POST /resources/bulk/relationships` | query `page`, `pageSize`; body `{relationshipType, resourceIds: [...], hierarchyDepth?, resourceQuery?}` | `{resourcesRelations: [{resource, relatedResources: [...]}], pageInfo: {...}, links}`. With `CHILD`, `relatedResources` names which requested ID each row relates to. `DESCENDANT` takes `hierarchyDepth` (default 10). 404 when none of the IDs exist. |
 | `resource_statkeys` | `GET /resources/{id}/statkeys` | path `id` | `{"<stat-key>": [{"key": "cpu|demand"}]}`. Keys only: no label, unit or instance flag. |
-| `stats_latest` | `GET /resources/{id}/stats/latest` | path `id`; query `statKey`, `maxSamples` (default 1), `currentOnly` | `{values: [{timestamp, data}]}` per key |
-| `stats_latest_query` | `POST /resources/stats/latest/query` | body `{resourceIds: [1 to 1000 IDs], statKeys, maxSamples?, currentOnly?}` | `{values: [{objectId, stat-list: [{key, values: [{timestamp, data}]}]}]}` |
+| `stats_latest` | `GET /resources/{id}/stats/latest` | path `id`; query `statKey`, `maxSamples` (default 1), `currentOnly` | `{values: [{timestamp, data}]}` per key; `timestamp` is `int-ms` |
+| `stats_latest_query` | `POST /resources/stats/latest/query` | body `{resourceIds: [1 to 1000 IDs], statKeys, maxSamples?, currentOnly?}` | `{values: [{objectId, stat-list: [{key, values: [{timestamp, data}]}]}]}`; `timestamp` is `int-ms` |
 | `properties` | `GET /resources/{id}/properties` | path `id` | `[{name, value}]`. No timestamp. |
-| `properties_latest_query` | `POST /resources/properties/latest/query` | body `{resourceIds, propertyKeys, instanced}` | `{values: [{objectId, property-list: [{key, values: [{timestamps, values?, data?}]}]}]}` |
-| `stats_query` | `POST /resources/stats/query` | body `{resourceId: [], statKey: [], begin, end, intervalType, intervalQuantifier, rollUpType}` | `{values: [{objectId, stat-list: [{key, values: [{timestamp, data}], rollUpType, intervalUnit}]}]}`. `rollUpType`: `SUM`, `AVG`, `MIN`, `MAX`, `NONE`, `LATEST`, `COUNT`. `intervalType`: `SECONDS` to `YEARS`. `begin` defaults to 24 hours before `end`. No paging parameters. |
+| `properties_latest_query` | `POST /resources/properties/latest/query` | body `{resourceIds, propertyKeys, instanced}` | `{values: [{objectId, property-list: [{key, values: [{timestamps, values?, data?}]}]}]}`; `timestamps` is an array of `int-ms` |
+| `stats_query` | `POST /resources/stats/query` | body `{resourceId: [], statKey: [], begin, end, intervalType, intervalQuantifier, rollUpType}`; `begin` and `end` are `int-ms` | `{values: [{resourceId, stat-list: {stat: [{statKey: {key}, timestamps, data, rollUpType, intervalUnit}]}}]}`; `timestamps` is an array of `int-ms` and `data` is the parallel array of numbers. `rollUpType`: `SUM`, `AVG`, `MIN`, `MAX`, `NONE`, `LATEST`, `COUNT`. `intervalType`: `SECONDS` to `YEARS`. `begin` defaults to 24 hours before `end`. No paging parameters. |
 
 Scope is resolved level by level with `bulk_relationships` and `CHILD`, not with one
 `DESCENDANT` call: each level returns edges, so the app has the parent-to-child links,

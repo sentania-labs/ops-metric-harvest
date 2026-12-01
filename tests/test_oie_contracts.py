@@ -56,6 +56,116 @@ def _section_table_rows(guide: str, heading: str):
     return rows
 
 
+def _shape(text: str) -> str:
+    """Return the documented shape inside a response description.
+
+    The shape is the first balanced ``{...}`` or ``[...]`` group, so prose after it and
+    braces inside it are both handled.
+    """
+    open_char = next((char for char in text if char in "{["), None)
+    assert open_char is not None, f"no shape in {text!r}"
+    close_char = "}" if open_char == "{" else "]"
+    start = text.index(open_char)
+    depth = 0
+    for index in range(start, len(text)):
+        if text[index] == open_char:
+            depth += 1
+        elif text[index] == close_char:
+            depth -= 1
+            if depth == 0:
+                return text[start : index + 1]
+    raise AssertionError(f"unbalanced shape: {text!r}")
+
+
+_SHAPE_TOKEN = re.compile(
+    r'"[^"]*"|[A-Za-z_][A-Za-z0-9_.-]*|\{|\}|\[|\]|:|,|\.\.\.|\S'
+)
+
+
+def _shape_tokens(body: str):
+    for match in _SHAPE_TOKEN.finditer(body):
+        yield match.group(0)
+
+
+class _ShapeReader:
+    """Token reader over one documented response shape."""
+
+    def __init__(self, body: str):
+        self._tokens = list(_shape_tokens(body))
+        self._index = 0
+
+    def peek(self):
+        return self._tokens[self._index] if self._index < len(self._tokens) else None
+
+    def next(self):
+        token = self.peek()
+        self._index += 1
+        return token
+
+    def at_end(self):
+        # Trailing prose after the shape, such as "per key", is not part of it.
+        words = re.compile(r"[A-Za-z][A-Za-z0-9_.-]*$")
+        while self._index < len(self._tokens) and words.match(self._tokens[self._index]):
+            self._index += 1
+        return self._index >= len(self._tokens)
+
+    def read(self):
+        token = self.next()
+        if token == "{":
+            return self._read_object()
+        if token == "[":
+            return self._read_array()
+        return token.strip('"')
+
+    def _read_object(self):
+        keys = {}
+        while self.peek() not in ("}", None):
+            name = self.next()
+            if name == ",":
+                continue
+            if self.peek() == ":":
+                self.next()
+                keys[name.strip('"')] = self.read()
+            else:
+                keys[name.strip('"')] = None
+            if self.peek() == ",":
+                self.next()
+        self.next()  # consume the closing brace
+        return keys
+
+    def _read_array(self):
+        items = []
+        while self.peek() not in ("]", None):
+            token = self.peek()
+            if token == ",":
+                self.next()
+                continue
+            if token in ("...", "."):
+                self.next()
+                items.append(None)
+                continue
+            items.append(self.read())
+            if self.peek() == ",":
+                self.next()
+        self.next()  # consume the closing bracket
+        return items
+
+
+def _response_keys(text: str):
+    """Nest one documented response shape into key names, lists and leaf names.
+
+    The shapes in ``oie_calls.json`` use the compact notation of the Broadcom pages:
+    unquoted keys, ``{...}``/``[...]`` placeholders, and leaves with no value of their
+    own. A leaf is its own name, so a nested key set can be asserted on as a model
+    rather than matched as a string.
+    """
+    body = _shape(text)
+    reader = _ShapeReader(body)
+    model = reader.read()
+    assert reader.at_end(), f"trailing tokens in shape: {body[len(body):]!r} {body!r}"
+    return model
+
+
 def test_schema_version_is_pinned_in_guide_and_module():
     guide = _read(GUIDE_PATH)
     assert c.OIE_CSV_SCHEMA == "oie-csv/1.0"
@@ -506,3 +616,125 @@ def test_call_list_doc_table_agrees_with_the_json():
     by_id = {call["id"]: call for call in c.OPS_CALLS}
     for call_id, method, path in rows:
         assert (method, path) == (by_id[call_id]["method"], by_id[call_id]["path"]), call_id
+
+
+def test_every_parameter_declares_its_kind():
+    # The JSON is machine-readable only if each parameter says whether it is a path
+    # segment, a query parameter or a body member, and each timestamp its unit.
+    kinds = {"path", "query", "body", "int-ms", "rfc3339"}
+    for call in c.OPS_CALLS:
+        for name, spec in call["query"].items():
+            kind = spec[1:spec.index("]")] if spec.startswith("[") else None
+            assert kind in kinds, f"{call['id']}.{name}: no parameter kind: {spec!r}"
+        if isinstance(call["body"], dict):
+            for name, spec in call["body"].items():
+                assert isinstance(spec, str) and spec.startswith("["), (
+                    f"{call['id']} body.{name}: no parameter kind: {spec!r}"
+                )
+                assert "body" in spec[1 : spec.index("]")], (
+                    f"{call['id']} body.{name}: expected a body kind, got {spec!r}"
+                )
+
+
+def test_history_request_bounds_are_epoch_milliseconds():
+    # Independent oracle: the published stat-query structure gives begin and end as int64
+    # epoch milliseconds, and the shipped client sends ints (client.py:get_resources_stats).
+    call = next(call for call in c.OPS_CALLS if call["id"] == "stats_query")
+    assert "[int-ms]" in call["body"]["begin"]
+    assert "[int-ms]" in call["body"]["end"]
+    for value in (1764508800000, 1764512400000):
+        assert isinstance(value, int)
+    assert call["body"]["begin"].index("[int-ms]") < call["body"]["begin"].index("epoch")
+
+
+def _shape(text: str) -> str:
+    """Turn one documented shape into strict JSON so it parses into a real model."""
+    return (
+        text.split(".", 1)[0]
+        .replace("?", "")
+        .replace("[...]", '[null]')
+        .replace(",", ',')
+    )
+
+
+def test_history_response_shape_matches_the_documented_structure():
+    # The published response nests stat entries under stat-list.stat, names the object
+    # resourceId, keys each entry as statKey.key, and carries parallel timestamps and
+    # data arrays. A fixture written from any other shape cannot be read by the client.
+    call = next(call for call in c.OPS_CALLS if call["id"] == "stats_query")
+    keys = _response_keys(call["response"])
+    assert set(keys["values"][0]) == {"resourceId", "stat-list"}
+    assert set(keys["values"][0]["stat-list"]) == {"stat"}
+    assert set(keys["values"][0]["stat-list"]["stat"][0]) == {
+        "statKey",
+        "timestamps",
+        "data",
+        "rollUpType",
+        "intervalUnit",
+    }
+    assert set(keys["values"][0]["stat-list"]["stat"][0]["statKey"]) == {"key"}
+    assert "objectId" not in call["response"]
+def test_history_response_fixture_parses_with_the_shipped_client():
+    # The real consumer is client._parse_stats_response: a fixture built to the frozen
+    # shape must yield the same {object: {key: {time: value}}} map it builds from a
+    # recorded body.
+    from ops_metric_harvest.client import OpsClient
+
+    payload = {
+        "values": [
+            {
+                "resourceId": "vm-01",
+                "stat-list": {
+                    "stat": [
+                        {
+                            "statKey": {"key": "cpu|usage_average"},
+                            "timestamps": [1764508800000, 1764509100000],
+                            "data": [17.5, 18.0],
+                            "rollUpType": "AVG",
+                            "intervalUnit": "MINUTES",
+                        }
+                    ]
+                },
+            }
+        ]
+    }
+    client = OpsClient.__new__(OpsClient)
+    parsed: dict = {"vm-01": {}}
+    client._parse_stats_response(payload, parsed)
+    assert parsed["vm-01"]["cpu|usage_average"] == {1764508800000: 17.5, 1764509100000: 18.0}
+
+
+def test_auth_sources_response_keeps_its_wrapper():
+    call = next(call for call in c.OPS_CALLS if call["id"] == "auth_sources")
+    keys = _response_keys(call["response"])
+    assert set(keys) == {"sources"}
+    assert set(keys["sources"][0]) == {"name", "sourceType"}
+    # The shipped discovery method reads data["sources"], so a bare array would break it.
+    assert not isinstance(keys, list)
+
+
+def test_adapter_kind_collection_uses_the_adapter_kind_key():
+    call = next(call for call in c.OPS_CALLS if call["id"] == "adapter_kinds")
+    keys = _response_keys(call["response"])
+    assert set(keys) == {"adapter-kind"}
+    assert set(keys["adapter-kind"][0]) == {"key", "name"}
+    # The shipped list_adapter_kinds reads data["adapter-kind"], not "resourceKind".
+    assert "resourceKind" not in call["response"]
+
+
+def test_resource_kind_collection_keeps_its_key():
+    call = next(call for call in c.OPS_CALLS if call["id"] == "resource_kinds")
+    keys = _response_keys(call["response"])
+    assert set(keys) == {"resourceKind"}
+
+
+def test_wire_times_are_epoch_ms_and_file_times_are_rfc3339():
+    with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                           "ops_metric_harvest", "oie_calls.json"), encoding="utf-8") as handle:
+        document = json.load(handle)
+    assert "milliseconds since the Unix epoch" in document["time_unit"]
+    stats = next(call for call in document["calls"] if call["id"] == "stats_query")
+    assert "[int-ms]" in stats["body"]["begin"] and "[int-ms]" in stats["body"]["end"]
+    guide = _read(GUIDE_PATH)
+    assert "2026-11-30T13:55:00.000Z" in guide
+

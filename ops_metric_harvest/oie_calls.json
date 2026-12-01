@@ -2,6 +2,8 @@
   "schema": "oie-calls/1",
   "base_path": "/suite-api/api",
   "auth": "User name and password with an authentication source only. VCF single sign-on is unsupported for now, and there is no browser sign-in.",
+  "time_unit": "On the wire, a time is an integer count of milliseconds since the Unix epoch. In the recipe, the manifest and the CSV files, a time is an RFC 3339 string in UTC with milliseconds and Z. The two are not interchangeable: a request or response body uses the integer, a CSV column or a recipe field uses the string.",
+  "param_kinds": "Each parameter is written as [kind] value, where kind is path (a path segment), query (a query string parameter), body (a member of the JSON request body), or int-ms / rfc3339 (the type of a value inside a body or a response).",
   "calls": [
     {
       "id": "auth_sources",
@@ -9,16 +11,16 @@
       "path": "/auth/sources",
       "query": {},
       "body": null,
-      "response": "Array of {name, sourceType}. Works without a token.",
-      "notes": "The log in form offers the sources that take a user name and password."
+      "response": "{sources: [{name, sourceType: {key, ...}}]}. Works without a token.",
+      "notes": "The log in form offers the sources that take a user name and password. The collection sits under the sources key, not at the top level."
     },
     {
       "id": "auth_acquire",
       "method": "POST",
       "path": "/auth/token/acquire",
       "query": {},
-      "body": {"username": "string", "password": "string", "authSource": "string"},
-      "response": "{token, validity, expiresAt, roles}. validity is epoch milliseconds, 6 hours from the last call.",
+      "body": {"username": "[body] string", "password": "[body] string", "authSource": "[body] string"},
+      "response": "{token, validity, expiresAt, roles}. validity and expiresAt are [int-ms].",
       "notes": "401 on failure. The four fields above are the only ones the app reads."
     },
     {
@@ -63,23 +65,23 @@
       "path": "/adapterkinds",
       "query": {},
       "body": null,
-      "response": "{resourceKind: [{key, name}]}",
-      "notes": null
+      "response": "{adapter-kind: [{key, name}]}",
+      "notes": "The collection sits under the adapter-kind key."
     },
     {
       "id": "resource_kinds",
       "method": "GET",
       "path": "/adapterkinds/{adapterKindKey}/resourcekinds",
-      "query": {"adapterKindKey": "path"},
+      "query": {"adapterKindKey": "[path]"},
       "body": null,
       "response": "{resourceKind: [{key, name}]}",
-      "notes": null
+      "notes": "The collection sits under the resourceKind key."
     },
     {
       "id": "resource_kind_statkeys",
       "method": "GET",
       "path": "/adapterkinds/{adapterKindKey}/resourcekinds/{resourceKindKey}/statkeys",
-      "query": {"adapterKindKey": "path", "resourceKindKey": "path"},
+      "query": {"adapterKindKey": "[path]", "resourceKindKey": "[path]"},
       "body": null,
       "response": "{resourceTypeAttributes: [{key, name, unit, dataType, instanceType, rollupType, defaultMonitored}]}",
       "notes": "This is the only call that supplies labels and units for stat keys."
@@ -88,7 +90,7 @@
       "id": "resource_kind_properties",
       "method": "GET",
       "path": "/adapterkinds/{adapterKindKey}/resourcekinds/{resourceKindKey}/properties",
-      "query": {"adapterKindKey": "path", "resourceKindKey": "path"},
+      "query": {"adapterKindKey": "[path]", "resourceKindKey": "[path]"},
       "body": null,
       "response": "{resourceTypeAttributes: [{key, name, dataType, property}]}",
       "notes": null
@@ -97,7 +99,7 @@
       "id": "resource",
       "method": "GET",
       "path": "/resources/{id}",
-      "query": {"id": "path"},
+      "query": {"id": "[path]"},
       "body": null,
       "response": "{identifier, name, resourceKey: {name, adapterKindKey, resourceKindKey, resourceIdentifiers}, resourceStatusStates, adapterInstanceId, creationTime}",
       "notes": "The resource ID is the authoritative identifier within the connection."
@@ -107,14 +109,14 @@
       "method": "GET",
       "path": "/resources",
       "query": {
-        "name": "one value, exact or partial as the server implements it",
-        "regex": "Java regex; loses to name when both are sent",
-        "adapterKind": "optional",
-        "resourceKind": "optional",
-        "adapterInstanceId": "optional",
-        "resourceId": "optional",
-        "page": "default 0",
-        "pageSize": "default 1000"
+        "name": "[query] one value, exact or partial as the server implements it",
+        "regex": "[query] Java regex; loses to name when both are sent",
+        "adapterKind": "[query] optional",
+        "resourceKind": "[query] optional",
+        "adapterInstanceId": "[query] optional",
+        "resourceId": "[query] optional",
+        "page": "[query] optional, default 0",
+        "pageSize": "[query] optional, default 1000"
       },
       "body": null,
       "response": "{resourceList: [...], pageInfo: {page, pageSize, totalCount}, links}",
@@ -124,8 +126,8 @@
       "id": "resources_query",
       "method": "POST",
       "path": "/resources/query",
-      "query": {"page": "default 0", "pageSize": "default 1000"},
-      "body": {"resourceId": ["array of IDs"], "adapterKind": "optional", "resourceKind": "optional", "adapterInstanceId": "optional"},
+      "query": {"page": "[query] optional, default 0", "pageSize": "[query] optional, default 1000"},
+      "body": {"resourceId": "[body] array of IDs", "adapterKind": "[body] optional", "resourceKind": "[body] optional", "adapterInstanceId": "[body] optional"},
       "response": "{resourceList: [...], pageInfo: {page, pageSize, totalCount}, links}",
       "notes": "Same shape as resources_search. Used when the ID list is too long for a query string."
     },
@@ -134,10 +136,10 @@
       "method": "GET",
       "path": "/resources/{id}/relationships",
       "query": {
-        "id": "path",
-        "relationshipType": "PARENT | CHILD | ALL",
-        "page": "default 0",
-        "pageSize": "default 1000"
+        "id": "[path]",
+        "relationshipType": "[query] PARENT | CHILD | ALL",
+        "page": "[query] optional, default 0",
+        "pageSize": "[query] optional, default 1000"
       },
       "body": null,
       "response": "{resourceList: [...], pageInfo: {page, pageSize, totalCount}, links}",
@@ -147,12 +149,12 @@
       "id": "bulk_relationships",
       "method": "POST",
       "path": "/resources/bulk/relationships",
-      "query": {"page": "default 0", "pageSize": "default 1000"},
+      "query": {"page": "[query] optional, default 0", "pageSize": "[query] optional, default 1000"},
       "body": {
-        "relationshipType": "CHILD | DESCENDANT | PARENT | ANCESTOR",
-        "resourceIds": ["array of IDs"],
-        "hierarchyDepth": "optional, default 10, for DESCENDANT and ANCESTOR",
-        "resourceQuery": "optional kind filter, narrows what is returned not what is followed"
+        "relationshipType": "[body] CHILD | DESCENDANT | PARENT | ANCESTOR",
+        "resourceIds": "[body] array of IDs",
+        "hierarchyDepth": "[body] optional, default 10, for DESCENDANT and ANCESTOR",
+        "resourceQuery": "[body] optional kind filter, narrows what is returned not what is followed"
       },
       "response": "{resourcesRelations: [{resource, relatedResources: [...]}], pageInfo: {page, pageSize, totalCount}, links}",
       "notes": "With CHILD, relatedResources names which requested ID each row relates to, so the walk keeps parent-to-child edges. 404 when none of the IDs exist."
@@ -161,7 +163,7 @@
       "id": "resource_statkeys",
       "method": "GET",
       "path": "/resources/{id}/statkeys",
-      "query": {"id": "path"},
+      "query": {"id": "[path]"},
       "body": null,
       "response": "{\"<stat-key>\": [{\"key\": \"cpu|demand\"}]}",
       "notes": "Keys only: no label, unit or instance flag. One call per object."
@@ -170,9 +172,9 @@
       "id": "stats_latest",
       "method": "GET",
       "path": "/resources/{id}/stats/latest",
-      "query": {"id": "path", "statKey": "repeatable", "maxSamples": "default 1", "currentOnly": "optional boolean"},
+      "query": {"id": "[path]", "statKey": "[query] repeatable", "maxSamples": "[query] optional, default 1", "currentOnly": "[query] optional boolean"},
       "body": null,
-      "response": "{values: [{timestamp, data}]} per key",
+      "response": "{values: [{timestamp, data}]} per key. timestamp is [int-ms].",
       "notes": "currentOnly skips keys with nothing recent."
     },
     {
@@ -180,15 +182,15 @@
       "method": "POST",
       "path": "/resources/stats/latest/query",
       "query": {},
-      "body": {"resourceIds": ["1 to 1000 IDs"], "statKeys": ["array"], "maxSamples": "optional", "currentOnly": "optional"},
-      "response": "{values: [{objectId, stat-list: [{key, values: [{timestamp, data}]}]}]}",
+      "body": {"resourceIds": "[body] 1 to 1000 IDs", "statKeys": "[body] array", "maxSamples": "[body] optional", "currentOnly": "[body] optional"},
+      "response": "{values: [{objectId, stat-list: [{key, values: [{timestamp, data}]}]}]}. timestamp is [int-ms].",
       "notes": "Preview for many objects at once."
     },
     {
       "id": "properties",
       "method": "GET",
       "path": "/resources/{id}/properties",
-      "query": {"id": "path"},
+      "query": {"id": "[path]"},
       "body": null,
       "response": "[{name, value}]",
       "notes": "No timestamp on this call."
@@ -198,8 +200,8 @@
       "method": "POST",
       "path": "/resources/properties/latest/query",
       "query": {},
-      "body": {"resourceIds": ["array of IDs"], "propertyKeys": ["array"], "instanced": "optional boolean"},
-      "response": "{values: [{objectId, property-list: [{key, values: [{timestamps, values?, data?}]}]}]}",
+      "body": {"resourceIds": "[body] array of IDs", "propertyKeys": "[body] array", "instanced": "[body] optional boolean"},
+      "response": "{values: [{objectId, property-list: [{key, values: [{timestamps, values?, data?}]}]}]}. timestamps is an array of [int-ms].",
       "notes": "values carries text, data carries numbers."
     },
     {
@@ -208,15 +210,15 @@
       "path": "/resources/stats/query",
       "query": {},
       "body": {
-        "resourceId": ["array of IDs"],
-        "statKey": ["array of keys"],
-        "begin": "RFC 3339 UTC, defaults to 24 hours before end",
-        "end": "RFC 3339 UTC",
-        "intervalType": "SECONDS to YEARS",
-        "intervalQuantifier": "integer",
-        "rollUpType": "SUM | AVG | MIN | MAX | NONE | LATEST | COUNT"
+        "resourceId": "[body] array of IDs",
+        "statKey": "[body] array of keys",
+        "begin": "[body][int-ms] epoch milliseconds, optional, defaults to 24 hours before end",
+        "end": "[body][int-ms] epoch milliseconds",
+        "intervalType": "[body] SECONDS to YEARS",
+        "intervalQuantifier": "[body] integer",
+        "rollUpType": "[body] SUM | AVG | MIN | MAX | NONE | LATEST | COUNT"
       },
-      "response": "{values: [{objectId, stat-list: [{key, values: [{timestamp, data}], rollUpType, intervalUnit}]}]}",
+      "response": "{values: [{resourceId, stat-list: {stat: [{statKey: {key}, timestamps, data, rollUpType, intervalUnit}]}}]}. timestamps is an array of [int-ms] and data is a parallel array of numbers, one entry per sample. One stat entry per key, inside one entry per object.",
       "notes": "The history call. No paging parameters, so windows are cut by the app. The app trims returned samples to a range that includes its start and excludes its end."
     }
   ]
