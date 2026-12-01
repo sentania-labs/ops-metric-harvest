@@ -25,7 +25,10 @@ The machine-readable source of truth for column lists and enum values is
 - Spreadsheet safety applies to text columns carrying text set in the source system, and
   to nothing else. A value in one of them whose first character is `=`, `+`, `-`, `@`,
   tab or carriage return is written with a leading apostrophe. Keys, IDs, enums, numbers,
-  timestamps and values the app writes itself are never altered. The columns:
+  timestamps and values the app writes itself are never altered. Unguarded text,
+  including keys, source IDs and data status, is rejected before writing if it starts
+  with one of these characters, including after leading whitespace. Unsafe keys are
+  never silently renamed. The guarded columns:
   - `objects.csv`: `name`, `kind_name`, `source_name`, `identifiers`
   - `metrics.csv`: `instance`, `unit`
   - `properties.csv`: `value` (not when `value_kind` is `number`), `source_type`

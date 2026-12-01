@@ -231,7 +231,11 @@ def _format_cell(file_name: str, column: str, kind: str, value: Any, row: Mappin
             raise ValueError(f"{file_name} {column}: text holds a NUL character")
         if kind == "key" and value == "":
             raise ValueError(f"{file_name} {column}: a key cannot be empty")
-        return guard_text(value) if _guarded(file_name, column) else value
+        if _guarded(file_name, column):
+            return guard_text(value)
+        if value.startswith(FORMULA_LEADERS) or value.lstrip().startswith(FORMULA_LEADERS):
+            raise ValueError(f"{file_name} {column}: cannot export text starting with a spreadsheet formula character")
+        return value
     raise AssertionError(f"unhandled column kind {kind}")
 
 
@@ -401,6 +405,9 @@ def _check_cell(file_name: str, column: str, kind: str, text: str, cells: Mappin
             except ValueError:
                 return "expected JSON for value_kind json"
             return None
+    if kind in ("key", "text") and not _guarded(file_name, column):
+        if text.startswith(FORMULA_LEADERS) or text.lstrip().startswith(FORMULA_LEADERS):
+            return "cannot export text starting with a spreadsheet formula character"
     if _guarded(file_name, column) and text[0] in FORMULA_LEADERS:
         return "starts with a formula character and has no leading apostrophe"
     return None

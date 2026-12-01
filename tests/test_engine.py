@@ -179,3 +179,14 @@ def test_duplicate_names_are_told_apart_by_adapter_instance_and_path(connected):
     assert all(' › ' in p for p in paths.values())
     unique = inv.search('esx-prod')
     assert inv.paths(unique, sources) == {}
+
+
+def test_formula_key_cannot_reach_export_files(connected, tmp_path):
+    session, _, _, _ = connected
+    plan = task(session, tmp_path)
+    metric = dict(plan.metrics[0], key='=1+1', keys=['=1+1'])
+    plan = replace(plan, metrics=(metric,), props=())
+    with pytest.raises(ValueError, match='spreadsheet formula character'):
+        export_object(session.client, plan)
+    for path in tmp_path.rglob('*.csv'):
+        assert '=1+1' not in path.read_text(encoding='utf-8-sig')
