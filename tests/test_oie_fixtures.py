@@ -1,0 +1,1037 @@
+"""Tests for the Operations Inventory Explorer fixture server.
+
+The server is a local stand-in for the VCF Operations API. Each test names the awkward
+case from the fixture plan that it checks.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from ops_metric_harvest import oie_fixtures as fx
+
+
+@pytest.fixture()
+def server():
+    return fx.make_server("small")
+
+
+@pytest.fixture()
+def large():
+    return fx.make_server("large")
+
+
+def _ids(payload):
+    return [row["identifier"] for row in payload["resourceList"]]
+
+
+# ---------------------------------------------------------------------------
+# Call coverage
+# ---------------------------------------------------------------------------
+
+
+def test_small_and_large_are_the_two_sizes(server, large):
+    assert server.size == "small"
+    assert large.size == "large"
+    assert fx.make_server("medium").size == "small"
+
+
+def test_every_call_on_the_list_is_answered(server):
+    template = {
+        ("GET", "/auth/sources"),
+        ("POST", "/auth/token/acquire"),
+        ("GET", "/versions/current"),
+        ("GET", "/auth/currentuser"),
+        ("GET", "/auth/currentuser/permissions"),
+        ("POST", "/auth/token/release"),
+        ("GET", "/adapterkinds"),
+        ("GET", "/adapterkinds/{adapterKindKey}/resourcekinds"),
+        ("GET", "/adapterkinds/{adapterKindKey}/resourcekinds/{resourceKindKey}/statkeys"),
+        ("GET", "/adapterkinds/{adapterKindKey}/resourcekinds/{resourceKindKey}/properties"),
+        ("GET", "/resources/{id}"),
+        ("GET", "/resources"),
+        ("POST", "/resources/query"),
+        ("GET", "/resources/{id}/relationships"),
+        ("POST", "/resources/bulk/relationships"),
+        ("GET", "/resources/{id}/statkeys"),
+        ("GET", "/resources/{id}/stats/latest"),
+        ("POST", "/resources/stats/latest/query"),
+        ("GET", "/resources/{id}/properties"),
+        ("POST", "/resources/properties/latest/query"),
+        ("POST", "/resources/stats/query"),
+    }
+    assert template == {(call["method"], call["path"]) for call in fx.call_list()}
+
+    answered = [
+        "/auth/sources",
+        "/versions/current",
+        "/auth/currentuser",
+        "/auth/currentuser/permissions",
+        "/adapterkinds",
+        "/adapterkinds/VMWARE/resourcekinds",
+        "/adapterkinds/VMWARE/resourcekinds/VirtualMachine/statkeys",
+        "/adapterkinds/VMWARE/resourcekinds/VirtualMachine/properties",
+        "/resources/vm-0001",
+        "/resources",
+        "/resources/vm-0001/relationships",
+        "/resources/vm-0001/statkeys",
+        "/resources/vm-0001/stats/latest",
+        "/resources/vm-0001/properties",
+    ]
+    for path in answered:
+        assert server.handle("GET", path) is not None, path
+    for path, body in (
+        ("/auth/token/acquire", {}),
+        ("/auth/token/release", None),
+        ("/resources/query", {"resourceId": ["vm-0001"]}),
+        ("/resources/bulk/relationships", {"relationshipType": "CHILD", "resourceIds": ["ccr-a"]}),
+        ("/resources/stats/latest/query", {"resourceIds": ["vm-0001"], "statKeys": ["cpu|usage_average"]}),
+        ("/resources/properties/latest/query", {"resourceIds": ["vm-0001"], "propertyKeys": ["summary|nics"]}),
+        ("/resources/stats/query", {"resourceId": ["vm-0001"], "statKey": ["cpu|usage_average"]}),
+    ):
+        assert server.handle("POST", path, None, body) is not None, path
+
+
+@pytest.mark.parametrize(
+    "method, path",
+    [
+        ("GET", "/nothing"),
+        ("GET", "/adapterkinds/"),
+        ("GET", "/adapterkinds/VMWARE"),
+        ("GET", "/adapterkinds/VMWARE/resourcekinds/VirtualMachine"),
+        ("GET", "/adapterkinds/VMWARE/resourcekinds/VirtualMachine/statkeys/extra"),
+        ("GET", "/resources/"),
+        ("GET", "/resources/vm-0001/nothing"),
+        ("POST", "/adapterkinds"),
+        ("POST", "/resources/vm-0001"),
+    ],
+)
+def test_a_path_off_the_call_list_is_404(server, method, path):
+    with pytest.raises(fx.FixtureError) as info:
+        server.handle(method, path)
+    assert info.value.status == 404
+
+
+# ---------------------------------------------------------------------------
+# Authentication and metadata
+# ---------------------------------------------------------------------------
+
+
+def test_auth_sources_keep_their_wrapper(server):
+    payload = server.handle("GET", "/auth/sources")
+    assert set(payload) == {"sources"}
+    assert [source["name"] for source in payload["sources"]] == ["Local Users", "Harbor LDAP"]
+    assert all("sourceType" in source for source in payload["sources"])
+    assert not any(source["sourceType"]["key"] == "SSO" for source in payload["sources"])
+
+
+def test_acquire_returns_token_validity_expiry_and_roles_in_milliseconds(server):
+    payload = server.handle("POST", "/auth/token/acquire", body={})
+    assert set(payload) == {"token", "validity", "expiresAt", "roles"}
+    assert payload["token"] == fx.FIXTURE_TOKEN
+    assert payload["validity"] == fx.TOKEN_VALIDITY_MS
+    assert payload["expiresAt"] == fx.EPOCH_MS + fx.TOKEN_VALIDITY_MS
+    assert isinstance(payload["validity"], int) and isinstance(payload["expiresAt"], int)
+    assert payload["roles"] == ["ReadOnly"]
+
+
+def test_release_returns_a_uuid(server):
+    assert set(server.handle("POST", "/auth/token/release")) == {"uuid"}
+
+
+def test_version_current_shape(server):
+    payload = server.handle("GET", "/versions/current")
+    assert set(payload) == {"releaseName", "major", "minor", "minorMinor", "patch", "buildNumber"}
+    assert payload["releaseName"] == "9.1.0"
+
+
+def test_current_user_and_permissions(server):
+    user = server.handle("GET", "/auth/currentuser")
+    assert set(user) == {"username", "role-permissions"}
+    permissions = server.handle("GET", "/auth/currentuser/permissions")
+    assert set(permissions) == {"role", "role-permissions"}
+    assert permissions["role"] == "ReadOnly"
+
+
+# ---------------------------------------------------------------------------
+# Catalogues
+# ---------------------------------------------------------------------------
+
+
+def test_adapter_and_resource_kind_collections_keep_their_keys(server):
+    kinds = server.handle("GET", "/adapterkinds")
+    assert set(kinds) == {"adapter-kind"}
+    assert {row["key"] for row in kinds["adapter-kind"]} == {"VMWARE", "STORAGE"}
+
+    resource_kinds = server.handle("GET", "/adapterkinds/VMWARE/resourcekinds")
+    assert set(resource_kinds) == {"resourceKind"}
+    assert {"key", "name"} <= set(resource_kinds["resourceKind"][0])
+
+    storage = server.handle("GET", "/adapterkinds/STORAGE/resourcekinds")["resourceKind"]
+    assert {row["key"] for row in storage} == {
+        "StorageArray",
+        "StoragePool",
+        "StorageVolume",
+        "StorageSnapshot",
+    }
+
+
+def test_kind_catalogues_are_the_documented_shape(server):
+    stats = server.handle("GET", "/adapterkinds/VMWARE/resourcekinds/VirtualMachine/statkeys")
+    assert set(stats) == {"resourceTypeAttributes"}
+    assert set(stats["resourceTypeAttributes"][0]) == {
+        "key",
+        "name",
+        "unit",
+        "dataType",
+        "instanceType",
+        "rollupType",
+        "defaultMonitored",
+    }
+    properties = server.handle("GET", "/adapterkinds/VMWARE/resourcekinds/VirtualMachine/properties")
+    assert set(properties["resourceTypeAttributes"][0]) == {"key", "name", "dataType", "property"}
+
+
+def test_two_unrelated_hierarchies_have_their_own_keys(server):
+    vm = server.handle("GET", "/adapterkinds/VMWARE/resourcekinds/VirtualMachine/statkeys")
+    volume = server.handle("GET", "/adapterkinds/STORAGE/resourcekinds/StorageVolume/statkeys")
+    vm_keys = {row["key"] for row in vm["resourceTypeAttributes"]}
+    volume_keys = {row["key"] for row in volume["resourceTypeAttributes"]}
+    assert {"cpu|usage_average", "guestfilesystem:*|usage"} <= vm_keys
+    assert {"volume|used", "volume:*|iops"} <= volume_keys
+    assert not vm_keys & volume_keys
+
+
+def test_unknown_adapter_or_kind_is_404(server):
+    with pytest.raises(fx.FixtureError) as info:
+        server.handle("GET", "/adapterkinds/NONE/resourcekinds")
+    assert info.value.status == 404
+    with pytest.raises(fx.FixtureError) as info:
+        server.handle("GET", "/adapterkinds/VMWARE/resourcekinds/Nothing/statkeys")
+    assert info.value.status == 404
+
+
+# ---------------------------------------------------------------------------
+# Object, search, paging
+# ---------------------------------------------------------------------------
+
+
+def test_one_object_has_the_documented_fields(server):
+    payload = server.handle("GET", "/resources/vm-0001")
+    assert set(payload) == {
+        "identifier",
+        "name",
+        "resourceKey",
+        "resourceStatusStates",
+        "adapterInstanceId",
+        "creationTime",
+    }
+    assert set(payload["resourceKey"]) == {
+        "name",
+        "adapterKindKey",
+        "resourceKindKey",
+        "resourceIdentifiers",
+    }
+    assert payload["resourceStatusStates"][0]["dataState"] == "Data receiving"
+
+
+def test_search_by_name_takes_one_value(server):
+    payload = server.handle("GET", "/resources", {"name": "web-01", "page": 0, "pageSize": 100})
+    assert payload["pageInfo"]["totalCount"] == 1
+    assert _ids(payload) == ["vm-0001"]
+
+
+def test_regex_is_a_search_and_name_wins_when_both_are_sent(server):
+    regex = server.handle("GET", "/resources", {"regex": "web-0[12]", "pageSize": 100})
+    assert sorted(_ids(regex)) == ["vm-0001", "vm-0002"]
+    both = server.handle("GET", "/resources", {"name": "web-01", "regex": "web-0[12]", "pageSize": 100})
+    assert _ids(both) == ["vm-0001"]
+
+
+def test_filters_narrow_by_kind_source_and_id(server):
+    kind = server.handle("GET", "/resources", {"resourceKind": "Datastore", "pageSize": 100})
+    assert all(row["resourceKey"]["resourceKindKey"] == "Datastore" for row in kind["resourceList"])
+    source = server.handle("GET", "/resources", {"adapterInstanceId": "ai-0002", "pageSize": 100})
+    assert all(row["adapterInstanceId"] == "ai-0002" for row in source["resourceList"])
+    by_id = server.handle("POST", "/resources/query", None, {"resourceId": ["vm-0001", "vm-0002"]})
+    assert sorted(_ids(by_id)) == ["vm-0001", "vm-0002"]
+
+
+def test_duplicate_names_in_one_source_and_across_sources(server):
+    same_source = _ids(server.handle("GET", "/resources", {"name": "build-agent", "pageSize": 100}))
+    assert same_source == ["vm-dup-01", "vm-dup-02", "vm-dup-03"]
+    assert len({server.handle("GET", f"/resources/{item}")["resourceKey"]["name"] for item in same_source}) == 1
+    across = _ids(server.handle("GET", "/resources", {"name": "ledger-db-01", "pageSize": 100}))
+    assert "vm-ledger-01" in across and "vol-ledger" in across
+    sources = {server.handle("GET", f"/resources/{item}")["adapterInstanceId"] for item in across}
+    assert sources == {"ai-0001", "ai-0002"}
+
+
+def test_page_cap_answers_fewer_than_asked(large):
+    payload = large.handle("GET", "/resources", {"pageSize": 5000})
+    assert payload["pageInfo"]["pageSize"] == fx.PAGE_CAP
+    assert len(payload["resourceList"]) == fx.PAGE_CAP
+    assert payload["pageInfo"]["totalCount"] > fx.PAGE_CAP
+
+
+def test_paging_walks_the_whole_result_without_repeats(server):
+    total = server.handle("GET", "/resources", {"pageSize": 10})["pageInfo"]["totalCount"]
+    seen = []
+    page = 0
+    while len(seen) < total:
+        seen += _ids(server.handle("GET", "/resources", {"page": page, "pageSize": 10}))
+        page += 1
+    assert len(seen) == total
+    assert len(set(seen)) == total
+
+
+# ---------------------------------------------------------------------------
+# Relationships and scope
+# ---------------------------------------------------------------------------
+
+
+def test_one_level_relationships_child_and_parent(server):
+    children = server.handle("GET", "/resources/ccr-a/relationships", {"relationshipType": "CHILD", "pageSize": 100})
+    assert {"host-0001", "ds-0001", "ds-0002"} <= set(_ids(children))
+    parents = server.handle(
+        "GET", "/resources/host-0001/relationships", {"relationshipType": "PARENT", "pageSize": 100}
+    )
+    assert _ids(parents) == ["ccr-a"]
+    every = server.handle("GET", "/resources/host-0001/relationships", {"relationshipType": "ALL", "pageSize": 100})
+    assert {"ccr-a", "pool-0001"} <= set(_ids(every))
+
+
+def test_a_datastore_sits_under_both_roots(server):
+    for root in ("ccr-a", "ccr-b"):
+        children = _ids(
+            server.handle("GET", f"/resources/{root}/relationships", {"relationshipType": "CHILD", "pageSize": 100})
+        )
+        assert "ds-0001" in children
+
+
+def test_an_object_with_several_parents_lists_them_all(server):
+    parents = _ids(
+        server.handle("GET", "/resources/vm-0001/relationships", {"relationshipType": "PARENT", "pageSize": 100})
+    )
+    assert parents == ["host-0001", "pool-0001", "ds-0002"]
+
+
+def _bulk(server, relation, ids, **extra):
+    return server.handle(
+        "POST",
+        "/resources/bulk/relationships",
+        {"page": 0, "pageSize": 1000},
+        {"relationshipType": relation, "resourceIds": ids, **extra},
+    )
+
+
+def _edges(payload):
+    return {(row["relatedResources"][0], row["resource"]["identifier"]) for row in payload["resourcesRelations"]}
+
+
+def _all_rows(server, relation, ids, **extra):
+    rows, page = [], 0
+    while True:
+        payload = server.handle(
+            "POST",
+            "/resources/bulk/relationships",
+            {"page": page, "pageSize": fx.PAGE_CAP},
+            {"relationshipType": relation, "resourceIds": ids, **extra},
+        )
+        rows += payload["resourcesRelations"]
+        page += 1
+        if page * fx.PAGE_CAP >= payload["pageInfo"]["totalCount"]:
+            return rows
+
+
+def test_a_resource_query_narrows_the_rows_not_the_walk(large):
+    # The kind filter leaves the walk itself at depth 10, so the deeper kinds still appear.
+    rows = _all_rows(
+        large,
+        "DESCENDANT",
+        ["ccr-a"],
+        resourceQuery={"resourceKind": ["VirtualMachine", "Datastore"]},
+    )
+    kinds = [row["resource"]["resourceKey"]["resourceKindKey"] for row in rows]
+    assert kinds
+    assert set(kinds) == {"VirtualMachine", "Datastore"}
+    unfiltered = _all_rows(large, "DESCENDANT", ["ccr-a"])
+    assert (
+        len(rows)
+        < len(unfiltered)
+        == large.handle(
+            "POST",
+            "/resources/bulk/relationships",
+            {"page": 0, "pageSize": 1},
+            {"relationshipType": "DESCENDANT", "resourceIds": ["ccr-a"]},
+        )["pageInfo"]["totalCount"]
+    )
+    # The count the paging reports is the filtered one.
+    single = large.handle(
+        "POST",
+        "/resources/bulk/relationships",
+        {"page": 0, "pageSize": fx.PAGE_CAP},
+        {
+            "relationshipType": "DESCENDANT",
+            "resourceIds": ["sap-0001"],
+            "resourceQuery": {"resourceKind": "StorageVolume"},
+        },
+    )
+    assert single["pageInfo"]["totalCount"] == fx.LARGE_COUNTS["StorageVolume"] // fx.LARGE_COUNTS["StorageArray"] + 1
+    assert {row["resource"]["resourceKey"]["resourceKindKey"] for row in single["resourcesRelations"]} == {
+        "StorageVolume"
+    }
+
+
+def test_bulk_child_is_one_level_and_names_the_requested_id_each_row_belongs_to(server):
+    payload = _bulk(server, "CHILD", ["ccr-a"])
+    assert set(payload) == {"resourcesRelations", "pageInfo", "links"}
+    one_level = server.handle("GET", "/resources/ccr-a/relationships", {"relationshipType": "CHILD", "pageSize": 100})
+    assert _edges(payload) == {("ccr-a", identifier) for identifier in _ids(one_level)}
+    assert payload["pageInfo"]["totalCount"] == len(_ids(one_level))
+    assert all(row["relatedResources"] == ["ccr-a"] for row in payload["resourcesRelations"])
+    # No self edge, and no grandchildren.
+    assert ("ccr-a", "ccr-a") not in _edges(payload)
+    assert "vm-0001" not in {row["resource"]["identifier"] for row in payload["resourcesRelations"]}
+
+
+def test_bulk_child_on_a_large_root_is_still_one_level(large):
+    payload = _bulk(large, "CHILD", ["ccr-a"])
+    one_level = large.handle("GET", "/resources/ccr-a/relationships", {"relationshipType": "CHILD", "pageSize": 1000})
+    assert payload["pageInfo"]["totalCount"] == one_level["pageInfo"]["totalCount"] < 100
+
+
+def test_bulk_parent_is_one_level_and_descendant_goes_deeper(server):
+    parents = _bulk(server, "PARENT", ["vm-0001"])
+    assert _edges(parents) == {("vm-0001", "host-0001"), ("vm-0001", "pool-0001"), ("vm-0001", "ds-0002")}
+    descendants = {
+        row["resource"]["identifier"] for row in _bulk(server, "DESCENDANT", ["ccr-a"])["resourcesRelations"]
+    }
+    assert {"host-0001", "vm-0001"} <= descendants
+    shallow = {
+        row["resource"]["identifier"]
+        for row in _bulk(server, "DESCENDANT", ["ccr-a"], hierarchyDepth=1)["resourcesRelations"]
+    }
+    assert "host-0001" in shallow and "vm-0001" not in shallow
+
+
+@pytest.mark.parametrize("size", ["small", "large"])
+@pytest.mark.parametrize("relation", ["PARENT", "ANCESTOR"])
+def test_bulk_upward_walks_answer_for_every_kind_of_root(size, relation):
+    server = fx.make_server(size)
+    for root in ("ccr-a", "host-0001", "vm-0001", "ds-0001", "vol-0001", "snap-0001", "sap-0001", "sa-0001"):
+        rows = _all_rows(server, relation, [root])
+        listed = {row["resource"]["identifier"] for row in rows}
+        one_level = server.handle("GET", f"/resources/{root}/relationships", {"relationshipType": "PARENT"})
+        assert set(_ids(one_level)) <= listed, root
+        assert all(item for row in rows for item in row["relatedResources"])
+    chain = {row["resource"]["identifier"] for row in _all_rows(server, "ANCESTOR", ["vm-0001"])}
+    assert {"host-0001", "ccr-a"} <= chain
+
+
+@pytest.mark.parametrize("size", ["small", "large"])
+def test_bulk_descendant_walk_terminates_on_a_cycle_in_both_sizes(size):
+    server = fx.make_server(size)
+    rows = _all_rows(server, "DESCENDANT", [fx.CYCLE_POOL])
+    edges = [(row["relatedResources"][0], row["resource"]["identifier"]) for row in rows]
+    # The volume lists the pool as its child, so the pool is reached again, and the walk stops there.
+    assert (fx.CYCLE_POOL, fx.CYCLE_VOLUME) in edges
+    assert (fx.CYCLE_VOLUME, fx.CYCLE_POOL) in edges
+    assert len(edges) == len(set(edges))
+    assert sum(1 for row in rows if row["resource"]["identifier"] == fx.CYCLE_POOL) == 1
+
+
+@pytest.mark.parametrize("relation", ["CHILD", "DESCENDANT"])
+def test_a_bulk_children_query_on_host_0003_is_403(server, relation):
+    with pytest.raises(fx.FixtureError) as info:
+        _bulk(server, relation, ["host-0003"])
+    assert info.value.status == 403
+    assert _bulk(server, "PARENT", ["host-0003"])["resourcesRelations"]
+    assert _bulk(server, "CHILD", ["host-0001"])["resourcesRelations"]
+
+
+def test_bulk_relationships_404_when_no_id_exists(server):
+    with pytest.raises(fx.FixtureError) as info:
+        server.handle(
+            "POST",
+            "/resources/bulk/relationships",
+            {},
+            {"relationshipType": "CHILD", "resourceIds": ["nope-1", "nope-2"]},
+        )
+    assert info.value.status == 404
+
+
+def test_a_failed_relationship_query_is_403_and_names_nothing_else(server):
+    with pytest.raises(fx.FixtureError) as info:
+        server.handle("GET", "/resources/host-0003/relationships", {"relationshipType": "CHILD"})
+    assert info.value.status == 403
+    assert info.value.reason == "Forbidden"
+    for relation in ("ALL",):
+        with pytest.raises(fx.FixtureError):
+            server.handle("GET", "/resources/host-0003/relationships", {"relationshipType": relation})
+    with pytest.raises(fx.FixtureError):
+        server.handle("GET", "/resources/host-0003/relationships")
+    parents = server.handle("GET", "/resources/host-0003/relationships", {"relationshipType": "PARENT"})
+    assert _ids(parents)
+
+
+def test_a_property_key_the_kind_does_not_define_is_not_listed(server):
+    payload = server.handle(
+        "POST",
+        "/resources/properties/latest/query",
+        None,
+        {"resourceIds": ["ds-0001", "vm-0001"], "propertyKeys": ["summary|guest|fullName", "summary|nics"]},
+    )
+    listed = {row["objectId"]: [entry["key"] for entry in row["property-list"]] for row in payload["values"]}
+    assert listed == {"vm-0001": ["summary|guest|fullName", "summary|nics"]}
+
+
+# ---------------------------------------------------------------------------
+# Keys on an object
+# ---------------------------------------------------------------------------
+
+
+def test_object_statkeys_are_keys_only(server):
+    payload = server.handle("GET", "/resources/vm-0001/statkeys")
+    assert payload["cpu|usage_average"] == [{"key": "cpu|usage_average"}]
+    assert all(set(entry) == {"key"} for entries in payload.values() for entry in entries)
+
+
+def test_instanced_keys_are_expanded_and_differ_per_object(server):
+    def instanced(identifier):
+        return sorted(key for key in server.handle("GET", f"/resources/{identifier}/statkeys") if ":" in key)
+
+    vm1 = instanced("vm-0001")
+    assert "cpu:1|usage_average" in vm1 and "cpu:4|usage_average" in vm1 and "cpu:5|usage_average" not in vm1
+    assert "mem:nic0|usage_average" in vm1 and "mem:nic2|usage_average" in vm1
+    assert "guestfilesystem:/var|usage" in vm1
+    assert len(vm1) == 10
+    # The same keys with different instance counts on the next objects.
+    assert len(instanced("vm-0002")) == 8
+    assert len(instanced("vm-0003")) == 6
+    assert len(instanced("vm-0004")) == 13
+    host = server.handle("GET", "/resources/host-0001/statkeys")
+    assert "cpu|usage_average" in host and "cpu:1|usage_average" not in host
+    assert "cpu:3|usage_average" in instanced("ccr-a")
+
+
+def test_a_key_present_on_most_objects_but_not_all(server):
+    missing = [key for key in server.handle("GET", "/resources/vm-0001/statkeys") if key == "cpu|readyPct"]
+    assert missing == []
+    assert "cpu|readyPct" in server.handle("GET", "/resources/vm-0007/statkeys")
+
+
+@pytest.mark.parametrize("size", ["small", "large"])
+def test_the_datastore_count_is_the_configured_count(size):
+    counts = fx.SMALL_COUNTS if size == "small" else fx.LARGE_COUNTS
+    described = fx.describe_fixture(size)
+    assert described["by_kind"]["VMWARE/Datastore"] == counts["Datastore"]
+    server = fx.make_server(size)
+    found = server.handle("GET", "/resources", {"resourceKind": "Datastore", "pageSize": 1})
+    assert found["pageInfo"]["totalCount"] == counts["Datastore"]
+
+
+def test_the_ordinal_rules_apply_to_vm_ids_only(server):
+    absent = {f"vm-{n:04d}" for n in range(1, 7)}
+    for identifier in ("vm-dup-01", "vm-dup-02", "vm-ledger-01", "vm-0007"):
+        assert "cpu|readyPct" in server.handle("GET", f"/resources/{identifier}/statkeys"), identifier
+    for identifier in absent:
+        assert "cpu|readyPct" not in server.handle("GET", f"/resources/{identifier}/statkeys"), identifier
+    vm1 = [key for key in server.handle("GET", "/resources/vm-0001/statkeys") if key.startswith("cpu:")]
+    dup = [key for key in server.handle("GET", "/resources/vm-dup-01/statkeys") if key.startswith("cpu:")]
+    assert len(vm1) == 4 and len(dup) > len(vm1)
+
+
+def test_ip_addresses_are_unique_per_object(server):
+    ids = [row["identifier"] for row in server.world.objects if row["resourceKindKey"] == "VirtualMachine"]
+    body = {"resourceIds": ids, "propertyKeys": ["summary|ipAddress"]}
+    values = server.handle("POST", "/resources/properties/latest/query", None, body)["values"]
+    addresses = [row["property-list"][0]["values"][0]["values"][0] for row in values]
+    assert len(addresses) == len(ids) == len(set(addresses))
+
+
+@pytest.mark.parametrize("key", ["cpu|usage_average", "cpu:1|usage_average", "mem:nic0|usage_average"])
+def test_cpu_and_memory_usage_samples_follow_the_usage_rule_for_instanced_keys_too(server, key):
+    stat = _history(server, "vm-0002", [key], "MINUTES", 5)[key]
+    # The usage rule runs from 17.5 to 24.5 percent; the generic rule climbs to 99.
+    assert stat["data"]
+    assert all(17.5 <= value <= 24.5 for value in stat["data"])
+
+
+@pytest.mark.parametrize("size", ["small", "large"])
+def test_no_object_lists_a_stat_key_twice(size):
+    server = fx.make_server(size)
+    for identifier in ("sap-0001", "pool-0001", "vm-0001", "vol-0001", "vol-ledger", "snap-0001"):
+        keys = list(server.handle("GET", f"/resources/{identifier}/statkeys"))
+        assert len(keys) == len(set(keys)), identifier
+    volume = server.handle("GET", "/resources/vol-0001/statkeys")
+    assert {"volume:0|iops", "volume:1|iops", "volume:0|latency", "volume:2|latency"} <= set(volume)
+    latest = server.handle("GET", "/resources/vol-0001/stats/latest")
+    assert len(latest["values"]) == len(volume)
+
+
+def test_a_template_lists_no_keys_at_all(server):
+    assert server.handle("GET", "/resources/vm-tpl-0001/statkeys") == {}
+
+
+# ---------------------------------------------------------------------------
+# History
+# ---------------------------------------------------------------------------
+
+_RANGE = {"begin": fx.EPOCH_MS - 2592000000, "end": fx.EPOCH_MS}
+
+
+def test_history_response_nests_as_the_client_parses_it(server):
+    payload = server.handle(
+        "POST",
+        "/resources/stats/query",
+        None,
+        {
+            "resourceId": ["vm-0001"],
+            "statKey": ["cpu|usage_average"],
+            "intervalType": "MINUTES",
+            "intervalQuantifier": 5,
+            "rollUpType": "AVG",
+            **_RANGE,
+        },
+    )
+    assert set(payload) == {"values"}
+    entry = payload["values"][0]
+    assert set(entry) == {"resourceId", "stat-list"}
+    assert set(entry["stat-list"]) == {"stat"}
+    stat = entry["stat-list"]["stat"][0]
+    assert set(stat["statKey"]) == {"key"}
+    assert len(stat["timestamps"]) == len(stat["data"])
+    assert all(isinstance(stamp, int) for stamp in stat["timestamps"])
+    assert isinstance(stat["rollUpType"], str) and isinstance(stat["intervalUnit"], str)
+
+
+def test_history_trims_to_a_range_that_excludes_its_end(server):
+    payload = server.handle(
+        "POST",
+        "/resources/stats/query",
+        None,
+        {
+            "resourceId": ["vm-0002"],
+            "statKey": ["cpu|usage_average"],
+            "begin": fx.EPOCH_MS - 86400000,
+            "end": fx.EPOCH_MS,
+            "intervalType": "MINUTES",
+            "intervalQuantifier": 5,
+            "rollUpType": "AVG",
+        },
+    )
+    stat = payload["values"][0]["stat-list"]["stat"][0]
+    # 24 hours of 5-minute samples is 288 rows, not 289.
+    assert len(stat["timestamps"]) == 288
+    assert stat["timestamps"][0] == fx.EPOCH_MS - 86400000
+    assert stat["timestamps"][-1] == fx.EPOCH_MS - 300000
+
+
+def test_begin_defaults_to_24_hours_before_end(server):
+    payload = server.handle(
+        "POST",
+        "/resources/stats/query",
+        None,
+        {"resourceId": ["vm-0002"], "statKey": ["cpu|usage_average"], "end": fx.EPOCH_MS},
+    )
+    assert len(payload["values"][0]["stat-list"]["stat"][0]["timestamps"]) == 288
+
+
+def _history(server, resource, keys, unit, quantifier, rollup="AVG"):
+    return _history_range(server, resource, keys, unit, quantifier, _RANGE["begin"], _RANGE["end"], rollup)
+
+
+def _history_range(server, resource, keys, unit, quantifier, begin, end, rollup="AVG"):
+    payload = server.handle(
+        "POST",
+        "/resources/stats/query",
+        None,
+        {
+            "resourceId": [resource],
+            "statKey": keys,
+            "intervalType": unit,
+            "intervalQuantifier": quantifier,
+            "rollUpType": rollup,
+            "begin": begin,
+            "end": end,
+        },
+    )
+    return {stat["statKey"]["key"]: stat for stat in payload["values"][0]["stat-list"]["stat"]}
+
+
+@pytest.mark.parametrize("unit, quantifier", [("MINUTES", 5), ("MINUTES", 1), ("HOURS", 1), ("DAYS", 1)])
+def test_the_interval_quantifier_is_the_collected_cadence_in_seconds_whatever_was_asked(server, unit, quantifier):
+    stats = _history(server, "vm-0002", ["cpu|usage_average"], unit, quantifier)
+    stat = stats["cpu|usage_average"]
+    stamps = stat["timestamps"]
+    # The quantifier counts seconds and is the real spacing of the samples, not the requested one.
+    assert {stamps[i + 1] - stamps[i] for i in range(len(stamps) - 1)} == {stat["intervalQuantifier"] * 1000}
+    assert stat["intervalQuantifier"] == 300
+    assert stat["intervalUnit"] == unit
+    assert stat["rollUpType"] == "AVG"
+
+
+def test_an_hourly_key_beside_5_minute_keys_is_labelled_hourly(server):
+    stats = _history(server, "vm-0005", ["cpu|usage_average", "disk|requests"], "MINUTES", 5)
+    assert stats["disk|requests"]["intervalQuantifier"] == 3600
+    assert stats["cpu|usage_average"]["intervalQuantifier"] == 300
+    hourly = stats["disk|requests"]["timestamps"]
+    assert {hourly[i + 1] - hourly[i] for i in range(len(hourly) - 1)} == {3600000}
+
+
+def test_only_vm_0005_carries_the_hourly_key(server):
+    for identifier in ("vm-0001", "vm-0002", "vm-dup-01"):
+        stat = _history(fx.make_server("small"), identifier, ["disk|requests"], "MINUTES", 5)["disk|requests"]
+        stamps = stat["timestamps"]
+        assert {stamps[i + 1] - stamps[i] for i in range(len(stamps) - 1)} == {300000}, identifier
+
+
+def test_instanced_catalogue_keys_say_so(server):
+    entries = server.handle("GET", "/adapterkinds/STORAGE/resourcekinds/StorageVolume/statkeys")[
+        "resourceTypeAttributes"
+    ]
+    instanced = {entry["key"]: entry["instanceType"] for entry in entries if "*" in entry["key"]}
+    assert instanced == {"volume:*|iops": "Other", "volume:*|latency": "Other"}
+
+
+def test_no_rollup_has_no_quantifier(server):
+    stat = _history(server, "vm-0002", ["cpu|usage_average"], "MINUTES", 5, rollup="NONE")["cpu|usage_average"]
+    assert stat["rollUpType"] == "NONE"
+    assert "intervalQuantifier" not in stat
+
+
+def test_14_days_at_5_minutes_hourly_before(server):
+    stat = _history(server, "vm-0001", ["cpu|usage_average"], "MINUTES", 5)["cpu|usage_average"]
+    stamps = stat["timestamps"]
+    day_ms = 86400000
+    recent_from = fx.EPOCH_MS - 14 * day_ms
+    recent = [stamp for stamp in stamps if stamp >= recent_from]
+    older = [stamp for stamp in stamps if stamp < recent_from]
+    # 14 days at 5 minutes, then the other 16 days of the 30-day range at one an hour.
+    assert len(recent) == 14 * 24 * 12
+    assert len(older) == 16 * 24
+    assert {recent[i + 1] - recent[i] for i in range(len(recent) - 1)} == {300000}
+    assert {older[i + 1] - older[i] for i in range(len(older) - 1)} == {3600000}
+    assert stat["intervalQuantifier"] == 300
+
+
+def test_an_hourly_only_window_reports_the_hourly_cadence(server):
+    # A window entirely inside the hourly part of the mixed series: the reported cadence is 1 hour.
+    stats = _history_range(
+        server, "vm-0001", ["cpu|usage_average"], "HOURS", 1, fx.EPOCH_MS - 25 * 86400000, fx.EPOCH_MS - 20 * 86400000
+    )
+    stat = stats["cpu|usage_average"]
+    stamps = stat["timestamps"]
+    assert {stamps[i + 1] - stamps[i] for i in range(len(stamps) - 1)} == {3600000}
+    assert stat["intervalQuantifier"] == 3600
+    assert stat["intervalUnit"] == "HOURS"
+
+
+def test_a_sparse_key_has_one_3_hour_hole(server):
+    payload = server.handle(
+        "POST",
+        "/resources/stats/query",
+        None,
+        {
+            "resourceId": ["vm-0003"],
+            "statKey": ["cpu|usage_average"],
+            "intervalType": "MINUTES",
+            "intervalQuantifier": 5,
+            "rollUpType": "AVG",
+            **_RANGE,
+        },
+    )
+    stamps = payload["values"][0]["stat-list"]["stat"][0]["timestamps"]
+    gaps = [stamps[i + 1] - stamps[i] for i in range(len(stamps) - 1)]
+    assert max(gaps) == 10800000
+    assert gaps.count(300000) == len(gaps) - 1
+
+
+def test_a_key_listed_with_no_samples_returns_nothing(server):
+    assert "disk|requests" in server.handle("GET", "/resources/vm-0004/statkeys")
+    payload = server.handle(
+        "POST",
+        "/resources/stats/query",
+        None,
+        {
+            "resourceId": ["vm-0004"],
+            "statKey": ["disk|requests"],
+            "intervalType": "MINUTES",
+            "intervalQuantifier": 5,
+            "rollUpType": "AVG",
+            **_RANGE,
+        },
+    )
+    assert payload["values"] == []
+    # The same call for a key the object does not have is indistinguishable.
+    assert "cpu|readyPct" not in server.handle("GET", "/resources/vm-0001/statkeys")
+
+
+def test_samples_exactly_on_window_edges(server):
+    boundary = fx.EPOCH_MS - 43200000
+    payload = server.handle(
+        "POST",
+        "/resources/stats/query",
+        None,
+        {
+            "resourceId": ["vm-0002"],
+            "statKey": ["cpu|usage_average"],
+            "begin": boundary,
+            "end": boundary + 300000,
+            "intervalType": "MINUTES",
+            "intervalQuantifier": 5,
+            "rollUpType": "AVG",
+        },
+    )
+    stat = payload["values"][0]["stat-list"]["stat"][0]
+    assert stat["timestamps"] == [boundary]
+
+
+def _edge_value(resource, begin):
+    payload = fx.make_server("small").handle(
+        "POST",
+        "/resources/stats/query",
+        None,
+        {
+            "resourceId": [resource],
+            "statKey": ["cpu|usage_average"],
+            "begin": begin,
+            "end": fx.EDGE_SAMPLE + 300000,
+            "intervalType": "MINUTES",
+            "intervalQuantifier": 5,
+            "rollUpType": "AVG",
+        },
+    )
+    stat = payload["values"][0]["stat-list"]["stat"][0]
+    return stat["data"][stat["timestamps"].index(fx.EDGE_SAMPLE)]
+
+
+def test_one_sample_differs_between_two_fetches_of_the_same_object_and_time():
+    # The same object, key and time, fetched by a window that contains it and by one that begins on it.
+    wide = _edge_value("vm-0011", fx.EDGE_SAMPLE - 3600000)
+    narrow = _edge_value("vm-0011", fx.EDGE_SAMPLE)
+    assert wide != narrow
+    assert _edge_value("vm-0011", fx.EDGE_SAMPLE - 3600000) == wide
+    assert _edge_value("vm-0010", fx.EDGE_SAMPLE - 3600000) == _edge_value("vm-0010", fx.EDGE_SAMPLE)
+
+
+# ---------------------------------------------------------------------------
+# Preview and properties
+# ---------------------------------------------------------------------------
+
+
+def test_stats_latest_honours_max_samples_and_current_only(server):
+    two = server.handle("GET", "/resources/vm-0002/stats/latest", {"statKey": "cpu|usage_average", "maxSamples": 2})
+    # One entry per sample, each with a scalar timestamp and a scalar value.
+    assert [row["timestamp"] for row in two["values"]] == [
+        fx.EPOCH_MS - 2 * fx.INTERVAL_MS,
+        fx.EPOCH_MS - fx.INTERVAL_MS,
+    ]
+    assert all(isinstance(row["timestamp"], int) and isinstance(row["data"], float) for row in two["values"])
+    empty = server.handle("GET", "/resources/vm-0004/stats/latest", {"statKey": "disk|requests", "maxSamples": 2})
+    assert empty["values"] == []
+    trimmed = server.handle(
+        "GET",
+        "/resources/vm-0004/stats/latest",
+        {"statKey": ["disk|requests", "cpu|usage_average"], "maxSamples": 1, "currentOnly": "true"},
+    )
+    assert len(trimmed["values"]) == 1
+    assert trimmed["values"][0]["timestamp"] == fx.EPOCH_MS - fx.INTERVAL_MS
+
+
+def test_a_1000_id_latest_query_on_the_large_estate_returns_the_last_6_hours(large):
+    ids = [f"vm-{n:04d}" for n in range(1, 1001)]
+    payload = large.handle(
+        "POST",
+        "/resources/stats/latest/query",
+        None,
+        {
+            "resourceIds": ids,
+            "statKeys": ["cpu|usage_average", "mem|usage_average", "cpu|corecount_provisioned"],
+            "maxSamples": 500,
+        },
+    )
+    assert len(payload["values"]) == 1000
+    for entry in payload["values"][:3]:
+        for stat in entry["stat-list"]:
+            stamps = [row["timestamp"] for row in stat["values"]]
+            assert len(stamps) == 6 * 12
+            assert stamps[-1] == fx.EPOCH_MS - fx.INTERVAL_MS
+            assert stamps[0] == fx.EPOCH_MS - 6 * 3600000
+
+
+def test_stats_latest_query_carries_object_id_and_per_key_values(server):
+    payload = server.handle(
+        "POST",
+        "/resources/stats/latest/query",
+        None,
+        {"resourceIds": ["vm-0001", "vm-0002"], "statKeys": ["cpu|usage_average"], "maxSamples": 2},
+    )
+    for entry in payload["values"]:
+        assert set(entry) == {"objectId", "stat-list"}
+        for item in entry["stat-list"]:
+            assert set(item) == {"key", "values"}
+            assert all(set(row) == {"timestamp", "data"} for row in item["values"])
+
+
+def test_properties_for_one_object_have_no_timestamp(server):
+    rows = server.handle("GET", "/resources/vm-0001/properties")
+    assert all(set(row) == {"name", "value"} for row in rows)
+    by_key = {row["name"]: row["value"] for row in rows}
+    assert by_key["summary|guest|fullName"] == "Ubuntu 22.04.3 LTS"
+    assert by_key["summary|nics"] == ""
+
+
+def test_properties_query_separates_text_numbers_empty_and_null(server):
+    payload = server.handle(
+        "POST",
+        "/resources/properties/latest/query",
+        None,
+        {
+            "resourceIds": ["vm-0001", "ccr-a"],
+            "propertyKeys": [
+                "summary|guest|fullName",
+                "config|hardware|numVirtualPhysDisk",
+                "summary|nics",
+                "summary|haEnabled",
+            ],
+        },
+    )
+    by_object = {row["objectId"]: row["property-list"] for row in payload["values"]}
+    cluster = {row["key"]: row["values"][0] for row in by_object["ccr-a"]}
+    assert cluster == {"summary|haEnabled": {"timestamps": [fx.EPOCH_MS], "values": [None]}}
+    listed = {row["key"]: row["values"] for row in by_object["vm-0001"]}
+    assert all(len(samples) == 1 for samples in listed.values())
+    listed = {key: samples[0] for key, samples in listed.items()}
+    assert listed["summary|guest|fullName"]["values"] == ["Ubuntu 22.04.3 LTS"]
+    assert listed["config|hardware|numVirtualPhysDisk"]["data"] == [2]
+    assert listed["summary|nics"]["values"] == [""]
+    assert all(row["timestamps"] == [fx.EPOCH_MS] for row in listed.values())
+
+
+def test_a_denied_property_query_is_403(server):
+    with pytest.raises(fx.FixtureError) as info:
+        server.handle(
+            "POST",
+            "/resources/properties/latest/query",
+            None,
+            {"resourceIds": ["host-0004"], "propertyKeys": ["sys|shortVersion"]},
+        )
+    assert info.value.status == 403
+
+
+def test_a_property_that_is_structured_json_round_trips(server):
+    payload = server.handle(
+        "POST",
+        "/resources/properties/latest/query",
+        None,
+        {"resourceIds": [fx.CYCLE_VOLUME], "propertyKeys": ["volume|replicaGroup"]},
+    )
+    import json
+
+    row = payload["values"][0]["property-list"][0]["values"][0]["values"][0]
+    assert json.loads(row) == [fx.CYCLE_VOLUME, fx.CYCLE_POOL]
+
+
+# ---------------------------------------------------------------------------
+# Throttling, retries
+# ---------------------------------------------------------------------------
+
+
+def test_the_third_history_call_is_throttled_once_then_succeeds():
+    server = fx.make_server("small")
+    body = {
+        "resourceId": ["vm-0002"],
+        "statKey": ["cpu|usage_average"],
+        "begin": fx.EPOCH_MS - 3600000,
+        "end": fx.EPOCH_MS,
+        "intervalType": "MINUTES",
+        "intervalQuantifier": 5,
+        "rollUpType": "AVG",
+    }
+    # The 429 is the third history call, so two go through first.
+    assert server.handle("POST", "/resources/stats/query", None, body)["values"]
+    assert server.handle("POST", "/resources/stats/query", None, body)["values"]
+    with pytest.raises(fx.FixtureError) as info:
+        server.handle("POST", "/resources/stats/query", None, body)
+    assert info.value.status == 429
+    assert info.value.headers["Retry-After"] == "1"
+    assert server.history_calls == 3
+    for _ in range(2):
+        assert server.handle("POST", "/resources/stats/query", None, body)["values"]
+    assert server.throttle_served is True
+
+
+def test_one_call_never_succeeds(server):
+    with pytest.raises(fx.FixtureError) as info:
+        server.handle(
+            "POST",
+            "/resources/stats/query",
+            None,
+            {"resourceId": ["vm-0006"], "statKey": ["cpu|usage_average"], **_RANGE},
+        )
+    assert info.value.status == 500
+
+
+# ---------------------------------------------------------------------------
+# The two sizes
+# ---------------------------------------------------------------------------
+
+
+def test_small_and_large_start_with_the_same_objects():
+    small_ids = _all_ids(fx.make_server("small"))
+    large_ids = _all_ids(fx.make_server("large"))
+    # Both estates start with the same 11 objects: the two adapter instances, the three
+    # clusters and the first six datastores. After that the counts diverge.
+    assert small_ids[:11] == large_ids[:11]
+    assert len(small_ids) < len(large_ids)
+    assert len(set(small_ids)) == len(small_ids)
+
+
+def _all_ids(server):
+    ids = []
+    total = None
+    page = 0
+    while total is None or len(ids) < total:
+        payload = server.handle("GET", "/resources", {"page": page, "pageSize": 1000})
+        total = payload["pageInfo"]["totalCount"]
+        ids += [row["identifier"] for row in payload["resourceList"]]
+        page += 1
+    return ids
+
+
+def test_large_is_a_5000_object_walk(large):
+    described = fx.describe_fixture("large")
+    assert described["size"] == "large"
+    assert described["objects"] >= 5000
+    assert described["by_kind"]["STORAGE/StorageVolume"] >= 5000
+    per_pool = fx.LARGE_COUNTS["StorageVolume"] // fx.LARGE_COUNTS["StorageArray"]
+    bulk = _bulk(large, "DESCENDANT", [fx.CYCLE_POOL])
+    assert bulk["pageInfo"]["totalCount"] >= per_pool
+    # More rows than one page holds, and the server's cap answers fewer than were asked for.
+    assert bulk["pageInfo"]["totalCount"] > fx.PAGE_CAP
+
+
+def test_describe_fixture_lists_the_awkward_cases():
+    described = fx.describe_fixture("small")
+    assert described["size"] == "small"
+    assert described["objects"] == len(fx.make_server("small").world.objects)
+    assert {"vm-0003", "vm-tpl-0001", "host-0003", "vm-0011", fx.CYCLE_VOLUME} <= set(described["quirks"])
+    assert all(isinstance(line, str) and line for line in described["quirks"].values())
+    assert [row["adapter_kind"] for row in described["adapter_instances"]] == ["VMWARE", "STORAGE"]
+
+
+def test_no_fixture_string_holds_a_lab_host_name():
+    import json
+
+    for size in ("small", "large"):
+        server = fx.make_server(size)
+        texts = [
+            json.dumps(server.handle("GET", path)) for path in ("/auth/sources", "/versions/current", "/adapterkinds")
+        ]
+        texts += [json.dumps(fx._resource_payload(obj)) for obj in server.world.objects]
+        texts += [json.dumps(server.handle("GET", "/resources/vm-0001/properties"))]
+        for text in texts:
+            assert ".local" not in text
+            assert "sentania" not in text
