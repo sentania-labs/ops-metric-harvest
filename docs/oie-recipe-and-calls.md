@@ -135,7 +135,7 @@ and `Z`. On the wire a time is `int-ms`; in a recipe, a manifest or a CSV column
 | `resources_search` | `GET /resources` | query `name` or `regex`, `adapterKind`, `resourceKind`, `adapterInstanceId`, `resourceId`, `page` (default 0), `pageSize` (default 1000) | `{resourceList: [...], pageInfo: {page, pageSize, totalCount}, links}`. `name` takes one value; `regex` is a Java regex and loses to `name` if both are sent. |
 | `resources_query` | `POST /resources/query` | query `page`, `pageSize`; body `{resourceId: [...]}` plus the same filters | Same shape as `resources_search`. |
 | `relationships` | `GET /resources/{id}/relationships` | path `id`; query `relationshipType` (`PARENT`, `CHILD`, `ALL`), `page`, `pageSize` | `{resourceList: [...], pageInfo: {...}, links}` |
-| `bulk_relationships` | `POST /resources/bulk/relationships` | query `page`, `pageSize`; body `{relationshipType, resourceIds: [...], hierarchyDepth?, resourceQuery?}` | `{resourcesRelations: [{resource, relatedResources: [...]}], pageInfo: {...}, links}`. With `CHILD`, `relatedResources` names which requested ID each row relates to. `DESCENDANT` takes `hierarchyDepth` (default 10). 404 when none of the IDs exist. |
+| `bulk_relationships` | `POST /resources/bulk/relationships` | query `page`, `pageSize`; body `{relationshipType, resourceIds: [...], hierarchyDepth?, resourceQuery?}` | `{resourcesRelations: [{resource, relatedResources: [...]}], pageInfo: {...}, links}`. With `CHILD`, `relatedResources` names which requested ID each row relates to. `CHILD` and `PARENT` answer one level and never a row for the requested ID itself. `DESCENDANT` and `ANCESTOR` take `hierarchyDepth` (default 10). 404 when none of the IDs exist. |
 | `resource_statkeys` | `GET /resources/{id}/statkeys` | path `id` | `{"<stat-key>": [{"key": "cpu|demand"}]}`. Keys only: no label, unit or instance flag. |
 | `stats_latest` | `GET /resources/{id}/stats/latest` | path `id`; query `statKey`, `maxSamples` (default 1), `currentOnly` | `{values: [{timestamp, data}]}` per key; `timestamp` is `int-ms` |
 | `stats_latest_query` | `POST /resources/stats/latest/query` | body `{resourceIds: [1 to 1000 IDs], statKeys, maxSamples?, currentOnly?}` | `{values: [{objectId, stat-list: [{key, values: [{timestamp, data}]}]}]}`; `timestamp` is `int-ms` |
@@ -148,6 +148,48 @@ Scope is resolved level by level with `bulk_relationships` and `CHILD`, not with
 the depth of every object, which kinds were passed through, and a visited set that makes
 a cycle harmless. One `DESCENDANT` call per root is the cross-check, and a difference
 between the two is shown rather than resolved silently.
+
+### 2.1 The fixture server
+
+`ops_metric_harvest/oie_fixtures.py` answers the calls above and nothing else, for one
+invented estate named Harbor. Two sizes come from the same generator: `small` for unit
+tests and `large` at 5,000-plus objects for the scale walk. `make_server(size)` returns
+the server; `describe_fixture(size)` lists the object counts, the two adapter instances
+and the objects holding an awkward shape.
+
+| Shape | Object |
+|---|---|
+| Datastore under two clusters | `ds-0001` |
+| Duplicate name in one source | `vm-dup-01`, `vm-dup-02`, `vm-dup-03` (`build-agent`) |
+| Duplicate name across sources | `vm-ledger-01`, `vm-ledger-02`, `vol-ledger` (`ledger-db-01`) |
+| Cycle in the storage source | `vol-0001` lists `sap-0001` as its child, in both sizes |
+| 3-hour hole in a 5-minute series | `vm-0003` |
+| 5-minute samples for 14 days, hourly before | `vm-0001` |
+| Hourly key beside 5-minute keys | `vm-0005`, key `disk\|requests` |
+| Key listed with no samples | `vm-0004`, key `disk\|requests` |
+| Template with no data | `vm-tpl-0001` |
+| Instanced keys with differing counts | `vm-0001` to `vm-0006` |
+| Key present on most objects, not all | `cpu\|readyPct`, absent on `vm-0001` to `vm-0006` |
+| Children call answers 403 | `host-0003`, on `relationships` with `CHILD` or `ALL` and on `bulk_relationships` with `CHILD` or `DESCENDANT`; `PARENT` answers |
+| Property call answers 403 | `host-0004` |
+| History call never succeeds | `vm-0006` |
+| 429 with a `Retry-After` header on the third history call | once per server |
+| Sample on a window edge, one differing value | `vm-0011`, key `cpu\|usage_average`, at `2025-11-30T01:20:00.000Z`: a window that begins exactly on it returns a different value than a window that begins earlier |
+| Server-side page cap below what is asked | any paged call, cap 1000 |
+
+`stats_query` also answers `intervalQuantifier` as an integer count of seconds, beside
+the `intervalUnit` the request asked for, so the two are not a count and its unit: read
+`intervalQuantifier` as seconds alone. The count is the cadence the samples were collected at
+(the most common spacing of the timestamps in the window that was returned), whatever interval
+was requested: the fixture does not roll samples up. A mixed series reports the cadence of its
+window, so a window entirely before the boundary answers 3600 and a window inside the last 14
+days answers 300. With `NONE` there is no `intervalQuantifier` and `intervalUnit` is the
+unit the samples were collected in. Times on the wire are integer epoch
+milliseconds throughout.
+
+`bulk_relationships` answers the optional `resourceQuery` as a kind filter on the rows it
+returns, after the walk: the filter narrows what is returned, not what is followed, and
+`pageInfo.totalCount` counts the filtered rows.
 
 ## 3. Authentication
 
