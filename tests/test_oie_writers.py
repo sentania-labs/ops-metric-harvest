@@ -696,3 +696,53 @@ def test_peak_python_allocation_does_not_grow_with_rows(tmp_path):
     large = run(200_000, tmp_path / "l")
     assert large < small * 1.5 + 200_000, (small, large)
     assert large < 2_000_000
+
+
+# -- publication fallback and metadata checks (review threads) ------------------------
+
+
+def _no_hard_links(monkeypatch):
+    def refuse(*args, **kwargs):
+        raise OSError("hard links not supported")
+
+    monkeypatch.setattr(os, "link", refuse)
+
+
+def test_tuples_in_run_info_are_checked_for_credentials(tmp_path):
+    with pytest.raises(ValueError):
+        ExportWriter(str(tmp_path), "export", files=["metrics.csv"], manifest=True,
+                     run_info={"scope": ({"api_token": "x"},)})
+
+
+def test_fallback_publish_refuses_a_file_that_appears_late(tmp_path, monkeypatch):
+    _no_hard_links(monkeypatch)
+    writer = finish_simple(tmp_path)
+    final = tmp_path / "metrics.csv"
+    # A file created after the early check must survive.
+    original = ExportWriter._refuse_existing
+
+    def create_after_check(path):
+        original(path)
+        final.write_text("someone else's file")
+
+    monkeypatch.setattr(ExportWriter, "_refuse_existing", staticmethod(create_after_check))
+    with pytest.raises(FileExistsError):
+        writer.finish("COMPLETE")
+    assert final.read_text() == "someone else's file"
+
+
+def test_fallback_publish_works_and_leaves_no_part_file(tmp_path, monkeypatch):
+    _no_hard_links(monkeypatch)
+    result = finish_simple(tmp_path).finish("COMPLETE")
+    assert validate_csv_file(result.path) == 1
+    assert sorted(os.listdir(tmp_path)) == ["metrics.csv"]
+
+
+def test_fallback_publish_keeps_a_part_file_it_did_not_create(tmp_path, monkeypatch):
+    _no_hard_links(monkeypatch)
+    writer = finish_simple(tmp_path)
+    other = tmp_path / "metrics.csv.part"
+    other.write_text("another export's output")
+    with pytest.raises(FileExistsError):
+        writer.finish("COMPLETE")
+    assert other.read_text() == "another export's output"

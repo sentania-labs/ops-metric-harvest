@@ -65,7 +65,7 @@ def _walk_for_secrets(value: Any, path: str = "run_info") -> None:
             if _SECRET_WORDS.search(str(key)):
                 raise ValueError(f"{path}.{key}: credentials and tokens never go in an export")
             _walk_for_secrets(inner, f"{path}.{key}")
-    elif isinstance(value, list):
+    elif isinstance(value, (list, tuple)):
         for index, inner in enumerate(value):
             _walk_for_secrets(inner, f"{path}[{index}]")
 
@@ -248,13 +248,17 @@ class ExportWriter:
             raise
         except OSError:
             part = final + ".part"
+            created = False
             try:
                 with open(source, "rb") as reader, open(part, "xb") as writer:
+                    created = True
                     shutil.copyfileobj(reader, writer)
-                ExportWriter._refuse_existing(final)
+                # Exclusive create is the atomic refusal: it fails if anything,
+                # including a file made since the earlier check, holds the name.
+                os.close(os.open(final, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644))
                 os.replace(part, final)
             except BaseException:
-                if os.path.lexists(part):
+                if created and os.path.lexists(part):
                     os.unlink(part)
                 raise
         os.unlink(source)
