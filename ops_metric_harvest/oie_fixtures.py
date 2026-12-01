@@ -477,7 +477,7 @@ def _start_for(count: int, step_ms: int) -> int:
 
 
 def _value_for(key: str, index: int) -> float:
-    base = key.split(":")[0] if ":" in key else key
+    base = re.sub(r":[^|]*\|", ":*|", key)
     if base in _LATEST:
         return _LATEST[base]
     if base in {"cpu|usage_average", "cpu:*|usage_average", "mem:*|usage_average"}:
@@ -687,14 +687,12 @@ class _World:
 
     def _build_vsphere(self) -> None:
         counts = self.counts
-        self._add("Datastore", "Harbor-DC", "dc-0001", "VMWARE")  # the adapter-instance row
         clusters = [
             self._add(
                 "ClusterComputeResource",
                 label,
                 f"ccr-{label[-1].lower()}",
                 "VMWARE",
-                ("ai-0001",),
             )
             for label in ("Quay-A", "Quay-B", "Quay-C")
         ]

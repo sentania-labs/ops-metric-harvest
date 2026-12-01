@@ -200,7 +200,7 @@ needed.
 ```python
 from ops_metric_harvest.oie_fixtures import make_server, describe_fixture
 
-server = make_server("small")            # 47 objects, for unit tests
+server = make_server("small")            # 46 objects, for unit tests
 server = make_server("large")            # 5,000-plus objects, for the scale walk
 payload = server.handle("GET", "/resources", {"name": "web-01", "page": 0, "pageSize": 100})
 describe_fixture("small")                # counts, adapter instances, awkward cases

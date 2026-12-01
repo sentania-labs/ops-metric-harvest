@@ -376,6 +376,20 @@ def test_bulk_parent_is_one_level_and_descendant_goes_deeper(server):
 
 
 @pytest.mark.parametrize("size", ["small", "large"])
+@pytest.mark.parametrize("relation", ["PARENT", "ANCESTOR"])
+def test_bulk_upward_walks_answer_for_every_kind_of_root(size, relation):
+    server = fx.make_server(size)
+    for root in ("ccr-a", "host-0001", "vm-0001", "ds-0001", "vol-0001", "snap-0001", "sap-0001", "sa-0001"):
+        rows = _all_rows(server, relation, [root])
+        listed = {row["resource"]["identifier"] for row in rows}
+        one_level = server.handle("GET", f"/resources/{root}/relationships", {"relationshipType": "PARENT"})
+        assert set(_ids(one_level)) <= listed, root
+        assert all(item for row in rows for item in row["relatedResources"])
+    chain = {row["resource"]["identifier"] for row in _all_rows(server, "ANCESTOR", ["vm-0001"])}
+    assert {"host-0001", "ccr-a"} <= chain
+
+
+@pytest.mark.parametrize("size", ["small", "large"])
 def test_bulk_descendant_walk_terminates_on_a_cycle_in_both_sizes(size):
     server = fx.make_server(size)
     rows = _all_rows(server, "DESCENDANT", [fx.CYCLE_POOL])
@@ -440,6 +454,16 @@ def test_a_key_present_on_most_objects_but_not_all(server):
     assert "cpu|readyPct" in server.handle("GET", "/resources/vm-0007/statkeys")
 
 
+@pytest.mark.parametrize("size", ["small", "large"])
+def test_the_datastore_count_is_the_configured_count(size):
+    counts = fx.SMALL_COUNTS if size == "small" else fx.LARGE_COUNTS
+    described = fx.describe_fixture(size)
+    assert described["by_kind"]["VMWARE/Datastore"] == counts["Datastore"]
+    server = fx.make_server(size)
+    found = server.handle("GET", "/resources", {"resourceKind": "Datastore", "pageSize": 1})
+    assert found["pageInfo"]["totalCount"] == counts["Datastore"]
+
+
 def test_the_ordinal_rules_apply_to_vm_ids_only(server):
     absent = {f"vm-{n:04d}" for n in range(1, 7)}
     for identifier in ("vm-dup-01", "vm-dup-02", "vm-ledger-01", "vm-0007"):
@@ -457,6 +481,14 @@ def test_ip_addresses_are_unique_per_object(server):
     values = server.handle("POST", "/resources/properties/latest/query", None, body)["values"]
     addresses = [row["property-list"][0]["values"][0] for row in values]
     assert len(addresses) == len(ids) == len(set(addresses))
+
+
+@pytest.mark.parametrize("key", ["cpu|usage_average", "cpu:1|usage_average", "mem:nic0|usage_average"])
+def test_cpu_and_memory_usage_samples_follow_the_usage_rule_for_instanced_keys_too(server, key):
+    stat = _history(server, "vm-0002", [key], "MINUTES", 5)[key]
+    # The usage rule runs from 17.5 to 24.5 percent; the generic rule climbs to 99.
+    assert stat["data"]
+    assert all(17.5 <= value <= 24.5 for value in stat["data"])
 
 
 def test_a_template_lists_no_keys_at_all(server):
@@ -803,9 +835,9 @@ def test_one_call_never_succeeds(server):
 def test_small_and_large_start_with_the_same_objects():
     small_ids = _all_ids(fx.make_server("small"))
     large_ids = _all_ids(fx.make_server("large"))
-    # Both estates start with the same 12 objects: the two adapter instances, the datacenter,
-    # the three clusters and the first six datastores. After that the counts diverge.
-    assert small_ids[:12] == large_ids[:12]
+    # Both estates start with the same 11 objects: the two adapter instances, the three
+    # clusters and the first six datastores. After that the counts diverge.
+    assert small_ids[:11] == large_ids[:11]
     assert len(small_ids) < len(large_ids)
     assert len(set(small_ids)) == len(small_ids)
 
