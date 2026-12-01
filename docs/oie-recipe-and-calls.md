@@ -128,6 +128,7 @@ and `Z`. On the wire a time is `int-ms`; in a recipe, a manifest or a CSV column
 | `current_permissions` | `GET /auth/currentuser/permissions` | none | `{role, role-permissions}` |
 | `auth_release` | `POST /auth/token/release` | none | `{uuid}` of the released token |
 | `adapter_kinds` | `GET /adapterkinds` | none | `{adapter-kind: [{key, name}]}` |
+| `adapters` | `GET /adapters` | none | `{adapterInstancesInfoDto: [{id, resourceKey: {name, adapterKindKey, resourceKindKey}}]}`. Names the adapter instances. To be confirmed by the lab check. |
 | `resource_kinds` | `GET /adapterkinds/{adapterKindKey}/resourcekinds` | path `adapterKindKey` | `{resourceKind: [{key, name}]}` |
 | `resource_kind_statkeys` | `GET /adapterkinds/{adapterKindKey}/resourcekinds/{resourceKindKey}/statkeys` | path `adapterKindKey`, `resourceKindKey` | `{resourceTypeAttributes: [{key, name, unit, dataType, instanceType, rollupType, defaultMonitored}]}` |
 | `resource_kind_properties` | `GET /adapterkinds/{adapterKindKey}/resourcekinds/{resourceKindKey}/properties` | path `adapterKindKey`, `resourceKindKey` | `{resourceTypeAttributes: [{key, name, dataType, property}]}` |

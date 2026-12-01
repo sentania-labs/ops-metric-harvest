@@ -103,6 +103,8 @@ class OpsClient:
 
         # Statistics
         self.api_call_count = 0
+        self.timed_calls = 0
+        self.timed_seconds = 0.0
         self.retry_count = 0
 
         # Session state. window_s is how far each successful call pushes the expiry out.
@@ -166,6 +168,7 @@ class OpsClient:
         for attempt in range(1, self.retries + 1):
             self.api_call_count += 1
             req = urllib.request.Request(url, data=data, headers=self.headers, method=method)
+            started = time.monotonic()
             try:
                 kw: Dict[str, Any] = {"timeout": self.timeout}
                 if url.startswith("https://"):
@@ -174,6 +177,8 @@ class OpsClient:
                 with urllib.request.urlopen(req, **kw) as response:
                     charset = response.headers.get_content_charset() or "utf-8"
                     resp_bytes = response.read()
+                    self.timed_calls += 1
+                    self.timed_seconds += time.monotonic() - started
                     self._slide()
                     if not resp_bytes:
                         return {}
@@ -317,6 +322,11 @@ class OpsClient:
     def list_adapter_kinds(self):
         data = self._request("GET", "/adapterkinds", params={"_no_links": "true"})
         return sorted(item["key"] for item in data.get("adapter-kind", []) if item.get("key"))
+
+    def list_adapter_instances(self):
+        data = self._request("GET", "/adapters", params={"_no_links": "true"})
+        return {item["id"]: (item.get("resourceKey") or {}).get("name") or item["id"]
+                for item in data.get("adapterInstancesInfoDto", []) if item.get("id")}
 
     def list_resource_kinds(self, adapter_kind):
         adapter_kind = self._require_adapter(adapter_kind)

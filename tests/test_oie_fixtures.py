@@ -45,6 +45,7 @@ def test_every_call_on_the_list_is_answered(server):
         ("GET", "/auth/currentuser/permissions"),
         ("POST", "/auth/token/release"),
         ("GET", "/adapterkinds"),
+        ("GET", "/adapters"),
         ("GET", "/adapterkinds/{adapterKindKey}/resourcekinds"),
         ("GET", "/adapterkinds/{adapterKindKey}/resourcekinds/{resourceKindKey}/statkeys"),
         ("GET", "/adapterkinds/{adapterKindKey}/resourcekinds/{resourceKindKey}/properties"),
@@ -68,6 +69,7 @@ def test_every_call_on_the_list_is_answered(server):
         "/auth/currentuser",
         "/auth/currentuser/permissions",
         "/adapterkinds",
+        "/adapters",
         "/adapterkinds/VMWARE/resourcekinds",
         "/adapterkinds/VMWARE/resourcekinds/VirtualMachine/statkeys",
         "/adapterkinds/VMWARE/resourcekinds/VirtualMachine/properties",
@@ -115,6 +117,15 @@ def test_a_path_off_the_call_list_is_404(server, method, path):
 # ---------------------------------------------------------------------------
 # Authentication and metadata
 # ---------------------------------------------------------------------------
+
+
+def test_adapters_name_the_two_adapter_instances_the_resources_refer_to(server):
+    payload = server.handle("GET", "/adapters")
+    assert set(payload) == {"adapterInstancesInfoDto"}
+    named = {row["id"]: row["resourceKey"]["name"] for row in payload["adapterInstancesInfoDto"]}
+    assert named == {"ai-0001": "vc-harbor-01", "ai-0002": "sa-harbor-01"}
+    sources = {row["adapterInstanceId"] for row in server.handle("GET", "/resources", {"pageSize": 1000})["resourceList"]}
+    assert sources <= set(named)
 
 
 def test_auth_sources_keep_their_wrapper(server):

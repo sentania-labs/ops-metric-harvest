@@ -14,6 +14,9 @@ from .oie_csv import classify_property_value, format_timestamp
 from .oie_export import ExportWriter
 
 
+EXPIRED_DETAIL = 'session expired'
+
+
 class Cancelled(Exception):
     """The operator cancelled a query."""
 
@@ -88,17 +91,51 @@ class Inventory:
             page += 1
 
     def filters(self, stop=lambda: False):
-        kinds, sources = {}, {}
+        kinds = {}
         for adapter in self.client.list_adapter_kinds():
             check_cancel(stop)
             path = '/adapterkinds/' + quote(adapter, safe='') + '/resourcekinds'
             data = self.client._request('GET', path)
             for kind in data.get('resourceKind', []):
                 kinds[kind.get('key') or kind['resourceKindKey']] = kind.get('name') or kind.get('key')
-        # Adapter instances are resources of resource kind AdapterInstance.
-        for obj in self.search(kind='SA', stop=stop):
-            sources[obj['identifier']] = object_name(obj)
-        return kinds, sources
+        check_cancel(stop)
+        return kinds, self.client.list_adapter_instances()
+
+    def probe(self):
+        self.client._request('GET', '/resources', params={'page': 0, 'pageSize': 1})
+
+    def paths(self, rows, sources, stop=lambda: False):
+        """Adapter instance and ancestor names of each object that shares its name with another."""
+        names = Counter(object_name(o) for o in rows)
+        shared = [o for o in rows if names[object_name(o)] > 1]
+        parents = {}
+        for start in range(0, len(shared), 100):
+            check_cancel(stop)
+            ids = [o['identifier'] for o in shared[start:start + 100]]
+            page = 0
+            while True:
+                data = self.client._request('POST', '/resources/bulk/relationships',
+                    params={'page': page, 'pageSize': 1000},
+                    body={'relationshipType': 'ANCESTOR', 'resourceIds': ids, 'hierarchyDepth': 10})
+                for row in data.get('resourcesRelations', []):
+                    for child in row.get('relatedResources', []):
+                        parents.setdefault(child, []).append((object_name(row['resource']), row['resource']['identifier']))
+                info = data.get('pageInfo', {})
+                if not data.get('resourcesRelations') or (page + 1) * info.get('pageSize', 1000) >= info.get('totalCount', 0):
+                    break
+                page += 1
+        result = {}
+        for obj in shared:
+            chain, seen, here = [], {obj['identifier']}, obj['identifier']
+            while parents.get(here):
+                name, here = parents[here][0]
+                if here in seen:
+                    break
+                seen.add(here)
+                chain.append(name)
+            source = sources.get(obj.get('adapterInstanceId'), obj.get('adapterInstanceId', 'Unknown'))
+            result[obj['identifier']] = ' › '.join([source] + chain[::-1])
+        return result
 
     def details(self, obj, stop=lambda: False):
         path = '/resources/' + quote(obj['identifier'], safe='') + '/relationships'
@@ -236,7 +273,11 @@ def export_object(client, plan: ExportPlan, stop: Callable = lambda: False, prog
             if field_type == 'metric':
                 row.update(requested_rollup=plan.rollup, requested_interval_seconds=plan.interval)
             reason = ''
-            if stop() or expired:
+            if expired:
+                row.update(outcome='failed', detail=EXPIRED_DETAIL)
+                reason = f'{object_name(obj)} · {key}: session expired before this was requested'
+                failed = True
+            elif stop():
                 row['outcome'] = 'cancelled'
                 cancelled = True
             else:
@@ -281,13 +322,14 @@ def export_object(client, plan: ExportPlan, stop: Callable = lambda: False, prog
                 except Exception as exc:
                     # The writer keeps already emitted rows; no error is represented as a complete pair.
                     expired = isinstance(exc, SessionExpiredError)
-                    row['outcome'] = 'denied' if isinstance(exc, OpsAuthError) else 'failed'
                     code = re.search(r'HTTP (\d{3})', str(exc))
+                    row['outcome'] = 'denied' if isinstance(exc, OpsAuthError) and not expired and code and code[1] == '403' else 'failed'
                     row['detail'] = f'HTTP {code[1]}' if code else type(exc).__name__
                     reason = f'{object_name(obj)} · {key}: {exc}'
                     failed = True
             writer.coverage(**row)
-            details.append({**row, 'reason': reason})
+            details.append({**row, 'reason': reason, 'expired': expired})
             progress(index + 1, len(pairs), key)
-        result = writer.finish('CANCELLED' if cancelled else 'PARTIAL' if failed else 'COMPLETE')
+        result = writer.finish('CANCELLED' if cancelled else 'PARTIAL' if failed else 'COMPLETE',
+                               stopped_because='the session expired' if expired else '')
     return result, details

@@ -571,6 +571,7 @@ def test_call_list_covers_every_workflow_step():
         "current_user",
         "current_permissions",
         "adapter_kinds",
+        "adapters",
         "resource_kinds",
         "resource_kind_statkeys",
         "resource_kind_properties",
@@ -720,6 +721,13 @@ def test_adapter_kind_collection_uses_the_adapter_kind_key():
     assert set(keys["adapter-kind"][0]) == {"key", "name"}
     # The shipped list_adapter_kinds reads data["adapter-kind"], not "resourceKind".
     assert "resourceKind" not in call["response"]
+
+
+def test_adapter_instance_collection_keeps_its_key():
+    call = next(call for call in c.OPS_CALLS if call["id"] == "adapters")
+    keys = _response_keys(call["response"])
+    assert set(keys) == {"adapterInstancesInfoDto"}
+    assert set(keys["adapterInstancesInfoDto"][0]) == {"id", "resourceKey"}
 
 
 def test_resource_kind_collection_keeps_its_key():

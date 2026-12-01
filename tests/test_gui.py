@@ -3,7 +3,9 @@ import zipfile
 
 import pytest
 from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QApplication, QPushButton
 
+from ops_metric_harvest.gui import main_window as main_window_module
 from ops_metric_harvest.gui.main_window import MainWindow
 from ops_metric_harvest.oie_fixtures import EPOCH_MS
 from tests.fixtures.oie_http import serve_fixture
@@ -213,12 +215,149 @@ def test_partial_export_retry_uses_reviewed_object(qtbot, window, tmp_path):
         wait_idle(qtbot, window)
 
 
-def test_preset_range_follows_clock_when_plan_opens(qtbot):
+def pick_cpu(window):
+    row = next(i for i, m in enumerate(window.metrics) if m['key'] == 'cpu|usage_average')
+    window.metric_table.item(row, 0).setCheckState(Qt.Checked)
+
+
+def test_preset_range_follows_clock_on_plan_open_and_export(qtbot, tmp_path, monkeypatch):
     now = [EPOCH_MS / 1000]
     win = MainWindow(clock=lambda: now[0])
-    qtbot.addWidget(win)
-    first = win.to_edit.dateTime().toMSecsSinceEpoch()
-    now[0] += 3 * 3600
-    win.set_range()
-    assert win.to_edit.dateTime().toMSecsSinceEpoch() == first + 3 * 3600 * 1000
-    assert win.to_edit.dateTime().toMSecsSinceEpoch() - win.from_edit.dateTime().toMSecsSinceEpoch() == 86400000
+    win.show()
+    plans = []
+    real = main_window_module.export_object
+    monkeypatch.setattr(main_window_module, 'export_object',
+                        lambda client, plan, *args: plans.append(plan) or real(client, plan, *args))
+    with serve_fixture() as (url, _, _, _):
+        login(qtbot, win, url)
+        select_ledger(qtbot, win)
+        pick_cpu(win)
+        win.navigate(2)
+        assert win.to_edit.dateTime().toMSecsSinceEpoch() == EPOCH_MS
+        now[0] += 3 * 3600
+        win.navigate(1)
+        win.navigate(2)
+        assert win.to_edit.dateTime().toMSecsSinceEpoch() == EPOCH_MS + 3 * 3600 * 1000
+        now[0] += 3 * 3600
+        win.output_edit.setText(str(tmp_path))
+        qtbot.mouseClick(win.export_button, Qt.LeftButton)
+        wait_idle(qtbot, win)
+        assert (plans[0].begin, plans[0].end) == (EPOCH_MS + 6 * 3600 * 1000 - 86400000, EPOCH_MS + 6 * 3600 * 1000)
+        win.logout()
+        wait_idle(qtbot, win)
+        win.close()
+
+
+def test_403_on_inventory_shows_the_session_state(qtbot, window):
+    with serve_fixture() as (url, _, _, control):
+        control['failure'] = ('/resources', 403, 'Forbidden')
+        login(qtbot, window, url)
+        assert window.forbidden_card.isVisible()
+        assert window.forbidden_banner.text() == 'GET /suite-api/api/resources: 403 Forbidden · harbor-operator (Local Users)'
+        assert window.session_button.text().startswith('403 Forbidden · harbor-operator')
+        assert window.session_button.property('status') == 'warn'
+        assert 'Token and version succeeded' in window.forbidden_details.text()
+        buttons = {b.text(): b for b in window.forbidden_card.findChildren(QPushButton)}
+        assert {'Retry', 'Copy details', 'Log out'} <= set(buttons)
+        buttons['Copy details'].click()
+        assert 'GET /suite-api/api/resources: 403 Forbidden' in QApplication.clipboard().text()
+        assert 'invented-password' not in QApplication.clipboard().text()
+        buttons['Retry'].click()
+        wait_idle(qtbot, window)
+        assert window.forbidden_card.isVisible() and 'HTTP 403' in window.forbidden_bar.message.text()
+        control['failure'] = None
+        buttons['Retry'].click()
+        wait_idle(qtbot, window)
+        assert not window.forbidden_card.isVisible() and window.forbidden is None
+        assert window.session_button.text().startswith('Connected')
+        assert window.session_button.property('status') == ''
+        assert window.pages.currentIndex() == 1 and window.kind_filter.count() > 1
+        control['failure'] = ('/resources', 403, 'Forbidden')
+        qtbot.mouseClick(window.search_button, Qt.LeftButton)
+        wait_idle(qtbot, window)
+        assert window.forbidden_card.isVisible()
+        buttons['Log out'].click()
+        wait_idle(qtbot, window)
+        assert window.session is None and window.forbidden is None and window.login_card.isVisible()
+
+
+def test_duplicate_names_show_adapter_instance_and_path(qtbot, window):
+    with serve_fixture() as (url, _, _, _):
+        login(qtbot, window, url)
+        window.search_edit.setText('ledger-db-01')
+        qtbot.mouseClick(window.search_button, Qt.LeftButton)
+        wait_idle(qtbot, window)
+        assert window.objects_table.horizontalHeaderItem(2).text() == 'Adapter instance › path'
+        cells = [window.objects_table.item(r, 2).text() for r in range(window.objects_table.rowCount())]
+        assert all(' › ' in cell for cell in cells)
+        assert {cell.split(' › ')[0] for cell in cells} == {'vc-harbor-01', 'sa-harbor-01'}
+        window.search_edit.setText('esx-prod')
+        qtbot.mouseClick(window.search_button, Qt.LeftButton)
+        wait_idle(qtbot, window)
+        assert all(' › ' not in window.objects_table.item(r, 2).text() for r in range(window.objects_table.rowCount()))
+        window.logout()
+        wait_idle(qtbot, window)
+
+
+def test_plan_estimates_duration_from_measured_requests(qtbot, window):
+    with serve_fixture(delay=.02) as (url, _, _, _):
+        login(qtbot, window, url)
+        select_ledger(qtbot, window)
+        pick_cpu(window)
+        qtbot.mouseClick(window.plan_button, Qt.LeftButton)
+        assert 'Duration  ~1 s' in window.estimate_text.text()
+        window.logout()
+        wait_idle(qtbot, window)
+
+
+def test_expired_session_export_is_partial_and_says_why(qtbot, window, tmp_path):
+    with serve_fixture() as (url, _, _, control):
+        login(qtbot, window, url)
+        select_ledger(qtbot, window)
+        pick_cpu(window)
+        qtbot.mouseClick(window.plan_button, Qt.LeftButton)
+        window.output_edit.setText(str(tmp_path))
+        control['failure'] = ('/resources/stats/query', 401, 'Unauthorized')
+        qtbot.mouseClick(window.export_button, Qt.LeftButton)
+        wait_idle(qtbot, window)
+        assert window.result.status == 'PARTIAL' and window.result.path.endswith('-PARTIAL.zip')
+        assert window.result_title.text() == 'Export partial · session expired'
+        assert window.session.state == 'expired'
+        window.logout()
+        wait_idle(qtbot, window)
+
+
+def test_failed_export_does_not_claim_to_be_running(qtbot, window, tmp_path):
+    with serve_fixture() as (url, _, _, _):
+        login(qtbot, window, url)
+        select_ledger(qtbot, window)
+        pick_cpu(window)
+        qtbot.mouseClick(window.plan_button, Qt.LeftButton)
+        window.output_edit.setText(str(tmp_path))
+        window.stem_edit.setText('again')
+        qtbot.mouseClick(window.export_button, Qt.LeftButton)
+        wait_idle(qtbot, window)
+        assert window.result_title.text() == 'Export complete'
+        window.back_to_plan()
+        qtbot.mouseClick(window.export_button, Qt.LeftButton)
+        wait_idle(qtbot, window)
+        assert window.result_title.text() == 'Export failed'
+        assert window.output_result.text() == ''
+        assert 'exists' in window.export_bar.message.text()
+        window.logout()
+        wait_idle(qtbot, window)
+
+
+def test_metric_without_samples_is_tagged_no_data_six_hours(qtbot, window):
+    with serve_fixture() as (url, _, _, _):
+        login(qtbot, window, url)
+        window.search_edit.setText('web-04')
+        qtbot.mouseClick(window.search_button, Qt.LeftButton)
+        wait_idle(qtbot, window)
+        window.objects_table.selectRow(0)
+        qtbot.mouseClick(window.fields_button, Qt.LeftButton)
+        wait_idle(qtbot, window)
+        row = next(i for i, m in enumerate(window.metrics) if m['key'] == 'disk|requests')
+        assert window.metric_table.item(row, 5).text() == 'No data · 6 h'
+        window.logout()
+        wait_idle(qtbot, window)

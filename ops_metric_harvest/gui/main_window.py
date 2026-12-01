@@ -8,6 +8,7 @@ from datetime import datetime
 import json
 import math
 from pathlib import Path
+import re
 import time
 from urllib.parse import urlsplit
 
@@ -19,7 +20,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
     QScrollArea)
 
 from ..session import Session
-from ..client import SessionExpiredError
+from ..client import OpsAuthError, OpsClientError, SessionExpiredError
 from ..engine import Inventory, Cancelled, check_cancel, ExportPlan, export_object, object_name, metric_samples
 from ..oie_csv import format_timestamp
 from .theme import apply_theme
@@ -31,6 +32,18 @@ from .certificate import inspect_certificate
 def count(value, noun, plural=None):
     word = noun if value == 1 else plural or noun + 's'
     return f'{value} {word}'
+
+
+def duration(seconds):
+    seconds = max(1, round(seconds))
+    return f'~{seconds} s' if seconds < 60 else f'~{math.ceil(seconds / 60)} min'
+
+
+def forbidden_request(error):
+    if not isinstance(error, OpsAuthError) or isinstance(error, SessionExpiredError):
+        return None
+    found = re.search(r'HTTP 403 on (GET|POST) (\S+?):', str(error))
+    return f'{found[1]} /suite-api/api{found[2]}' if found else None
 
 
 def display(value):
@@ -101,7 +114,7 @@ class MainWindow(QMainWindow):
         self.expiry_timer.start(1000)
         self.refresh_controls()
 
-    def start_job(self, key, bar, title, work, success, retry=None, *, keep_cancelled=False):
+    def start_job(self, key, bar, title, work, success, retry=None, *, keep_cancelled=False, on_fail=None):
         if key in self.jobs:
             return
         worker = Worker(work, self)
@@ -117,10 +130,15 @@ class MainWindow(QMainWindow):
             success(value)
 
         def rejected(error):
-            if isinstance(error, Cancelled) or worker.cancelled.is_set():
+            cancelled = isinstance(error, Cancelled) or worker.cancelled.is_set()
+            if on_fail:
+                on_fail(cancelled)
+            if cancelled:
                 bar.finish('Query cancelled.')
             else:
                 bar.finish(f'{title.removesuffix("…")}: {error}', retry)
+                if key == 'search' and forbidden_request(error):
+                    self.show_forbidden(error)
                 if isinstance(error, SessionExpiredError):
                     self.check_session()
                 if key == 'sources' and 'TLS certificate verification failed' in str(error):
@@ -145,7 +163,29 @@ class MainWindow(QMainWindow):
         outer = QHBoxLayout(page)
         card, layout = pane('Log in to VCF Operations')
         card.setMaximumWidth(700)
+        self.login_card = card
         outer.addWidget(card, 1, Qt.AlignTop)
+        self.forbidden = None
+        self.forbidden_card, forbidden = pane('403 Forbidden')
+        self.forbidden_card.setMaximumWidth(700)
+        self.forbidden_banner = label()
+        self.forbidden_banner.setProperty('lattice', 'banner')
+        self.forbidden_banner.setProperty('status', 'warn')
+        forbidden.addWidget(self.forbidden_banner)
+        self.forbidden_details = label()
+        forbidden.addWidget(self.forbidden_details)
+        self.forbidden_bar = QueryBar()
+        forbidden.addWidget(self.forbidden_bar)
+        actions = QHBoxLayout()
+        actions.addWidget(button('Retry', self.retry_inventory))
+        actions.addWidget(button('Copy details', lambda: QApplication.clipboard().setText(
+            self.forbidden_banner.text() + '\n' + self.forbidden_details.text())))
+        actions.addWidget(button('Log out', self.logout))
+        actions.addStretch()
+        forbidden.addLayout(actions)
+        forbidden.addStretch()
+        self.forbidden_card.hide()
+        outer.addWidget(self.forbidden_card, 1, Qt.AlignTop)
         outer.addStretch(1)
         form = QFormLayout()
         self.server_edit = QLineEdit()
@@ -274,11 +314,17 @@ class MainWindow(QMainWindow):
                 stage('TLS certificate')
                 info = session.login(user, password, source, progress=stage)
                 check_cancel(stop)
-                return info
+                try:
+                    Inventory(session.client).probe()
+                except OpsAuthError as exc:
+                    if not forbidden_request(exc):
+                        raise
+                    return info, exc
+                return info, None
             except Exception:
                 session.logout()
                 raise
-        def done(info):
+        def done(value):
             self.session = session
             if worker.cancelled.is_set():
                 self.logout()
@@ -286,12 +332,46 @@ class MainWindow(QMainWindow):
             self.login_steps.hide()
             self.session_note.clear()
             self.session_note.hide()
+            if value[1]:
+                self.show_forbidden(value[1])
+                return
             self.navigate(0)
             self.load_filters()
         worker = self.start_job('login', self.login_bar, 'Log in', work, done, self.login, keep_cancelled=True)
         if worker:
             worker.update.connect(self.login_stage)
             worker.finished.connect(lambda: self.session_button.setText('Not connected') if self.session is None else None)
+
+    def show_forbidden(self, error):
+        info = self.session.info
+        self.forbidden = str(error)
+        self.forbidden_banner.setText(f'{forbidden_request(error)}: 403 Forbidden · {info.username} ({info.auth_source})')
+        self.forbidden_details.setText(
+            f'Server\n{info.server}\n\nToken acquired\n{format_timestamp(int(info.acquired_at * 1000))}\n\n'
+            f'Version\nVCF Operations {info.version}\n\nPermissions\n{info.role}\n\n'
+            'Token and version succeeded. The inventory read did not.')
+        self.login_card.hide()
+        self.forbidden_card.show()
+        self.pages.setCurrentIndex(0)
+        for btn in self.nav:
+            btn.setChecked(False)
+        self.refresh_controls()
+
+    def clear_forbidden(self):
+        self.forbidden = None
+        self.forbidden_card.hide()
+        self.login_card.show()
+
+    def retry_inventory(self):
+        if not self.session or not self.session.is_open():
+            return
+        inv = Inventory(self.session.client)
+        def done(_):
+            self.clear_forbidden()
+            self.navigate(0)
+            self.load_filters()
+        self.start_job('probe', self.forbidden_bar, 'Inventory read', lambda stop, update: inv.probe(), done,
+                       self.retry_inventory)
 
     def login_stage(self, current):
         stages = ['Connect', 'TLS certificate', 'Acquire token', 'Version', 'Permissions']
@@ -318,7 +398,7 @@ class MainWindow(QMainWindow):
         main.addWidget(self.filter_bar)
         self.search_bar = QueryBar()
         main.addWidget(self.search_bar)
-        self.objects_table = table(['Name', 'Resource kind', 'Adapter instance', 'Resource ID'])
+        self.objects_table = table(['Name', 'Resource kind', 'Adapter instance › path', 'Resource ID'])
         self.objects_table.itemSelectionChanged.connect(self.select_object)
         main.addWidget(self.objects_table, 1)
         self.object_count = label('Search by name or resource ID across adapter instances and resource kinds.')
@@ -367,16 +447,28 @@ class MainWindow(QMainWindow):
             return
         inv = Inventory(self.session.client)
         query, source, kind = self.search_edit.text().strip(), self.source_filter.currentData(), self.kind_filter.currentData()
-        def done(rows):
+        sources = dict(self.sources)
+        def work(stop, update):
+            rows = inv.search(query, source, kind, stop)
+            try:
+                return rows, inv.paths(rows, sources, stop)
+            except OpsClientError as exc:
+                if isinstance(exc, SessionExpiredError):
+                    raise
+                return rows, None
+        def done(value):
+            rows, paths = value
+            self.clear_forbidden()
             self.search_rows = rows
             names = Counter(object_name(o) for o in rows)
             fill_table(self.objects_table, [[object_name(o) + (' · Duplicate name' if names[object_name(o)] > 1 else ''),
                 self.kinds.get(o['resourceKey']['resourceKindKey'], o['resourceKey']['resourceKindKey']),
-                self.sources.get(o.get('adapterInstanceId'), o.get('adapterInstanceId', 'Unknown')),
+                (paths or {}).get(o['identifier']) or (self.sources.get(o.get('adapterInstanceId'), o.get('adapterInstanceId', 'Unknown'))
+                    if names[object_name(o)] == 1 or paths is not None else 'Path query failed'),
                 o['identifier']] for o in rows])
             self.object_count.setText(count(len(rows), 'object') if rows else 'No objects match.')
         self.start_job('search', self.search_bar, 'Inventory query · ' + (query or 'all objects'),
-                       lambda stop, update: inv.search(query, source, kind, stop), done, self.search)
+                       work, done, self.search)
 
     def select_object(self):
         row = self.objects_table.currentRow()
@@ -520,7 +612,7 @@ class MainWindow(QMainWindow):
             for m in self.metrics:
                 latest = [v[-1]['data'] for v in m['latest'].values() if v]
                 metric_rows.append(['', m['name'], m['key'], m['unit'], len(m['instances']) or '',
-                                    display(latest[0]) if len(m['keys']) == 1 and latest else 'No data' if not latest else 'Multiple instances'])
+                                    display(latest[0]) if len(m['keys']) == 1 and latest else 'No data · 6 h' if not latest else 'Multiple instances'])
             fill_table(self.metric_table, metric_rows)
             fill_table(self.property_table, [['', p['name'] + (' · sensitive' if any(part in p['key'].lower() for part in ('hostname', 'ipaddress')) else ''), p['key'], display(p['value'])] for p in self.props])
             for widget, fields, picked in [(self.metric_table, self.metrics, self.picked_metrics),
@@ -772,7 +864,10 @@ class MainWindow(QMainWindow):
                         spacings.append(spacing)
             estimate = (f'~{sum(math.ceil(span / spacing) for spacing in spacings):,} · latest sample intervals'
                         if len(spacings) == series and series else 'Unknown · stored interval')
-        self.estimate_text.setText(f'Objects  {int(self.selected is not None)}\n\nMetric series  {series}\n\nSamples, estimate  {estimate if series else "0"}\n\nProperty values  {len(props)}\n\nDuration  Unknown')
+        client = self.session.client if self.session and self.session.client else None
+        requests = series + len(props)
+        timed = client.timed_seconds / client.timed_calls * requests if client and client.timed_calls and requests else None
+        self.estimate_text.setText(f'Objects  {int(self.selected is not None)}\n\nMetric series  {series}\n\nSamples, estimate  {estimate if series else "0"}\n\nProperty values  {len(props)}\n\nDuration  {duration(timed) if timed is not None else "Unknown"}')
         files = (['metrics.csv'] if metrics else []) + (['properties.csv'] if props else [])
         if self.include_objects.isChecked():
             files.append('objects.csv')
@@ -836,10 +931,15 @@ class MainWindow(QMainWindow):
         self.output_result.setText(str(Path(plan.directory) / (plan.stem + '.incomplete')))
         self.export_stack.setCurrentIndex(1)
         self.progress.setValue(0)
+        def failed(cancelled):
+            self.result_title.setText('Export cancelled' if cancelled else 'Export failed')
+            self.output_result.clear()
         def done(value):
             result, details = value
             self.result = result
-            self.result_title.setText({'COMPLETE': 'Export complete', 'PARTIAL': 'Export partial', 'CANCELLED': 'Export cancelled · partial'}[result.status])
+            stopped = ' · session expired' if any(d.get('expired') for d in details) else ''
+            self.result_title.setText({'COMPLETE': 'Export complete', 'PARTIAL': 'Export partial' + stopped,
+                                       'CANCELLED': 'Export cancelled · partial' + stopped}[result.status])
             fill_table(self.result_table, [[object_name(obj), d['field_key'], '1 series' if d['field_type'] == 'metric' else '1 value',
                 str(d.get('samples', 1 if d['outcome'] in ('returned', 'empty') else 0)),
                 d['reason'] or d['outcome'], d.get('actual_interval_seconds', ''),
@@ -850,7 +950,7 @@ class MainWindow(QMainWindow):
             self.check_session()
         worker = self.start_job('export', self.export_bar, 'Export · ' + object_name(obj),
             lambda stop, update: export_object(client, plan, stop, lambda a, b, key: update((a, b, key))),
-            done, self.back_to_plan, keep_cancelled=True)
+            done, self.back_to_plan, keep_cancelled=True, on_fail=failed)
         if worker:
             worker.update.connect(lambda v: self.progress.setValue(round(100*v[0]/v[1])))
             self.export_bar.cancel.setText('Cancel export · keep returned data')
@@ -921,11 +1021,19 @@ class MainWindow(QMainWindow):
         self.back_plan_button.setEnabled('export' not in self.jobs)
         if connected and self.session.info:
             info = self.session.info
-            self.session_button.setText(f'Connected · {info.username} · {urlsplit(info.server).netloc} · VCF Operations {info.version} · {info.role}')
+            who = f'{info.username} · {urlsplit(info.server).netloc}'
+            self.session_button.setText(f'403 Forbidden · {who}' if self.forbidden else
+                f'Connected · {who} · VCF Operations {info.version} · {info.role}')
+        warn = bool(self.forbidden) or (self.session is not None and self.session.state == 'expired')
+        if self.session_button.property('status') != ('warn' if warn else ''):
+            self.session_button.setProperty('status', 'warn' if warn else '')
+            self.session_button.style().unpolish(self.session_button)
+            self.session_button.style().polish(self.session_button)
         self.update_plan()
 
     def check_session(self):
         if self.session and not self._logout_pending and not self.session.is_open():
+            self.clear_forbidden()
             self.session_button.setText('Session expired · ' + self.session.server)
             self.session_note.show()
             self.session_note.setText('Session expired. Log in to continue. Selection and returned data are kept.')
@@ -970,6 +1078,7 @@ class MainWindow(QMainWindow):
         session, self.session = self.session, None
         self.trusted_certificate = None
         self.password_edit.clear()
+        self.clear_forbidden()
         self.clear_selection()
         self.search_rows = []
         self.objects_table.setRowCount(0)

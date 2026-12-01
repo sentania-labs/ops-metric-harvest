@@ -2,6 +2,7 @@
 import csv
 from dataclasses import replace
 import io
+import json
 import zipfile
 from uuid import UUID
 
@@ -101,23 +102,55 @@ def test_failed_history_names_object_and_http_reason(connected, tmp_path):
     assert read_zip(result)['coverage.csv'][0]['detail'] == 'HTTP 503'
 
 
-def test_expiry_stops_remaining_requests(connected, tmp_path):
+def test_expiry_is_a_partial_export_not_a_cancellation(connected, tmp_path):
     session, _, calls, control = connected
     plan = task(session, tmp_path)
     before = len(calls)
     control['failure'] = ('/resources/stats/query', 401, 'Unauthorized')
     result, details = export_object(session.client, plan)
     assert session.state == 'expired'
-    assert result.status == 'CANCELLED'
-    assert [d['outcome'] for d in details] == ['denied', 'cancelled']
+    assert result.status == 'PARTIAL'
+    assert result.path.endswith('-PARTIAL.zip')
+    assert [d['outcome'] for d in details] == ['failed', 'failed']
+    assert [d['expired'] for d in details] == [True, True]
     assert calls[before:] == [('POST', '/resources/stats/query')]
+    coverage = read_zip(result)['coverage.csv']
+    assert [r['outcome'] for r in coverage] == ['failed', 'failed']
+    assert coverage[1]['detail'] == 'session expired'
+    with zipfile.ZipFile(result.path) as archive:
+        assert b'PARTIAL' in archive.comment
+        readme = archive.read('README.txt').decode()
+    assert readme.splitlines()[0].endswith('PARTIAL')
+    assert 'Stopped because the session expired.' in readme
+    assert 'cancelled' not in readme.lower().replace('failed, denied or cancelled', '')
+
+
+def test_expiry_is_named_in_the_manifest(connected, tmp_path):
+    session, _, _, control = connected
+    plan = replace(task(session, tmp_path), manifest=True)
+    control['failure'] = ('/resources/stats/query', 401, 'Unauthorized')
+    result, _ = export_object(session.client, plan)
+    with zipfile.ZipFile(result.path) as archive:
+        manifest = json.loads(archive.read('manifest.json'))
+    assert manifest['status'] == 'PARTIAL' and manifest['stopped_because'] == 'the session expired'
+
+
+def test_only_a_403_is_denied(connected, tmp_path):
+    session, _, _, control = connected
+    control['failure'] = ('/resources/stats/query', 403, 'Forbidden')
+    result, details = export_object(session.client, task(session, tmp_path))
+    assert result.status == 'PARTIAL'
+    assert [d['outcome'] for d in details] == ['denied', 'returned']
+    assert not any(d['expired'] for d in details)
 
 
 def test_uuid_identity_roundtrip_and_non_vmware_kind(connected):
-    session, _, _, _ = connected
+    session, _, calls, _ = connected
     inv = Inventory(session.client)
+    before = len(calls)
     kinds, sources = inv.filters()
-    assert len(sources) == 2 and 'StorageVolume' in kinds
+    assert sorted(sources.values()) == ['sa-harbor-01', 'vc-harbor-01'] and 'StorageVolume' in kinds
+    assert ('GET', '/adapters') in calls[before:] and ('GET', '/resources') not in calls[before:]
     obj = inv.search('ledger-db-01', kind='StorageVolume')[0]
     UUID(obj['identifier'])
     assert inv.search(obj['identifier']) == [obj]
@@ -131,3 +164,16 @@ def test_samples_deduplicate_trim_and_keep_conflicts():
              {'timestamps': [1, 2], 'data': [11, 12]}]
     rows = list(metric_samples(stats, 1, 3))
     assert [(t, v, conflict) for t, v, _, conflict in rows] == [(1, 10, 1), (1, 11, 1), (2, 12, 0)]
+
+
+def test_duplicate_names_are_told_apart_by_adapter_instance_and_path(connected):
+    session, _, _, _ = connected
+    inv = Inventory(session.client)
+    _, sources = inv.filters()
+    rows = inv.search('ledger-db-01')
+    paths = inv.paths(rows, sources)
+    assert len(rows) >= 2 and set(paths) == {o['identifier'] for o in rows}
+    assert {p.split(' › ')[0] for p in paths.values()} == {'vc-harbor-01', 'sa-harbor-01'}
+    assert all(' › ' in p for p in paths.values())
+    unique = inv.search('esx-prod')
+    assert inv.paths(unique, sources) == {}

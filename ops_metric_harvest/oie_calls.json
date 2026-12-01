@@ -69,6 +69,15 @@
       "notes": "The collection sits under the adapter-kind key."
     },
     {
+      "id": "adapters",
+      "method": "GET",
+      "path": "/adapters",
+      "query": {},
+      "body": null,
+      "response": "{adapterInstancesInfoDto: [{id, resourceKey: {name, adapterKindKey, resourceKindKey}}]}",
+      "notes": "Names the adapter instances for the filter and the Adapter instance column. The lab check must confirm the shape on a live server."
+    },
+    {
       "id": "resource_kinds",
       "method": "GET",
       "path": "/adapterkinds/{adapterKindKey}/resourcekinds",

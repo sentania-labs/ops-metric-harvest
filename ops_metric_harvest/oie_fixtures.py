@@ -946,6 +946,7 @@ class FixtureServer:
             "GET /auth/currentuser": self._current_user,
             "GET /auth/currentuser/permissions": self._permissions,
             "GET /adapterkinds": self._adapter_kinds,
+            "GET /adapters": self._adapters,
             "GET /resources": self._search,
             "POST /resources/query": self._search,
             "POST /resources/bulk/relationships": self._bulk_relationships,
@@ -1001,6 +1002,16 @@ class FixtureServer:
 
     def _adapter_kinds(self, query, body):
         return {"adapter-kind": list(self.world.adapter_kinds)}
+
+    def _adapters(self, query, body):
+        return {
+            "adapterInstancesInfoDto": [
+                {"id": instance["id"],
+                 "resourceKey": {"name": instance["name"], "adapterKindKey": adapter,
+                                 "resourceKindKey": adapter + "_ADAPTER_INSTANCE"}}
+                for adapter, instance in self.world.adapter_instances.items()
+            ]
+        }
 
     # -- catalogues ----------------------------------------------------------
 

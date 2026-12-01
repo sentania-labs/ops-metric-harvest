@@ -44,7 +44,9 @@ remain available. Cancellation takes effect after an in-flight request returns;
 request timeout and attempts are in Settings. Failed queries identify the object and
 HTTP reason and offer Retry. Export cancellation keeps returned data, marks unqueried
 pairs cancelled, and saves a clearly named partial ZIP. An expired session stops
-further export requests and keeps the selection and saved data for another log in.
+further export requests, marks the unrequested pairs failed with the detail `session
+expired`, and saves a `-PARTIAL.zip` whose read-me and manifest say it stopped because
+the session expired. The selection and saved data are kept for another log in.
 Log out releases the token and clears temporary certificate trust.
 
 ## Files
@@ -60,7 +62,7 @@ columns, joins, UTC timestamps, empty values and spreadsheet-safety rules.
 
 Metrics alone, with objects and manifest unchecked, produces a plain `metrics.csv`.
 Other combinations produce a ZIP. Output never overwrites an existing file. Failed
-or cancelled output uses `-PARTIAL.zip` or `-CANCELLED.zip`. The result names the
+or expired output uses `-PARTIAL.zip`; output the operator cancelled uses `-CANCELLED.zip`. The result names the
 failure; coverage details omit names and addresses. Credentials and tokens are held
 in memory and never written to exports.
 
