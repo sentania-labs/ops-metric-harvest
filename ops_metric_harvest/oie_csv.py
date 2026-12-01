@@ -344,6 +344,30 @@ class TableWriter:
         self.rows += 1
         return dict(zip(c.OIE_CSV_COLUMNS[self.file_name], cells))
 
+    def append_table(self, path: str, rows: int, sha256: str, check=lambda: None) -> None:
+        """Copy a closed TableWriter fragment without reformatting guarded text.
+
+        A changed or truncated fragment aborts publication; memory is bounded
+        by the copy buffer. The producer supplies its row count and digest.
+        """
+        if self._handle is None:
+            raise RuntimeError("the table is closed")
+        self._flush()
+        digest = hashlib.sha256()
+        with open(path, "rb") as source:
+            header = source.readline()
+            if header != encode_row(c.OIE_CSV_COLUMNS[self.file_name]).encode("utf-8"):
+                raise ValueError("Fragment header does not match the output table")
+            digest.update(header)
+            while data := source.read(1 << 16):
+                check()
+                digest.update(data)
+                self._handle.write(data)
+                self._sha.update(data)
+        if digest.hexdigest() != sha256:
+            raise ValueError("Export fragment changed; export NOT FINISHED")
+        self.rows += rows
+
     def _emit(self, line: str) -> None:
         data = line.encode("utf-8")
         self._buffer.append(data)

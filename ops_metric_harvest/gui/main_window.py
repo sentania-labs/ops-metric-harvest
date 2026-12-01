@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import replace
 from collections import Counter
 from datetime import datetime
 import json
@@ -21,7 +20,8 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
 
 from ..session import Session
 from ..client import OpsAuthError, OpsClientError, SessionExpiredError
-from ..engine import Inventory, Cancelled, check_cancel, ExportPlan, export_object, object_name, metric_samples
+from ..engine import Inventory, Cancelled, check_cancel, ExportPlan, object_name, metric_samples
+from ..oie_run import RunSettings, export_object
 from ..oie_csv import format_timestamp
 from .theme import apply_theme
 from .workers import Worker
@@ -78,6 +78,8 @@ class MainWindow(QMainWindow):
         self._close_pending = False
         self.trusted_certificate = None
         self.timeout, self.retries = 30, 3
+        self.concurrent_requests, self.query_window_hours = 4, 24
+        self.pending_resume = None
         root = QWidget()
         self.setCentralWidget(root)
         layout = QVBoxLayout(root)
@@ -337,6 +339,10 @@ class MainWindow(QMainWindow):
                 return
             self.navigate(0)
             self.load_filters()
+            if self.pending_resume:
+                plan, server = self.pending_resume
+                self.pending_resume = None
+                self.retry_export(plan, server)
         worker = self.start_job('login', self.login_bar, 'Log in', work, done, self.login, keep_cancelled=True)
         if worker:
             worker.update.connect(self.login_stage)
@@ -904,8 +910,8 @@ class MainWindow(QMainWindow):
             estimate = (f'~{sum(math.ceil(span / spacing) for spacing in spacings):,} · latest sample intervals'
                         if len(spacings) == series and series else 'Unknown · stored interval')
         client = self.session.client if self.session and self.session.client else None
-        requests = series + len(props)
-        timed = client.timed_seconds / client.timed_calls * requests if client and client.timed_calls and requests else None
+        requests = series * (1 + math.ceil(span / (self.query_window_hours * 3600000))) + len(props)
+        timed = client.timed_seconds / client.timed_calls * requests / min(self.concurrent_requests, series + len(props)) if client and client.timed_calls and requests else None
         self.estimate_text.setText(f'Objects  {int(self.selected is not None)}\n\nMetric series  {series}\n\nSamples, estimate  {estimate if series else "0"}\n\nProperty values  {len(props)}\n\nDuration  {duration(timed) if timed is not None else "Unknown"}')
         files = (['metrics.csv'] if metrics else []) + (['properties.csv'] if props else [])
         if self.include_objects.isChecked():
@@ -948,37 +954,48 @@ class MainWindow(QMainWindow):
         self._run_export(plan)
 
     def retry_export(self, plan, server):
-        if not self.session or not self.session.is_open() or self.session.client.server != server:
-            self.export_bar.finish('Log in to ' + server + ' to retry this export.',
-                                   lambda: self.retry_export(plan, server))
+        if not self.session or not self.session.is_open():
+            self.pending_resume = (plan, server)
+            self.pages.setCurrentIndex(0)
+            self.login_bar.finish('Log in to resume the export.')
             return
-        number = 1
-        while True:
-            stem = plan.stem + f'-retry-{number}'
-            if not any(Path(plan.directory).glob(stem + '*')):
-                break
-            number += 1
-        # Retry the reviewed snapshot, preserving the earlier partial output.
-        self._run_export(replace(plan, stem=stem))
+        if self.session.client.server != server:
+            self.export_bar.finish('Resume requires ' + server + '.', lambda: self.retry_export(plan, server))
+            return
+        self._run_export(plan, resume=True)
 
-    def _run_export(self, plan):
+    def _run_export(self, plan, resume=False):
         obj = plan.obj
         client = self.session.client
+        settings = RunSettings(self.concurrent_requests, self.query_window_hours * 3600, client.retries)
         self.result = None
         self.result_table.setRowCount(0)
-        self.result_title.setText('Export running · ' + object_name(obj))
-        self.output_result.setText(str(Path(plan.directory) / (plan.stem + '.incomplete')))
+        self.result_title.setText('NOT FINISHED · ' + object_name(obj))
+        self.output_result.setText(str(Path(plan.directory) / (plan.stem + '.run.incomplete')))
         self.export_stack.setCurrentIndex(1)
+        self.pages.setCurrentIndex(3)
+        for index, nav_button in enumerate(self.nav):
+            nav_button.setChecked(index == 2)
         self.progress.setValue(0)
+        self.progress.setFormat('%p%')
         def failed(cancelled):
+            self.progress.setRange(0, 100)
+            self.progress.setValue(0)
+            self.progress.setFormat('NOT FINISHED')
             self.result_title.setText('Export cancelled' if cancelled else 'Export failed')
             self.output_result.clear()
         def done(value):
             result, details = value
             self.result = result
+            finished = sum(d['outcome'] not in ('failed', 'denied', 'cancelled') for d in details)
+            self.progress.setRange(0, 100)
+            self.progress.setValue(round(100 * finished / len(details)) if result.files else 0)
+            self.progress.setFormat('COMPLETE' if result.status == 'COMPLETE' else 'NOT FINISHED')
             stopped = ' · session expired' if any(d.get('expired') for d in details) else ''
             self.result_title.setText({'COMPLETE': 'Export complete', 'PARTIAL': 'Export partial' + stopped,
                                        'CANCELLED': 'Export cancelled · partial' + stopped}[result.status])
+            if result.status == 'CANCELLED' and not result.files:
+                self.result_title.setText('Saving cancelled · NOT FINISHED')
             fill_table(self.result_table, [[object_name(obj), d['field_key'], '1 series' if d['field_type'] == 'metric' else '1 value',
                 str(d.get('samples', 1 if d['outcome'] in ('returned', 'empty') else 0)),
                 d['reason'] or d['outcome'], d.get('actual_interval_seconds', ''),
@@ -986,12 +1003,26 @@ class MainWindow(QMainWindow):
             self.output_result.setText(result.path + '\n\n' + '\n'.join(f'{name} · {count(info["rows"], "row")}' for name, info in result.files.items()))
             if result.status != 'COMPLETE':
                 self.export_bar.finish('Partial output saved.', lambda: self.retry_export(plan, client.server))
+                missing = sum(d['outcome'] in ('failed', 'denied', 'cancelled') for d in details)
+                self.export_bar.retry.setText(('Log in and resume' if stopped else 'Resume export') + ' · ' + count(missing, 'pair')
+                                              if missing else 'Resume saving export')
             self.check_session()
         worker = self.start_job('export', self.export_bar, 'Export · ' + object_name(obj),
-            lambda stop, update: export_object(client, plan, stop, lambda a, b, key: update((a, b, key))),
+            lambda stop, update: export_object(client, plan, stop, update, settings, resume),
             done, self.back_to_plan, keep_cancelled=True, on_fail=failed)
         if worker:
-            worker.update.connect(lambda v: self.progress.setValue(round(100*v[0]/v[1])))
+            def show_progress(value):
+                if value.phase == 'package':
+                    self.progress.setRange(0, 0)
+                    self.result_title.setText('Saving export · NOT FINISHED')
+                    return
+                self.progress.setValue(round(100 * value.completed / value.total))
+                remaining = duration(value.seconds_remaining) if value.seconds_remaining is not None else 'Unknown'
+                self.output_result.setText(str(Path(plan.directory) / (plan.stem + '.run.incomplete')) +
+                    f'\nNOT FINISHED · {value.completed} / {value.total} pairs · {value.samples:,} samples' +
+                    f'\n{value.pairs_per_second * 60:.1f} pairs/min · Time left {remaining}' +
+                    f'\nRetried requests {value.retries} · Failed pairs {value.failed} · Empty pairs {value.empty}')
+            worker.update.connect(show_progress)
             self.export_bar.cancel.setText('Cancel export · keep returned data')
         self.update_plan()
 
@@ -1154,15 +1185,24 @@ class MainWindow(QMainWindow):
         form.addRow('Theme', theme)
         form.addRow('Request timeout (seconds)', timeout)
         form.addRow('Attempts per request', retries)
+        concurrency, window = QSpinBox(), QSpinBox()
+        concurrency.setRange(1, 16)
+        concurrency.setValue(self.concurrent_requests)
+        window.setRange(1, 168)
+        window.setValue(self.query_window_hours)
+        form.addRow('Concurrent requests', concurrency)
+        form.addRow('Stats query window (hours)', window)
         layout.addLayout(form)
-        layout.addWidget(label('Request settings apply at the next log in.'))
+        layout.addWidget(label('Timeout and attempts apply at the next log in. Export limits apply to new exports.'))
         buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
         layout.addWidget(buttons)
         if dialog.exec():
             self.theme, self.timeout, self.retries = theme.currentText(), timeout.value(), retries.value()
+            self.concurrent_requests, self.query_window_hours = concurrency.value(), window.value()
             apply_theme(QApplication.instance(), self.theme)
+            self.update_plan()
 
     def closeEvent(self, event):
         if self.jobs or self.session:

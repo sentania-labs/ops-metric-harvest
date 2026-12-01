@@ -362,7 +362,7 @@ def test_expansion_share_safe_or_manifest_makes_a_zip(tmp_path, kwargs):
     assert result.packaged and result.path.endswith("export.zip")
     with zipfile.ZipFile(result.path) as archive:
         names = archive.namelist()
-    assert names[0] == "README.txt" and "metrics.csv" in names and "coverage.csv" in names
+    assert {"README.txt", "metrics.csv", "coverage.csv"}.issubset(names)
     assert ("manifest.json" in names) == bool(kwargs.get("manifest"))
     assert not any(n.endswith(".incomplete") for n in os.listdir(tmp_path))
 

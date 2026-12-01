@@ -126,6 +126,8 @@ class ExportWriter:
         if os.path.exists(self.work_dir):
             raise FileExistsError(f"{self.work_dir} exists: an earlier export was left unfinished")
         os.mkdir(self.work_dir)
+        with open(os.path.join(self.work_dir, "README.txt"), "w", encoding="utf-8") as handle:
+            handle.write(f"{c.OIE_CSV_SCHEMA} NOT FINISHED\n")
         self._tables: Dict[str, TableWriter] = {}
         try:
             for name in self._files:
@@ -185,6 +187,12 @@ class ExportWriter:
         if earlier is None or number >= earlier[0]:
             self._latest[pair] = (number, outcome)
 
+    def append_table(self, file_name: str, path: str, rows: int, sha256: str, check=lambda: None) -> None:
+        """Import a closed, hashed observation fragment from the scale runner."""
+        if file_name not in ("metrics.csv", "properties.csv"):
+            raise ValueError("Only observation fragments can be imported")
+        self._table(file_name).append_table(path, rows, sha256, check)
+
     def _current_outcomes(self) -> Dict[str, int]:
         counts: Dict[str, int] = {}
         for _, outcome in self._latest.values():
@@ -204,7 +212,7 @@ class ExportWriter:
         if not self._done:
             self.close_tables()
 
-    def finish(self, status: str, stopped_because: str = "") -> ExportResult:
+    def finish(self, status: str, stopped_because: str = "", *, check=lambda: None) -> ExportResult:
         """Close the files and produce the deliverable. ``status`` is one of
         ``COMPLETE``, ``PARTIAL`` or ``CANCELLED``. ``stopped_because`` is a short reason,
         such as ``the session expired``, written to the read-me and manifest."""
@@ -226,6 +234,7 @@ class ExportWriter:
         if status == "CANCELLED" and not current.get("cancelled") and self.scope_status != "CANCELLED":
             raise ValueError("CANCELLED: no pair in coverage.csv has outcome cancelled in its latest pass")
 
+        check()
         self.stopped_because = _one_line(stopped_because)
         final = self._final_path(status)
         self._refuse_existing(final)
@@ -247,12 +256,17 @@ class ExportWriter:
         manifest = self._manifest(status, info, finished_at) if self.manifest else None
         stamp = finished_at.timetuple()[:6]
         with zipfile.ZipFile(staging, "w", zipfile.ZIP_DEFLATED) as archive:
-            archive.comment = f"{c.OIE_CSV_SCHEMA} {status}".encode("ascii")
-            archive.writestr(zipfile.ZipInfo("README.txt", stamp), readme, zipfile.ZIP_DEFLATED)
+            archive.comment = f"{c.OIE_CSV_SCHEMA} NOT FINISHED".encode("ascii")
             for name in self._files:
-                archive.write(os.path.join(self.work_dir, name), name)
+                with open(os.path.join(self.work_dir, name), "rb") as source, archive.open(name, "w", force_zip64=True) as target:
+                    while data := source.read(1 << 16):
+                        check()
+                        target.write(data)
+            check()
             if manifest is not None:
                 archive.writestr(zipfile.ZipInfo("manifest.json", stamp), manifest, zipfile.ZIP_DEFLATED)
+            archive.writestr(zipfile.ZipInfo("README.txt", stamp), readme, zipfile.ZIP_DEFLATED)
+            archive.comment = f"{c.OIE_CSV_SCHEMA} {status}".encode("ascii")
         self._publish(staging, final)
         shutil.rmtree(self.work_dir)
         return ExportResult(status, final, info, dict(outcomes), True)

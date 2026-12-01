@@ -45,6 +45,10 @@ class OpsClientError(Exception):
     """Base exception for OpsClient errors."""
 
 
+class RequestCancelledError(OpsClientError):
+    """A read was cancelled before dispatch or during backoff."""
+
+
 class OpsAuthError(OpsClientError):
     """Authentication or authorization failure."""
 
@@ -156,6 +160,10 @@ class OpsClient:
         path: str,
         params: Optional[Dict[str, Any]] = None,
         body: Optional[Any] = None,
+        *,
+        stop: Callable[[], bool] = lambda: False,
+        attempts: Optional[int] = None,
+        max_backoff: float = 30.0,
     ) -> Any:
         """Perform an HTTP request with retry logic and error sanitization."""
         url = f"{self.base_url}{path}"
@@ -165,7 +173,22 @@ class OpsClient:
 
         data = json.dumps(body).encode("utf-8") if body is not None else None
 
-        for attempt in range(1, self.retries + 1):
+        attempts = self.retries if attempts is None else attempts
+        if not 1 <= attempts <= 10 or not 0 <= max_backoff <= 30:
+            raise ValueError("Attempts must be 1 to 10; backoff must be 0 to 30 seconds")
+
+        def wait(seconds):
+            remaining = min(seconds, max_backoff)
+            while remaining > 0:
+                if stop():
+                    raise RequestCancelledError()
+                delay = min(remaining, 0.1)
+                time.sleep(delay)
+                remaining -= delay
+
+        for attempt in range(1, attempts + 1):
+            if stop():
+                raise RequestCancelledError()
             self.api_call_count += 1
             req = urllib.request.Request(url, data=data, headers=self.headers, method=method)
             started = time.monotonic()
@@ -200,14 +223,15 @@ class OpsClient:
                     raise OpsAuthError(f"HTTP {e.code} on {method} {path}: {msg}. Details: {clean}") from None
 
                 # Retry on 429 (rate limiting) or 5xx server errors
-                if e.code in (429, 500, 502, 503, 504) and attempt < self.retries:
+                if e.code in (429, 500, 502, 503, 504) and attempt < attempts:
                     self.retry_count += 1
                     retry_after = e.headers.get("Retry-After")
                     if retry_after and retry_after.isdigit():
                         sleep_time = min(float(retry_after), 30.0)
                     else:
                         sleep_time = (2.0 ** attempt) + random.uniform(0.1, 0.5)
-                    time.sleep(sleep_time)
+                    e.close()
+                    wait(sleep_time)
                     continue
 
                 raw = e.read().decode("utf-8", "replace")[:400]
@@ -218,12 +242,12 @@ class OpsClient:
                 if isinstance(e, ssl.SSLCertVerificationError) or "certificate verify failed" in str(e):
                     raise OpsClientError(f"TLS certificate verification failed connecting to {self.server}. Add a CA bundle or trust this certificate until log out.") from None
 
-                if attempt == self.retries:
+                if attempt == attempts:
                     clean = self._redact(str(e))
-                    raise OpsClientError(f"Network error on {method} {path} after {self.retries} attempts: {clean}") from None
+                    raise OpsClientError(f"Network error on {method} {path} after {attempts} attempts: {clean}") from None
 
                 self.retry_count += 1
-                time.sleep((2.0 ** attempt) + random.uniform(0.1, 0.5))
+                wait((2.0 ** attempt) + random.uniform(0.1, 0.5))
 
         raise OpsClientError(f"Request failed on {method} {path}")
 

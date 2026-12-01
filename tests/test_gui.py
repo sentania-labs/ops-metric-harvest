@@ -478,3 +478,41 @@ def test_removed_object_can_be_selected_again_from_one_result(qtbot, window):
         assert window.fields_button.isEnabled()
         window.logout()
         wait_idle(qtbot, window)
+
+
+def test_session_ended_login_and_resume_keeps_original_range(qtbot, window, tmp_path):
+    with serve_fixture() as (url, fixture, _, control):
+        login(qtbot, window, url)
+        select_ledger(qtbot, window)
+        pick_cpu(window)
+        window.navigate(2)
+        window.output_edit.setText(str(tmp_path))
+        window.query_window_hours = 12
+        control['failure'] = ('/resources/stats/query', 401, 'Unauthorized')
+        qtbot.mouseClick(window.export_button, Qt.LeftButton)
+        wait_idle(qtbot, window)
+        partial = window.result.path
+        assert window.export_bar.retry.text() == 'Log in and resume · 1 pair'
+        assert window.progress.value() == 0
+        assert window.progress.format() == 'NOT FINISHED'
+        # Change the clock: resuming must use the frozen range, not the preset.
+        window.clock = lambda: (EPOCH_MS + 86400000) / 1000
+        control['failure'] = None
+        qtbot.mouseClick(window.export_bar.retry, Qt.LeftButton)
+        assert window.pages.currentIndex() == 0
+        window.password_edit.setText('invented-password')
+        qtbot.mouseClick(window.login_button, Qt.LeftButton)
+        wait_idle(qtbot, window)
+        assert window.result.status == 'COMPLETE'
+        assert window.result.files['metrics.csv']['rows'] == 288
+        assert window.pages.currentIndex() == 3
+        assert window.nav[2].isChecked()
+        with zipfile.ZipFile(window.result.path) as archive:
+            import csv
+            import io
+            data = list(csv.DictReader(io.StringIO(archive.read('metrics.csv').decode())))
+            assert {r['pass'] for r in data} == {'2'}
+        with zipfile.ZipFile(partial) as archive:
+            assert b'PARTIAL' in archive.comment
+        window.logout()
+        wait_idle(qtbot, window)
