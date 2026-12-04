@@ -585,7 +585,7 @@ def test_bad_stems_and_files_are_refused(tmp_path):
     for stem in ("../x", "a/b", ""):
         with pytest.raises(ValueError):
             ExportWriter(str(tmp_path), stem, files=["metrics.csv"])
-    for files in ([], ["coverage.csv"], ["roots.csv"]):
+    for files in ([], ["coverage.csv"], ["unknown.csv"]):
         with pytest.raises(ValueError):
             ExportWriter(str(tmp_path), "ok", files=files)
 

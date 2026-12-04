@@ -199,3 +199,39 @@ sources, and the log in form offers those that take a user name and password. VC
 sign-on is unsupported for now, and there is no browser sign-in. The `Authorization`
 scheme the fixture server accepts is pinned by the live checklist (item A4); until that
 answers, the fixture server accepts the token as the current app sends it.
+
+## 4. Scope resolver interface
+
+`oie_scope.resolve_scope` accepts the normalized resources returned by the client,
+`direction="down"` or `"up"`, and `max_depth` from zero to ten. The recipe's `none`
+choice maps to zero and `one_level` to one. `export_kinds` is `None` for all kinds,
+or an iterable of `(adapter_kind, resource_kind)` pairs; an empty iterable exports
+no kinds. `left_out_objects` removes IDs from output. Both filters leave traversal
+unchanged, including for selected roots.
+
+Each level uses `OpsClient.bulk_relationship_page` with CHILD or PARENT. Failed
+batches are split to identify the failed objects without losing the other queries.
+The existing client handles retry limits. Session expiry propagates to the caller.
+Cancellation returns `cancelled=True` and `complete=False`. The progress callback
+receives the completed level and the number of discovered IDs.
+
+The result contains exported objects by ID, observed parent-to-child edges, shortest
+membership depth per root, shared IDs, and relationship failures with object ID,
+relationship type and client error. `via_unexported` is true when no path within the
+chosen depth remains entirely in the exported set, including paths through explicitly
+omitted objects. Each root is cross-checked independently with DESCENDANT or ANCESTOR
+at the same depth, before output filters. Counts and differences in both directions
+are retained. A failed cross-check has an unknown independent count, never zero.
+
+`ScopeResult.omitted_kinds` tallies the objects traversed but not exported, by
+`(adapter_kind, resource_kind, depth)`, where depth is the level at which the walk
+first reached them (selected objects are level zero). The scope review screen reads it,
+and `write_csv` passes the same tally to the export writer for the README.
+
+`ScopeResult.write_csv` writes the two tables through an `ExportWriter` configured
+with `relationships.csv` and `roots.csv`. The caller supplies `objects.csv` and
+presents scope failures and count differences before data collection. Writing the
+result records its scope status in the export writer; an incomplete scope refuses
+COMPLETE, and a cancelled scope requires CANCELLED. This module
+has no window dependency; the parallel browse and scope review work consumes this
+interface. No API call was added to the frozen list.
