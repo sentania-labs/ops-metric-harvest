@@ -257,18 +257,23 @@ class ExportWriter:
         readme = self._readme(status, info)
         manifest = self._manifest(status, info, finished_at) if self.manifest else None
         stamp = finished_at.timetuple()[:6]
-        with zipfile.ZipFile(staging, "w", zipfile.ZIP_DEFLATED) as archive:
-            archive.comment = f"{c.OIE_CSV_SCHEMA} NOT FINISHED".encode("ascii")
-            for name in self._files:
-                with open(os.path.join(self.work_dir, name), "rb") as source, archive.open(name, "w", force_zip64=True) as target:
-                    while data := source.read(1 << 16):
-                        check()
-                        target.write(data)
-            check()
-            if manifest is not None:
-                archive.writestr(zipfile.ZipInfo("manifest.json", stamp), manifest, zipfile.ZIP_DEFLATED)
-            archive.writestr(zipfile.ZipInfo("README.txt", stamp), readme, zipfile.ZIP_DEFLATED)
-            archive.comment = f"{c.OIE_CSV_SCHEMA} {status}".encode("ascii")
+        try:
+            with zipfile.ZipFile(staging, "w", zipfile.ZIP_DEFLATED) as archive:
+                archive.comment = f"{c.OIE_CSV_SCHEMA} NOT FINISHED".encode("ascii")
+                archive.writestr(zipfile.ZipInfo("README.txt", stamp), readme, zipfile.ZIP_DEFLATED)
+                for name in self._files:
+                    with open(os.path.join(self.work_dir, name), "rb") as source, archive.open(name, "w", force_zip64=True) as target:
+                        while data := source.read(1 << 16):
+                            check()
+                            target.write(data)
+                check()
+                if manifest is not None:
+                    archive.writestr(zipfile.ZipInfo("manifest.json", stamp), manifest, zipfile.ZIP_DEFLATED)
+                archive.comment = f"{c.OIE_CSV_SCHEMA} {status}".encode("ascii")
+        except BaseException:
+            if os.path.lexists(staging):
+                os.remove(staging)
+            raise
         self._publish(staging, final)
         shutil.rmtree(self.work_dir)
         return ExportResult(status, final, info, dict(outcomes), True)

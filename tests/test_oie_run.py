@@ -247,7 +247,7 @@ def test_packaging_interruption_can_resume_without_fetch(tmp_path, monkeypatch):
     monkeypatch.setattr(run, '_package', original)
     assert run.run(client).status == 'COMPLETE'
     assert len(client.calls) == before
-    assert not list(tmp_path.glob('*.incomplete'))
+    assert [p.name for p in tmp_path.glob('*.incomplete')] == ['run.run.incomplete']
     run.close()
 
 
@@ -370,56 +370,25 @@ def test_cancel_while_saving_never_publishes_complete_and_resumes_without_reads(
     assert 'NOT FINISHED' in (run.path / 'README.txt').read_text()
     assert list(run.coverage(latest=True))[0]['outcome'] == 'returned'
     assert validate_csv_file(str(run.path / 'run.incomplete' / 'coverage.csv')) == 1
-    if stage == 'zip':
-        with zipfile.ZipFile(run.path / 'run.incomplete' / 'package.zip') as staging:
-            assert b'NOT FINISHED' in staging.comment
-            assert 'README.txt' not in staging.namelist()
-            assert 'manifest.json' not in staging.namelist()
+    assert not (run.path / 'run.incomplete' / 'package.zip').exists()
     calls = len(client.calls)
     resumed = run.run(client)
     assert resumed.status == 'COMPLETE'
     assert len(client.calls) == calls
     assert len(rows(resumed, 'metrics.csv')) == 6
-    assert not list(tmp_path.glob('*.incomplete'))
+    assert [p.name for p in tmp_path.glob('*.incomplete')] == ['run.run.incomplete']
     run.close()
 
 
 @pytest.mark.parametrize('packaged', [True, False])
-def test_complete_verifies_published_files_then_removes_recovery(tmp_path, packaged, monkeypatch):
+def test_complete_keeps_recovery_folder_until_user_removes_it(tmp_path, packaged):
     client = Reads()
     run = ScaleRun.create(client, [replace(plan(tmp_path), manifest=packaged, objects=False)], RunSettings(1, 2))
-    verify = run._verify_published
-    checked = []
-    def observed(result):
-        assert run.path.is_dir()
-        assert Path(result.path).is_file()
-        verify(result)
-        checked.append(result.path)
-    monkeypatch.setattr(run, '_verify_published', observed)
     result = run.run(client)
-    assert result.packaged == packaged and checked == [result.path]
-    assert not run.path.exists() and not result.recovery_path
+    assert result.status == 'COMPLETE' and result.packaged == packaged and not result.recovery_path
+    assert Path(result.path).is_file() and run.path.is_dir()
+    assert (run.path / 'README.txt').read_text().splitlines()[0] == 'COMPLETE'
     assert list(run.coverage())[0]['samples'] == 6
-    run.close()
-
-
-def test_published_checksum_failure_keeps_recovery_and_retry_does_not_fetch(tmp_path, monkeypatch):
-    client = Reads()
-    run = ScaleRun.create(client, [plan(tmp_path)], RunSettings(1, 2))
-    package = run._package
-    def corrupt(*args):
-        result = package(*args)
-        result.files['metrics.csv']['sha256'] = '0' * 64
-        return result
-    monkeypatch.setattr(run, '_package', corrupt)
-    with pytest.raises(ValueError, match='checksum'):
-        run.run(client)
-    assert run.path.is_dir()
-    assert 'NOT FINISHED' in (run.path / 'README.txt').read_text()
-    before = len(client.calls)
-    monkeypatch.setattr(run, '_package', package)
-    assert run.run(client).status == 'COMPLETE'
-    assert len(client.calls) == before and not run.path.exists()
     run.close()
 
 
@@ -434,21 +403,4 @@ def test_retained_recovery_is_named_in_result_and_readmes(tmp_path, cancelled):
     with zipfile.ZipFile(result.path) as archive:
         for text in [archive.read('README.txt').decode(), (run.path / 'README.txt').read_text()]:
             assert result.recovery_path in text and 'can be removed' in text
-    run.close()
-
-
-def test_completed_export_remains_usable_when_cleanup_is_denied(tmp_path, monkeypatch):
-    from ops_metric_harvest import oie_run
-    client = Reads()
-    run = ScaleRun.create(client, [plan(tmp_path)], RunSettings(1, 2))
-    remove = oie_run.shutil.rmtree
-    def denied(path, *args, **kwargs):
-        if Path(path) == run.path:
-            raise PermissionError('Working folder in use')
-        return remove(path, *args, **kwargs)
-    monkeypatch.setattr(oie_run.shutil, 'rmtree', denied)
-    result = run.run(client)
-    assert result.status == 'COMPLETE' and result.recovery_path == str(run.path.absolute())
-    assert len(rows(result, 'metrics.csv')) == 6
-    assert 'can be removed' in (run.path / 'README.txt').read_text()
     run.close()

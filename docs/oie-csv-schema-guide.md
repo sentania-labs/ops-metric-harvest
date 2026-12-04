@@ -248,20 +248,16 @@ package is named `<name>-pass-N.zip`, with `-PARTIAL` or `-CANCELLED` when appli
 A packaging interruption or cancellation can be resumed without fetching completed
 pairs again. Cancellation while saving leaves `NOT FINISHED` recovery files and
 publishes no complete ZIP; the window offers **Resume saving export**.
-Fragment hashes are verified before publication. After a COMPLETE export is
-published, its CSV files are read back and checked against their SHA-256 hashes.
-Only then is the run folder removed, including any interrupted packaging folders
-inside it.
-Coverage remains available to the caller after cleanup. Run folders are local
-recovery material and are not part of the shareable package.
+Fragment hashes are verified before publication. A cancelled or failed ZIP write
+leaves no partial package behind. Run folders are local recovery material and are
+not part of the shareable package. A COMPLETE export keeps its
+`<name>.run.incomplete` folder until you remove it.
 
 PARTIAL, cancelled, or failed runs keep `<name>.run.incomplete`. The result screen
 and read-me give its location and explain that it can be removed when resume is
 no longer needed. If saving fails, **Retry** resumes the saved run without fetching
 completed pairs again. A new export that collides with another run name returns
-to the plan instead of resuming or removing the older run. If the filesystem
-prevents cleanup of a verified COMPLETE export, the result screen gives the remaining working folder's location and says
-it can be removed; the published export remains usable.
+to the plan instead of resuming or removing the older run.
 
 For analysis after resume, first choose the highest pass in `coverage.csv` for
 each `(object_id, field_type, field_key)`, then select that pass's observations.
@@ -300,8 +296,5 @@ history requests including one successful retry of the fixture's 429 response.
 Independent ZIP record counting and SHA-256 verification took another 7.09 seconds.
 After the saving-cancellation changes, a full packaging replay reproduced every
 CSV hash in 269.58 seconds at 35.04 MiB peak resident memory.
-Final published-file verification and recovery cleanup took 15.92 seconds at
-40.17 MiB peak resident memory, removed 4.58 GB of recovery files, and preserved
-access to all 5,000 coverage records and the verified published export.
 This measures the invented fixture and local storage, not a live VCF Operations
 server or its retention limits.

@@ -547,7 +547,7 @@ def test_packaging_failure_retry_uses_saved_journal(qtbot, window, tmp_path, mon
         assert window.result.status == 'COMPLETE'
         assert window.result.files['metrics.csv']['rows'] == 288
         assert fixture.history_calls == before
-        assert not list(tmp_path.glob('*.incomplete'))
+        assert [p.name for p in tmp_path.glob('*.incomplete')] == ['recover-failure.run.incomplete']
         assert not window.result.recovery_path
 
 

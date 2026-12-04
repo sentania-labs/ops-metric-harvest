@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import replace
 from collections import Counter
 from datetime import datetime
 import json
@@ -21,7 +22,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
 from ..session import Session
 from ..client import OpsAuthError, OpsClientError, SessionExpiredError
 from ..engine import Inventory, Cancelled, check_cancel, ExportPlan, object_name, metric_samples
-from ..oie_run import recovery_note, RunExportError, RunSettings, export_object
+from ..oie_run import estimate as estimate_run, recovery_note, RunExportError, RunSettings, export_object
 from ..oie_csv import format_timestamp
 from .theme import apply_theme
 from .workers import Worker
@@ -915,8 +916,12 @@ class MainWindow(QMainWindow):
             estimate = (f'~{sum(math.ceil(span / spacing) for spacing in spacings):,} · latest sample intervals'
                         if len(spacings) == series and series else 'Unknown · stored interval')
         client = self.session.client if self.session and self.session.client else None
-        requests = series * (1 + math.ceil(span / (self.query_window_hours * 3600000))) + len(props)
-        timed = client.timed_seconds / client.timed_calls * requests / min(self.concurrent_requests, series + len(props)) if client and client.timed_calls and requests else None
+        timed = None
+        if self.selected and client and client.timed_calls and (series or props):
+            plan = self.current_plan()
+            timed = estimate_run([replace(plan, end=max(plan.end, plan.begin))],
+                             RunSettings(self.concurrent_requests, self.query_window_hours * 3600),
+                             client.timed_seconds / client.timed_calls)['seconds']
         self.estimate_text.setText(f'Objects  {int(self.selected is not None)}\n\nMetric series  {series}\n\nSamples, estimate  {estimate if series else "0"}\n\nProperty values  {len(props)}\n\nDuration  {duration(timed) if timed is not None else "Unknown"}')
         files = (['metrics.csv'] if metrics else []) + (['properties.csv'] if props else [])
         if self.include_objects.isChecked():
@@ -945,18 +950,20 @@ class MainWindow(QMainWindow):
         self.export_button.setText(f'Export {series} series, {len(props)} property ' + ('value' if len(props) == 1 else 'values'))
         self.export_button.setVisible(self.export_stack.currentIndex() == 0)
 
-    def export(self):
-        self.set_range()
+    def current_plan(self):
         metrics, props = self.selected_fields()
         obj = deepcopy(self.selected)
         rk = obj['resourceKey']['resourceKindKey']
-        plan = ExportPlan(obj, tuple(deepcopy(metrics)), tuple(deepcopy(props)),
+        return ExportPlan(obj, tuple(deepcopy(metrics)), tuple(deepcopy(props)),
             self.from_edit.dateTime().toMSecsSinceEpoch(), self.to_edit.dateTime().toMSecsSinceEpoch(),
             self.rollup_combo.currentText(), self.interval_combo.currentData() if self.rollup_combo.currentText() != 'NONE' else None,
             self.output_edit.text().strip(), self.stem_edit.text().strip(),
             self.sources.get(obj.get('adapterInstanceId'), ''), self.kinds.get(rk, rk),
             self.manifest_check.isChecked(), self.include_objects.isChecked())
-        self._run_export(plan)
+
+    def export(self):
+        self.set_range()
+        self._run_export(self.current_plan())
 
     def retry_export(self, plan, server):
         if not self.session or not self.session.is_open():
@@ -1018,7 +1025,7 @@ class MainWindow(QMainWindow):
                 (format_timestamp(d['first_timestamp']) + ' to ' + format_timestamp(d['last_timestamp'])) if d.get('first_timestamp') is not None else ''] for d in details])
             self.output_result.setText(result.path + '\n\n' + '\n'.join(f'{name} · {count(info["rows"], "row")}' for name, info in result.files.items()))
             if result.recovery_path:
-                self.output_result.setText(self.output_result.text() + '\n\n' + recovery_note(result.recovery_path, result.status == 'COMPLETE'))
+                self.output_result.setText(self.output_result.text() + '\n\n' + recovery_note(result.recovery_path))
             if result.status != 'COMPLETE':
                 self.export_bar.finish('Partial output saved.' if result.files else 'Saving cancelled. Nothing was published.', lambda: self.retry_export(plan, client.server))
                 missing = sum(d['outcome'] in ('failed', 'denied', 'cancelled') for d in details)

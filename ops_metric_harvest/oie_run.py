@@ -12,7 +12,6 @@ from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
-import hashlib
 import json
 import math
 from pathlib import Path
@@ -22,7 +21,6 @@ import sqlite3
 from threading import Event
 import time
 from urllib.parse import quote
-import zipfile
 
 from .client import RequestCancelledError, SessionExpiredError
 from .engine import Cancelled, ExportPlan, history, object_name, properties, split_key
@@ -363,48 +361,9 @@ class ScaleRun:
             result = self._run(client, stop, progress)
         finally:
             lock.close()
-        if result.status == 'COMPLETE':
-            self._remove_recovery(result)
-        else:
+        if result.status != 'COMPLETE':
             result.recovery_path = str(self.path.absolute())
         return result
-
-    @staticmethod
-    def _verify_published(result):
-        def verify(source, expected):
-            digest = hashlib.sha256()
-            while chunk := source.read(1 << 16):
-                digest.update(chunk)
-            if digest.hexdigest() != expected:
-                raise ValueError('Published export checksum does not match; recovery files kept')
-        if result.packaged:
-            with zipfile.ZipFile(result.path) as archive:
-                for name, info in result.files.items():
-                    with archive.open(name) as source:
-                        verify(source, info['sha256'])
-                if not archive.read('README.txt').splitlines()[0].endswith(b' COMPLETE'):
-                    raise ValueError('Published export is not marked COMPLETE; recovery files kept')
-                if 'manifest.json' in archive.namelist():
-                    manifest = json.loads(archive.read('manifest.json'))
-                    if manifest['status'] != 'COMPLETE' or manifest['files'] != result.files:
-                        raise ValueError('Published manifest does not match; recovery files kept')
-        else:
-            with open(result.path, 'rb') as source:
-                verify(source, result.files['metrics.csv']['sha256'])
-
-    def _remove_recovery(self, result):
-        # Keep only metadata for callers iterating coverage after run(). Observations
-        # never enter memory. Close both Windows file handles before removing files.
-        metadata = sqlite3.connect(':memory:')
-        metadata.row_factory = sqlite3.Row
-        self.db.backup(metadata)
-        self.db.close()
-        self.db = metadata
-        try:
-            shutil.rmtree(self.path)
-        except OSError:
-            # The verified deliverable is still usable if a filesystem denies cleanup.
-            result.recovery_path = str(self.path.absolute())
 
     def _run(self, client, stop, progress):
         missing = self.db.execute("SELECT count(*) FROM pairs WHERE outcome IN ('failed','denied','cancelled')").fetchone()[0]
@@ -497,12 +456,10 @@ class ScaleRun:
             (self.path / 'README.txt').write_text('NOT FINISHED\nSaving cancelled. Resume to save the export.\n' + recovery_note(self.path) + '\n', encoding='utf-8')
             outcomes = dict(self.db.execute('SELECT outcome,count(*) FROM pairs GROUP BY outcome'))
             return ExportResult('CANCELLED', str(self.path), {}, outcomes, False)
-        if status == 'COMPLETE':
-            self._verify_published(result)
         self.db.execute('INSERT INTO publications VALUES (?,?)', (number, result.path))
         self.db.commit()
         (self.path / 'README.txt').write_text(
-            ('COMPLETE' if status == 'COMPLETE' else 'NOT FINISHED · ' + status) + '\n' + result.path + '\n' + recovery_note(self.path, status == 'COMPLETE') + '\n', encoding='utf-8')
+            ('COMPLETE' if status == 'COMPLETE' else 'NOT FINISHED · ' + status) + '\n' + result.path + '\n' + (recovery_note(self.path) + '\n' if status != 'COMPLETE' else ''), encoding='utf-8')
         return result
 
     def _record(self, pair, number, row, fragment, count, sha):
@@ -549,10 +506,9 @@ class ScaleRun:
             return writer.finish(status, 'the session expired' if expired else '', check=check)
 
 
-def recovery_note(path, complete=False):
-    purpose = ("The export was verified. These working files can be removed." if complete else
-               "Keep these files to resume. They can be removed when you no longer need to resume.")
-    return f"Working files: {Path(path).absolute()}\n{purpose}"
+def recovery_note(path):
+    return (f"Working files: {Path(path).absolute()}\n"
+            "Keep these files to resume. They can be removed when you no longer need to resume.")
 
 
 class RunExportError(RuntimeError):
