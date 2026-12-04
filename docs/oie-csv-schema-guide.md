@@ -245,6 +245,7 @@ fetches only pairs whose latest outcome is `failed`, `denied`, or `cancelled`,
 over their entire original range, with the next `pass` number. Earlier passes
 remain in the new package; the prior partial package remains unchanged. A resumed
 package is named `<name>-pass-N.zip`, with `-PARTIAL` or `-CANCELLED` when applicable.
+If a name is already taken in the output folder, `-recovery-N` is appended.
 A packaging interruption or cancellation can be resumed without fetching completed
 pairs again. Cancellation while saving leaves `NOT FINISHED` recovery files and
 publishes no complete ZIP; the window offers **Resume saving export**.

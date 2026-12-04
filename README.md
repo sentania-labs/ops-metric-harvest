@@ -14,8 +14,9 @@ ops-metric-harvest gui
 ```
 
 Running `ops-metric-harvest` without a command also opens the window. Settings offers
-light and dark themes, the request timeout, and the number of request attempts.
-Request settings take effect at the next log in.
+light and dark themes, the request timeout, the number of request attempts, the
+number of concurrent requests and the stats query window.
+Timeout and attempts take effect at the next log in; concurrency and window apply to new exports.
 
 ## One object, from log in to export
 
