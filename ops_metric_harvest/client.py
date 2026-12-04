@@ -9,6 +9,7 @@ import random
 import re
 import ssl
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -106,6 +107,7 @@ class OpsClient:
         self.roles: List[str] = []
 
         # Statistics
+        self._stats_lock = threading.Lock()
         self.api_call_count = 0
         self.timed_calls = 0
         self.timed_seconds = 0.0
@@ -189,7 +191,8 @@ class OpsClient:
         for attempt in range(1, attempts + 1):
             if stop():
                 raise RequestCancelledError()
-            self.api_call_count += 1
+            with self._stats_lock:
+                self.api_call_count += 1
             req = urllib.request.Request(url, data=data, headers=self.headers, method=method)
             started = time.monotonic()
             try:
@@ -200,8 +203,9 @@ class OpsClient:
                 with urllib.request.urlopen(req, **kw) as response:
                     charset = response.headers.get_content_charset() or "utf-8"
                     resp_bytes = response.read()
-                    self.timed_calls += 1
-                    self.timed_seconds += time.monotonic() - started
+                    with self._stats_lock:
+                        self.timed_calls += 1
+                        self.timed_seconds += time.monotonic() - started
                     self._slide()
                     if not resp_bytes:
                         return {}
@@ -224,7 +228,8 @@ class OpsClient:
 
                 # Retry on 429 (rate limiting) or 5xx server errors
                 if e.code in (429, 500, 502, 503, 504) and attempt < attempts:
-                    self.retry_count += 1
+                    with self._stats_lock:
+                        self.retry_count += 1
                     retry_after = e.headers.get("Retry-After")
                     if retry_after and retry_after.isdigit():
                         sleep_time = min(float(retry_after), 30.0)
@@ -246,7 +251,8 @@ class OpsClient:
                     clean = self._redact(str(e))
                     raise OpsClientError(f"Network error on {method} {path} after {attempts} attempts: {clean}") from None
 
-                self.retry_count += 1
+                with self._stats_lock:
+                    self.retry_count += 1
                 wait((2.0 ** attempt) + random.uniform(0.1, 0.5))
 
         raise OpsClientError(f"Request failed on {method} {path}")

@@ -1020,7 +1020,7 @@ class MainWindow(QMainWindow):
             if result.recovery_path:
                 self.output_result.setText(self.output_result.text() + '\n\n' + recovery_note(result.recovery_path, result.status == 'COMPLETE'))
             if result.status != 'COMPLETE':
-                self.export_bar.finish('Partial output saved.', lambda: self.retry_export(plan, client.server))
+                self.export_bar.finish('Partial output saved.' if result.files else 'Saving cancelled. Nothing was published.', lambda: self.retry_export(plan, client.server))
                 missing = sum(d['outcome'] in ('failed', 'denied', 'cancelled') for d in details)
                 self.export_bar.retry.setText(('Log in and resume' if stopped else 'Resume export') + ' · ' + count(missing, 'pair')
                                               if missing else 'Resume saving export')
