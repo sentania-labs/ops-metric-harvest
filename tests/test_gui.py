@@ -478,3 +478,115 @@ def test_removed_object_can_be_selected_again_from_one_result(qtbot, window):
         assert window.fields_button.isEnabled()
         window.logout()
         wait_idle(qtbot, window)
+
+
+def test_session_ended_login_and_resume_keeps_original_range(qtbot, window, tmp_path):
+    with serve_fixture() as (url, fixture, _, control):
+        login(qtbot, window, url)
+        select_ledger(qtbot, window)
+        pick_cpu(window)
+        window.navigate(2)
+        window.output_edit.setText(str(tmp_path))
+        window.query_window_hours = 12
+        control['failure'] = ('/resources/stats/query', 401, 'Unauthorized')
+        qtbot.mouseClick(window.export_button, Qt.LeftButton)
+        wait_idle(qtbot, window)
+        partial = window.result.path
+        assert window.export_bar.retry.text() == 'Log in and resume · 1 pair'
+        assert window.progress.value() == 0
+        assert window.progress.format() == 'NOT FINISHED'
+        # Change the clock: resuming must use the frozen range, not the preset.
+        window.clock = lambda: (EPOCH_MS + 86400000) / 1000
+        control['failure'] = None
+        qtbot.mouseClick(window.export_bar.retry, Qt.LeftButton)
+        assert window.pages.currentIndex() == 0
+        window.password_edit.setText('invented-password')
+        qtbot.mouseClick(window.login_button, Qt.LeftButton)
+        wait_idle(qtbot, window)
+        assert window.result.status == 'COMPLETE'
+        assert window.result.files['metrics.csv']['rows'] == 288
+        assert window.pages.currentIndex() == 3
+        assert window.nav[2].isChecked()
+        with zipfile.ZipFile(window.result.path) as archive:
+            import csv
+            import io
+            data = list(csv.DictReader(io.StringIO(archive.read('metrics.csv').decode())))
+            assert {r['pass'] for r in data} == {'2'}
+        with zipfile.ZipFile(partial) as archive:
+            assert b'PARTIAL' in archive.comment
+        window.logout()
+        wait_idle(qtbot, window)
+
+
+
+def test_packaging_failure_retry_uses_saved_journal(qtbot, window, tmp_path, monkeypatch):
+    from ops_metric_harvest.oie_export import ExportWriter
+    finish = ExportWriter.finish
+    def fail(*args, **kwargs):
+        raise OSError('Output disk unavailable')
+    with serve_fixture() as (url, fixture, _, _):
+        login(qtbot, window, url)
+        select_ledger(qtbot, window)
+        pick_cpu(window)
+        qtbot.mouseClick(window.plan_button, Qt.LeftButton)
+        window.output_edit.setText(str(tmp_path))
+        window.stem_edit.setText('recover-failure')
+        monkeypatch.setattr(ExportWriter, 'finish', fail)
+        qtbot.mouseClick(window.export_button, Qt.LeftButton)
+        wait_idle(qtbot, window)
+        assert window.result_title.text() == 'Export failed'
+        journal = tmp_path / 'recover-failure.run.incomplete'
+        assert journal.is_dir()
+        assert str(journal) in window.output_result.text()
+        assert 'can be removed' in window.output_result.text()
+        assert window.export_bar.retry.isVisible()
+        before = fixture.history_calls
+        monkeypatch.setattr(ExportWriter, 'finish', finish)
+        qtbot.mouseClick(window.export_bar.retry, Qt.LeftButton)
+        wait_idle(qtbot, window)
+        assert window.result.status == 'COMPLETE'
+        assert window.result.files['metrics.csv']['rows'] == 288
+        assert fixture.history_calls == before
+        assert [p.name for p in tmp_path.glob('*.incomplete')] == ['recover-failure.run.incomplete']
+        assert not window.result.recovery_path
+
+
+
+def test_colliding_export_cannot_resume_or_remove_another_run(qtbot, window, tmp_path, monkeypatch):
+    from copy import deepcopy
+    from ops_metric_harvest.oie_export import ExportWriter
+    from ops_metric_harvest.oie_run import ScaleRun
+    finish = ExportWriter.finish
+    def fail(*args, **kwargs):
+        raise OSError('Output disk unavailable')
+    with serve_fixture() as (url, fixture, _, _):
+        login(qtbot, window, url)
+        select_ledger(qtbot, window)
+        pick_cpu(window)
+        qtbot.mouseClick(window.plan_button, Qt.LeftButton)
+        window.output_edit.setText(str(tmp_path))
+        window.stem_edit.setText('same-name')
+        monkeypatch.setattr(ExportWriter, 'finish', fail)
+        qtbot.mouseClick(window.export_button, Qt.LeftButton)
+        wait_idle(qtbot, window)
+        journal = tmp_path / 'same-name.run.incomplete'
+        original_object = window.selected['identifier']
+        saved_database = (journal / 'run.sqlite').read_bytes()
+        before = fixture.history_calls
+        monkeypatch.setattr(ExportWriter, 'finish', finish)
+        window.back_to_plan()
+        window.selected = deepcopy(window.selected)
+        window.selected['identifier'] = '00000000-0000-4000-8000-999999999999'
+        window.selected['resourceKey']['name'] = 'Different invented object'
+        qtbot.mouseClick(window.export_button, Qt.LeftButton)
+        wait_idle(qtbot, window)
+        assert window.result_title.text() == 'Export failed'
+        assert window.result is None and window.output_result.text() == ''
+        qtbot.mouseClick(window.export_bar.retry, Qt.LeftButton)
+        wait_idle(qtbot, window)
+        assert window.export_stack.currentIndex() == 0
+        assert fixture.history_calls == before
+        assert (journal / 'run.sqlite').read_bytes() == saved_database
+        old = ScaleRun(journal)
+        assert {row['object_id'] for row in old.coverage()} == {original_object}
+        old.close()

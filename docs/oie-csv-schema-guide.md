@@ -218,3 +218,84 @@ pass,object_id,field_type,field_key,outcome,samples,first_timestamp,last_timesta
 
 Note the quoted JSON in `objects.csv`, and that a `property` coverage row leaves the
 metric-only columns empty.
+
+### Bounded runs and resume
+
+The run engine accepts the reviewed objects and explicit full field keys. It does
+not expand scope. Settings bound simultaneous reads (1 to 16), history windows
+(1 second to 7 days), attempts (1 to 10), and backoff (at most 30 seconds).
+Internal windows overlap by one millisecond. Identical edge samples appear once;
+different values at the same timestamp are both retained with `conflict=1`.
+Cadence is computed over unique returned timestamps across all windows. Ties for
+the most common spacing use the smaller interval. Gaps and missing samples never
+become zero values. Requested rollup and interval remain separate from returned
+rollup, interval, and observed cadence.
+
+While running, `<name>.run.incomplete/README.txt` says `NOT FINISHED`. The local
+journal contains the frozen plan, coverage, and closed CSV fragments, without
+session credentials. A 401 stops new requests; already active requests may finish.
+Cancellation also stops new requests and interrupts backoff. An active HTTP read
+can take up to its configured timeout to return. Failed and cancelled pairs keep
+any observations already written. Every requested pair has coverage, including
+pairs never dispatched. Unexpected process or disk failures leave the unfinished
+folder and never publish a complete export.
+
+Resume uses the original server, objects, fields, and explicit time range. It
+fetches only pairs whose latest outcome is `failed`, `denied`, or `cancelled`,
+over their entire original range, with the next `pass` number. Earlier passes
+remain in the new package; the prior partial package remains unchanged. A resumed
+package is named `<name>-pass-N.zip`, with `-PARTIAL` or `-CANCELLED` when applicable.
+If a name is already taken in the output folder, `-recovery-N` is appended.
+A packaging interruption or cancellation can be resumed without fetching completed
+pairs again. Cancellation while saving leaves `NOT FINISHED` recovery files and
+publishes no complete ZIP; the window offers **Resume saving export**.
+Fragment hashes are verified before publication. A cancelled or failed ZIP write
+leaves no partial package behind. Run folders are local recovery material and are
+not part of the shareable package. A COMPLETE export keeps its
+`<name>.run.incomplete` folder until you remove it.
+
+PARTIAL, cancelled, or failed runs keep `<name>.run.incomplete`. The result screen
+and read-me give its location and explain that it can be removed when resume is
+no longer needed. If saving fails, **Retry** resumes the saved run without fetching
+completed pairs again. A new export that collides with another run name returns
+to the plan instead of resuming or removing the older run.
+
+For analysis after resume, first choose the highest pass in `coverage.csv` for
+each `(object_id, field_type, field_key)`, then select that pass's observations.
+Do not concatenate observations from multiple passes as though they were one
+series. Conflicting values within a pass still require review. A completed export
+can contain empty or unsupported pairs and can have retention gaps; completeness
+means every requested read finished, not that every requested sample exists.
+
+The pre-run estimate counts explicit metric instances, property pairs, and bounded
+history requests. Row estimates use the requested rollup interval or observed
+recent cadence. Unknown cadence remains unknown. Duration estimates use measured
+request latency and concurrency; retention changes, throttling, CSV writing, and
+packaging can change actual duration.
+
+Integration: `oie_run.ScaleRun.create(client, plans, settings)` accepts an iterable
+of `engine.ExportPlan` values with common output options and time range. Duplicate
+identical object/field pairs are fetched once; contradictory plans are refused.
+`run.run(client, stop, progress)` returns an `ExportResult`; `run.coverage(latest=True)`
+streams final pair outcomes. Reopen `ScaleRun(path)` after login to resume. Close
+the journal with `run.close()`. The window uses this engine through a single-object
+adapter and exposes concurrency and history-window settings. The runner adds no
+API calls to the frozen list.
+
+Scale acceptance is reproducible with
+`python -m tests.benchmark_oie_run --directory <empty-output-directory>` on Linux.
+It runs 5,000 invented storage objects over 30 days through loopback HTTP, records
+throughput and resident memory every 250 pairs, and checks 43,200,000 observations,
+5,000 returned coverage rows, and bounded memory after warmup.
+
+Measured on December 1, 2026, using the loopback HTTP fixture, four concurrent
+requests, one-day windows, and local Linux output on `/mnt/holding`: 5,000 objects,
+43,200,000 verified metric rows, 5,000 returned coverage rows, 1,259.76 seconds
+including packaging (34,292 samples/second). Peak resident memory was 70.96 MiB;
+resident memory varied by 2.95 MiB after the first 500 objects. There were 150,001
+history requests including one successful retry of the fixture's 429 response.
+Independent ZIP record counting and SHA-256 verification took another 7.09 seconds.
+After the saving-cancellation changes, a full packaging replay reproduced every
+CSV hash in 269.58 seconds at 35.04 MiB peak resident memory.
+This measures the invented fixture and local storage, not a live VCF Operations
+server or its retention limits.
