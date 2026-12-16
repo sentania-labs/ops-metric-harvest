@@ -548,12 +548,25 @@ def _summarize(pairs: List[Tuple[int, float]], fallback: int):
     return stamps, data, fallback, fallback
 
 
-def _series(obj_id: str, key: str, begin: int, end: int):
+def _series(obj_id: str, key: str, begin: int, end: int, unit: str = "MINUTES", quantifier: int = 1):
     """Return ``(timestamps, data, actual_ms, largest_gap_ms, unit, unit_seconds)`` for one object and key."""
     if obj_id in _NO_SAMPLES and key in _NO_SAMPLES[obj_id]:
         return [], [], INTERVAL_MS, INTERVAL_MS, "MINUTES", 60
     if obj_id == "vm-tpl-0001":
         return [], [], INTERVAL_MS, INTERVAL_MS, "MINUTES", 60
+
+    if unit in ("HOURS", "DAYS"):
+        # The request is honoured: regular rolled buckets of the requested unit,
+        # aligned to UTC hour and day boundaries, stamped at bucket end minus
+        # 1 ms. The partial bucket in progress at end comes back stamped past
+        # it, one bucket past the requested end, exactly as the real servers
+        # answer.
+        step_ms = max(1, quantifier) * (3600000 if unit == "HOURS" else 86400000)
+        first = (begin + step_ms) // step_ms
+        ks = range(first, end // step_ms + 2)
+        stamps = [k * step_ms - 1 for k in ks]
+        data = [_value_for(key, k) for k in ks]
+        return stamps, data, step_ms, step_ms, unit, 3600 if unit == "HOURS" else 86400
 
     if key == "disk|requests" and obj_id == "vm-0005":
         # An hourly key beside the 5-minute keys.
@@ -1633,7 +1646,7 @@ class FixtureServer:
                            "property-contents": {"property-content": contents}})
         return {"values": values}
 
-    def _stats_rows(self, ids, keys, begin, end, rollup):
+    def _stats_rows(self, ids, keys, begin, end, rollup, unit="MINUTES", quantifier=1):
         """The real history answer, shared by ``GET /resources/stats`` and the POST query."""
         values = []
         for identifier in ids:
@@ -1642,12 +1655,17 @@ class FixtureServer:
                 continue
             if identifier == "vm-0006":
                 raise FixtureError(500, "Internal Server Error")
+            facts = getattr(self.world, "vm_facts", {}).get(identifier)
+            if facts and facts.get("summary|runtime|powerState") == "Powered Off":
+                # The captured powered-off answer is a 200 with no values at all.
+                continue
             available = _stat_keys_for(self.world, obj)
             stats = []
             for key in keys:
                 if key not in available:
                     continue
-                stamps, data, actual, _gap, unit, unit_seconds = _series(identifier, key, begin, end)
+                stamps, data, actual, _gap, unit, unit_seconds = _series(identifier, key, begin, end,
+                                                                         unit, quantifier)
                 if not stamps:
                     continue
                 # The rolled stats report their cadence as an intervalUnit object: the
@@ -1675,7 +1693,9 @@ class FixtureServer:
             if _object_by_id(self.world, identifier) is None:
                 # GET answers an unknown resource with 404; the POST query ignores it.
                 raise FixtureError(404, identifier)
-        return self._stats_rows(ids, keys, begin, end, str(query.get("rollUpType", "NONE")))
+        return self._stats_rows(ids, keys, begin, end, str(query.get("rollUpType", "NONE")),
+                                str(query.get("intervalType", "MINUTES") or "MINUTES"),
+                                int(query.get("intervalQuantifier", 1) or 1))
 
     def _stats_query(self, query, body) -> Any:
         self.history_calls += 1
@@ -1685,7 +1705,9 @@ class FixtureServer:
         end = int(body.get("end", EPOCH_MS) or EPOCH_MS)
         begin = int(body.get("begin", end - 86400000) or end - 86400000)
         return self._stats_rows(body.get("resourceId") or [], body.get("statKey") or [],
-                                begin, end, body.get("rollUpType", "NONE"))
+                                begin, end, body.get("rollUpType", "NONE"),
+                                str(body.get("intervalType", "MINUTES") or "MINUTES"),
+                                int(body.get("intervalQuantifier", 1) or 1))
 
     def _walk(self, root: str, upward: bool, depth: int) -> List[Dict[str, Any]]:
         rows: List[Dict[str, Any]] = []

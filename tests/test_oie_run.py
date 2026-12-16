@@ -371,15 +371,15 @@ def test_real_fixture_boundary_conflict_and_retention_gaps(tmp_path):
         run.close()
         identifier = fixture._public_ids['vm-0003']
         obj = Inventory(session.client).search(identifier)[0]
-        p = replace(p, obj=obj, stem='gap', begin=EPOCH_MS-30*86400000, rollup='AVG', interval=3600)
+        p = replace(p, obj=obj, stem='gap', begin=EPOCH_MS-30*86400000, rollup='AVG', interval=300)
         run = ScaleRun.create(session.client, [p], RunSettings(1, 86400, 3, 0))
         result = run.run(session.client)
         coverage = rows(result, 'coverage.csv')[0]
-        assert coverage['requested_interval_seconds'] == '3600'
+        # A MINUTES request keeps the collected 5-minute series, holes aside;
+        # the rolled rows carry the response's own cadence, never blank.
+        assert coverage['requested_interval_seconds'] == '300'
         assert coverage['actual_interval_seconds'] == '300'
         assert int(coverage['largest_gap_seconds']) > 3600
-        # The rolled rows carry the response's own cadence, never blank: this
-        # object collects 5-minute samples throughout, holes aside.
         assert {r['interval_seconds'] for r in rows(result, 'metrics.csv')} == {'300'}
         run.close()
         session.logout()

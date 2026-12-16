@@ -740,7 +740,7 @@ def _history_range(server, resource, keys, unit, quantifier, begin, end, rollup=
     return {stat["statKey"]["key"]: stat for stat in payload["values"][0]["stat-list"]["stat"]}
 
 
-@pytest.mark.parametrize("unit, quantifier", [("MINUTES", 5), ("MINUTES", 1), ("HOURS", 1), ("DAYS", 1)])
+@pytest.mark.parametrize("unit, quantifier", [("MINUTES", 5), ("MINUTES", 1)])
 def test_the_interval_unit_reports_the_collected_cadence_in_its_own_unit(server, unit, quantifier):
     stats = _history(server, "vm-0002", ["cpu|usage_average"], unit, quantifier)
     stat = stats["cpu|usage_average"]
@@ -752,6 +752,45 @@ def test_the_interval_unit_reports_the_collected_cadence_in_its_own_unit(server,
         interval["quantifier"] * unit_seconds * 1000}
     assert interval == {"intervalType": "MINUTES", "quantifier": 5}
     assert stat["rollUpType"] == "AVG"
+
+
+@pytest.mark.parametrize("unit, quantifier, step_ms, stamp_mod",
+                         [("HOURS", 1, 3600000, 3599999), ("DAYS", 1, 86400000, 86399999)])
+def test_an_hourly_or_daily_request_returns_buckets_in_its_own_unit(server, unit, quantifier, step_ms, stamp_mod):
+    stats = _history(server, "vm-0002", ["cpu|usage_average"], unit, quantifier)
+    stat = stats["cpu|usage_average"]
+    stamps = stat["timestamps"]
+    # The fake honours the request: hourly buckets stamped hh:59:59.999 or
+    # daily buckets stamped 23:59:59.999 UTC, and the metadata says so.
+    assert stat["intervalUnit"] == {"intervalType": unit, "quantifier": quantifier}
+    assert {stamp % step_ms for stamp in stamps} == {stamp_mod}
+    assert {stamps[i + 1] - stamps[i] for i in range(len(stamps) - 1)} == {step_ms}
+
+
+def test_hourly_and_daily_requests_return_one_bucket_past_the_end(server):
+    for unit, step_ms in (("HOURS", 3600000), ("DAYS", 86400000)):
+        aligned = fx.EPOCH_MS - fx.EPOCH_MS % step_ms  # a bucket boundary of the unit
+        stats = _history_range(server, "vm-0002", ["cpu|usage_average"], unit, 1,
+                               aligned - 7 * 86400000, aligned)
+        stamps = stats["cpu|usage_average"]["timestamps"]
+        # The partial bucket in progress at end comes back stamped past it, as
+        # the real servers answer: the next hh:59:59.999, or the next day's
+        # 23:59:59.999.
+        assert stamps[-1] == aligned + step_ms - 1
+        assert all(stamps[i + 1] - stamps[i] == step_ms for i in range(len(stamps) - 1))
+
+
+def test_a_powered_off_vm_answers_history_with_no_values():
+    server = fx.make_server("clustered", uuid_ids=False)
+    body = {"resourceId": ["vm-3002"], "statKey": ["cpu|usage_average"],
+            "begin": fx.EPOCH_MS - 86400000, "end": fx.EPOCH_MS,
+            "intervalType": "MINUTES", "intervalQuantifier": 5, "rollUpType": "AVG"}
+    # vm-3002 reports Powered Off; the captured powered-off case is 200 with
+    # an empty values array, on both routes.
+    assert server.handle("POST", "/resources/stats/query", None, body)["values"] == []
+    assert server.handle("GET", "/resources/stats",
+                         {"resourceId": "vm-3002", "statKey": "cpu|usage_average",
+                          "begin": str(fx.EPOCH_MS - 86400000), "end": str(fx.EPOCH_MS)})["values"] == []
 
 
 def test_an_hourly_key_beside_5_minute_keys_is_labelled_hourly(server):
