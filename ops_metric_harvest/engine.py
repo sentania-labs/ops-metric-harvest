@@ -40,24 +40,32 @@ def split_key(key):
 def decode_stat_keys(answer):
     """The stat keys one object lists, from the real ``{"stat-key": [{"key"}]}`` wrapper.
 
-    Instanced keys come back in full, colon and spaces included. A flat list of key
-    strings is also accepted, the shape existing fixtures and stubs answer with. A
-    malformed answer raises ``ValueError``: failed discovery, never "unsupported".
+    Instanced keys come back in full, colon and spaces included. The older shapes
+    are also accepted: a flat list of key strings, and the older map whose keys
+    are the stat keys. A malformed answer raises ``ValueError``: failed
+    discovery, never "unsupported".
     """
     if isinstance(answer, list):
         if not all(isinstance(key, str) for key in answer):
             raise ValueError('A flat statkeys list carries an entry that is not a key string')
         return list(answer)
-    entries = answer.get('stat-key') if isinstance(answer, dict) else None
-    if not isinstance(entries, list):
-        raise ValueError('Statkeys answer is not a {"stat-key": [...]} wrapper')
-    keys = []
-    for entry in entries:
-        key = entry.get('key') if isinstance(entry, dict) else None
-        if not isinstance(key, str):
-            raise ValueError('A statkeys entry carries no key')
-        keys.append(key)
-    return keys
+    if isinstance(answer, dict):
+        if 'stat-key' in answer:
+            entries = answer['stat-key']
+            if not isinstance(entries, list):
+                raise ValueError('The "stat-key" wrapper does not hold a list')
+            keys = []
+            for entry in entries:
+                key = entry.get('key') if isinstance(entry, dict) else None
+                if not isinstance(key, str):
+                    raise ValueError('A statkeys entry carries no key')
+                keys.append(key)
+            return keys
+        # The older map shape: each stat key maps to a list of key entries.
+        if all(isinstance(entries, list) for entries in answer.values()):
+            return list(answer)
+        raise ValueError('Statkeys answer is not a {"stat-key": [...]} wrapper or a key map')
+    raise ValueError('Statkeys answer is not a {"stat-key": [...]} wrapper')
 
 
 def _reporter(obj):

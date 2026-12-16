@@ -272,6 +272,23 @@ def test_a_statkeys_list_with_entries_that_are_not_key_objects_fails(tmp_path):
         session.logout()
 
 
+def test_discovery_still_reads_the_old_statkeys_map_shape(tmp_path):
+    with serve_fixture() as (url, fixture, calls, control):
+        session = Session(url, retries=1)
+        session.login('invented-operator', 'invented-password', 'Local Users')
+        control['shapes'] = {'statkeys'}
+        inv = Inventory(session.client)
+        obj = next(o for o in inv.search('web-04') if o['resourceKey']['resourceKindKey'] == 'VirtualMachine')
+        p = replace(plan(tmp_path), obj=obj, begin=EPOCH_MS - 86400000, end=EPOCH_MS,
+                    metrics=({'keys': ['cpu|usage_average'], 'unit': '%'},))
+        run = ScaleRun.create(session.client, [p], RunSettings(1, 86400, 3, 0))
+        result = run.run(session.client)
+        assert result.status == 'COMPLETE'
+        assert [row['outcome'] for row in run.coverage(latest=True)] == ['returned']
+        run.close()
+        session.logout()
+
+
 def test_interrupt_keeps_every_pair_in_journal_then_resumes(tmp_path):
     client = Reads()
     run = ScaleRun.create(client, [plan(tmp_path, n) for n in (1, 2)], RunSettings(1, 2))

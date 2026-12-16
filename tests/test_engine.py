@@ -266,6 +266,21 @@ def test_rolled_metrics_carry_the_interval_from_the_response(connected, tmp_path
     assert metrics and {r['interval_seconds'] for r in metrics} == {'300'}
 
 
+def test_the_old_statkeys_map_shape_still_decodes(connected):
+    session, _, _, control = connected
+    control['shapes'] = {'statkeys'}
+    inv = Inventory(session.client)
+    obj = next(o for o in inv.search('web-01') if o['resourceKey']['resourceKindKey'] == 'VirtualMachine')
+    metrics, props, error = inv.fields(obj)
+    assert error is None
+    by_key = {m['key']: m for m in metrics}
+    assert 'cpu|usage_average' in by_key
+    full = 'virtualDisk:Aggregate of all instances|commandsAveraged_average'
+    group = by_key['virtualDisk:*|commandsAveraged_average']
+    assert group['keys'] == [full] and group['instances'] == ['Aggregate of all instances']
+    control['shapes'] = set()
+
+
 def test_samples_deduplicate_trim_and_keep_conflicts():
     stats = [{'timestamps': [0, 1, 1, 2, 3], 'data': [9, 10, 10, 12, 13]},
              {'timestamps': [1, 2], 'data': [11, 12]}]
