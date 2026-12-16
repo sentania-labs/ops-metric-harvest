@@ -2386,27 +2386,40 @@ def test_a_wildcard_answer_naming_another_object_fails_the_unit(tmp_path):
     assert sidecar["rows"] == 1
 
 
-@pytest.mark.parametrize("key", [":*|x", "g:*|", "g:*|a:*|b"])
+@pytest.mark.parametrize("key", [":*|x", "g:*|", "g:*|a:*|b",
+                                 # A star is legal ONLY as the whole instance.
+                                 "group:*", "*|leaf", "group:*:*|leaf",
+                                 "group:x*|leaf", "group:*|le*"])
 def test_build_plan_refuses_a_malformed_wildcard_key(key):
     """Finding 4: a wildcard key is valid only as group:*|leaf - exactly one
-    ":*|", a non-empty group and a non-empty leaf. build_plan raises
-    ValueError naming the key otherwise."""
+    ":*|", a non-empty group and a non-empty leaf. Follow-up: a star in ANY
+    other position is refused too. build_plan raises ValueError naming the
+    key otherwise."""
     with pytest.raises(ValueError) as caught:
         build_plan(_objects("a"), {"VirtualMachine": ["cpu|usage_average"]}, EPOCH_MS, days=1,
                    property_fields={"VirtualMachine": [key]})
     assert key in str(caught.value)
 
 
+@pytest.mark.parametrize("key", ["group:x|leaf", "sys|uptime", "g::|x", "a|b|c"])
+def test_a_key_with_no_star_is_untouched(key):
+    """The follow-up changes nothing for keys with no star: they pass."""
+    from ops_metric_harvest.oie_batch import check_wildcard_key
+    check_wildcard_key(key)
+
+
+@pytest.mark.parametrize("key", [":*|x", "group:*", "*|leaf", "group:*:*|leaf",
+                                 "group:x*|leaf", "group:*|le*"])
 def test_run_reports_a_malformed_wildcard_key_before_any_request(clustered, tmp_path, capsys,
-                                                                 monkeypatch):
-    """Finding 4: run reports the malformed wildcard as a one-line usage
-    error before any request goes out and before the folder exists."""
+                                                                 monkeypatch, key):
+    """Finding 4 + follow-up: run reports the malformed wildcard as a one-line
+    usage error before any request goes out and before the folder exists."""
     from ops_metric_harvest import cli
     url, fixture, calls, control = clustered
     monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
     props = os.path.join(str(tmp_path), 'properties.csv')
     with open(props, 'w', encoding='utf-8') as handle:
-        handle.write('ResourceKind,propertyKeys\nVirtualMachine,:*|x\n')
+        handle.write('ResourceKind,propertyKeys\nVirtualMachine,' + key + '\n')
     mark = len(calls)
     out = tmp_path / 'harvest'
     code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
@@ -2416,6 +2429,6 @@ def test_run_reports_a_malformed_wildcard_key_before_any_request(clustered, tmp_
     captured = capsys.readouterr()
     assert code == 1
     assert captured.err.strip() and '\n' not in captured.err.strip()
-    assert ':*|x' in captured.err
+    assert key in captured.err
     assert len(calls) == mark
     assert not out.exists()

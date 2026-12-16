@@ -36,16 +36,18 @@ WILDCARD_MARK = ":*|"
 
 
 def check_wildcard_key(key: Any) -> None:
-    """A key with ":*|" is valid only as ``group:*|leaf``: exactly one
-    ":*|", a non-empty group and a non-empty leaf. Anything else raises
-    ValueError naming the key. Keys without the marker pass untouched."""
+    """A star in a property key is legal ONLY as the whole instance in
+    ``group:*|leaf``: exactly one ":*|", a star-free non-empty group and a
+    star-free non-empty leaf. Any other key holding a star raises ValueError
+    naming the key. Keys with no star pass untouched."""
     text = str(key)
-    if WILDCARD_MARK not in text:
+    if "*" not in text:
         return
     parts = text.split(WILDCARD_MARK)
-    if len(parts) != 2 or not parts[0] or not parts[1]:
-        raise ValueError(f'property key {text!r}: a wildcard key must be group:*|leaf '
-                         'with a non-empty group, a non-empty leaf and exactly one ":*|"')
+    if len(parts) == 2 and parts[0] and parts[1] and text.count("*") == 1:
+        return
+    raise ValueError(f'property key {text!r}: a star is legal only as the whole instance in '
+                     'group:*|leaf - a non-empty group, ":*|" and a non-empty leaf')
 
 
 def load_metric_fields(path: str, keys_header: str = 'statKeys') -> Dict[str, List[str]]:
