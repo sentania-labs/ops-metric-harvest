@@ -1048,6 +1048,22 @@ def test_properties_for_one_object_arrive_in_the_envelope(server):
     assert by_key["summary|nics"] == ""
 
 
+def test_the_default_host_and_datastore_carry_string_and_numeric_properties(server):
+    for identifier in ("host-0001", "ds-0001"):
+        envelope = server.handle("GET", f"/resources/{identifier}/properties")
+        # Both captures hold both sample shapes on each kind, and the GET
+        # envelope's values are strings throughout.
+        assert all(isinstance(row["value"], str) for row in envelope["property"]), identifier
+        names = [row["name"] for row in envelope["property"]]
+        payload = server.handle(
+            "POST", "/resources/properties/latest/query", None,
+            {"resourceIds": [identifier], "propertyKeys": names},
+        )
+        content = payload["values"][0]["property-contents"]["property-content"]
+        assert any("values" in entry for entry in content), identifier
+        assert any("data" in entry for entry in content), identifier
+
+
 def test_properties_query_answers_strings_and_numbers_the_real_way(server):
     payload = server.handle(
         "POST",

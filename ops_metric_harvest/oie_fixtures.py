@@ -423,9 +423,11 @@ _PROPERTIES: Dict[str, List[Dict[str, Any]]] = {
     "VMWARE/HostSystem": [
         {"key": "sys|shortVersion", "name": "Build", "dataType": "STRING", "property": True},
         {"key": "summary|hostname", "name": "Hostname", "dataType": "STRING", "property": True},
+        {"key": "summary|numCpuCore", "name": "CPU cores", "dataType": "NUMBER", "property": True},
     ],
     "VMWARE/Datastore": [
         {"key": "summary|maxCapacity", "name": "Max Capacity", "dataType": "NUMBER", "property": True},
+        {"key": "summary|protocol", "name": "Protocol", "dataType": "STRING", "property": True},
     ],
     "VMWARE/ClusterComputeResource": [
         {"key": "summary|haEnabled", "name": "HA enabled", "dataType": "STRING", "property": True},
@@ -606,8 +608,12 @@ def _property_value(obj: Dict[str, Any], key: str) -> Tuple[Any, str]:
         return "", "empty"
     if key == "sys|shortVersion":
         return "9.1.0", "text"
+    if key == "summary|numCpuCore":
+        return 16, "number"
     if key == "summary|maxCapacity":
         return 1099511627776, "number"
+    if key == "summary|protocol":
+        return "NFS", "text"
     if key == "summary|haEnabled":
         return None, "null"
     if key == "config|name":
@@ -1469,11 +1475,13 @@ class FixtureServer:
         rows = []
         for entry in _PROPERTIES.get(f"{obj['adapterKindKey']}/{obj['resourceKindKey']}", []):
             value, _kind = _property_value(obj, entry["key"])
-            rows.append({"name": entry["key"], "value": "" if value is None else value})
+            # The real GET envelope carries every value as a string; the
+            # numeric kind travels in the latest-property query's "data".
+            rows.append({"name": entry["key"], "value": "" if value is None else str(value)})
         for key in _VM_INVENTORY_KEYS:
             found = _inventory_property(self.world, obj, key)
             if found is not None:
-                rows.append({"name": key, "value": "" if found[0] is None else found[0]})
+                rows.append({"name": key, "value": "" if found[0] is None else str(found[0])})
         return {"property": rows, "resourceId": obj["identifier"]}
 
     def _paged(self, rows: List[Any], query) -> Dict[str, Any]:

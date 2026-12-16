@@ -316,6 +316,29 @@ def test_a_get_properties_reply_without_the_envelope_fails_field_load(connected)
     control['override'] = None
 
 
+def test_a_mixed_host_answer_writes_a_string_row_and_a_number_row(connected, tmp_path):
+    session, _, _, _ = connected
+    inv = Inventory(session.client)
+    obj = next(o for o in inv.search('esx-harbor') if o['resourceKey']['resourceKindKey'] == 'HostSystem')
+    _metrics, props, error = inv.fields(obj)
+    assert error is None
+    by_key = {p['key']: p for p in props}
+    assert 'sys|shortVersion' in by_key and 'summary|numCpuCore' in by_key
+    plan = ExportPlan(obj, (), (by_key['sys|shortVersion'], by_key['summary|numCpuCore']),
+                      EPOCH_MS - 86400000, EPOCH_MS, 'NONE', None, str(tmp_path), 'host')
+    result, _detail = export_object(session.client, plan)
+    rows = read_zip(result)
+    by = {r['property_key']: r for r in rows['properties.csv']}
+    assert by['sys|shortVersion']['value'] == '9.1.0'
+    assert by['sys|shortVersion']['value_kind'] == 'text'
+    assert by['summary|numCpuCore']['value'] == '16.0'
+    assert by['summary|numCpuCore']['value_kind'] == 'number'
+    # Each row carries its own timestamp, and both pairs return.
+    assert all(r['source_timestamp'] for r in rows['properties.csv'])
+    assert {r['field_key']: r['outcome'] for r in rows['coverage.csv']} == {
+        'sys|shortVersion': 'returned', 'summary|numCpuCore': 'returned'}
+
+
 def test_samples_deduplicate_trim_and_keep_conflicts():
     stats = [{'timestamps': [0, 1, 1, 2, 3], 'data': [9, 10, 10, 12, 13]},
              {'timestamps': [1, 2], 'data': [11, 12]}]
