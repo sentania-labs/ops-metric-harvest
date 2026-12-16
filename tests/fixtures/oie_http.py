@@ -148,7 +148,7 @@ def serve_fixture(size='small', delay=0, ssl_context=None):
     fixture = make_server(size)
     calls = []
     control = {'delay': delay, 'failure': None, 'shapes': set(), 'override': None,
-               'stall': None}
+               'stall': None, 'bodies': None}
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -164,8 +164,11 @@ def serve_fixture(size='small', delay=0, ssl_context=None):
             path = url.path.removeprefix('/suite-api/api')
             query = {key: values if len(values) > 1 else values[0] for key, values in parse_qs(url.query).items()}
             body = json.loads(self.rfile.read(int(self.headers.get('Content-Length', 0))) or '{}')
-            # Record methods and paths only: never credentials or tokens.
+            # Record methods and paths only: never credentials or tokens. The opt-in
+            # 'bodies' list copies stats-query bodies, which carry no credentials.
             calls.append((self.command, path))
+            if control['bodies'] is not None and path == '/resources/stats/query':
+                control['bodies'].append(dict(body))
             delay = control['delay']
             time.sleep(delay(self.command, path, body) if callable(delay) else delay)
             stall = control['stall']

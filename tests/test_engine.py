@@ -219,6 +219,38 @@ def test_stat_interval_seconds_reads_the_nested_interval_unit():
     assert stat_interval_seconds({'rollUpType': 'NONE'}) is None
 
 
+def test_a_requested_cadence_goes_out_in_the_real_interval_vocabulary():
+    from ops_metric_harvest.engine import request_interval
+    assert request_interval(300) == ('MINUTES', 5)
+    assert request_interval(60) == ('MINUTES', 1)
+    assert request_interval(3600) == ('HOURS', 1)
+    assert request_interval(86400) == ('DAYS', 1)
+    assert request_interval(45) == ('SECONDS', 45)
+
+
+@pytest.mark.parametrize('interval, unit, quantifier', [(300, 'MINUTES', 5), (3600, 'HOURS', 1),
+                                                        (86400, 'DAYS', 1)])
+def test_the_rolled_request_sends_the_real_interval_fields_and_the_exact_key(connected, tmp_path,
+                                                                             interval, unit, quantifier):
+    session, _, _, control = connected
+    bodies = []
+    control['bodies'] = bodies
+    inv = Inventory(session.client)
+    obj = next(o for o in inv.search('web-01') if o['resourceKey']['resourceKindKey'] == 'VirtualMachine')
+    key = 'virtualDisk:Aggregate of all instances|commandsAveraged_average'
+    plan = ExportPlan(obj, ({'key': key, 'name': 'Virtual Disk Commands Averaged', 'unit': 'number/sec',
+                             'keys': [key], 'instances': ['Aggregate of all instances'], 'latest': {}},),
+                      (), EPOCH_MS - 86400000, EPOCH_MS, 'AVG', interval, str(tmp_path), 'interval')
+    result, _detail = export_object(session.client, plan)
+    assert result.status == 'COMPLETE'
+    # The request carries the cadence as intervalType/intervalQuantifier in the
+    # real vocabulary, and the stat key exactly as given, colon and spaces intact.
+    assert bodies
+    for body in bodies:
+        assert body['intervalType'] == unit and body['intervalQuantifier'] == quantifier
+        assert body['statKey'] == [key]
+
+
 def test_rolled_metrics_carry_the_interval_from_the_response(connected, tmp_path):
     session, _, _, _ = connected
     inv = Inventory(session.client)

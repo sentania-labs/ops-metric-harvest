@@ -288,11 +288,26 @@ class Inventory:
         return stats
 
 
+def request_interval(seconds):
+    """The ``(intervalType, quantifier)`` pair the real API asks a cadence in.
+
+    300 seconds goes out as ``MINUTES``/5, 3600 as ``HOURS``/1, 86400 as
+    ``DAYS``/1 - the largest unit that divides it exactly, ``SECONDS`` as the
+    remainder.
+    """
+    seconds = int(seconds)
+    for unit, unit_seconds in (('DAYS', 86400), ('HOURS', 3600), ('MINUTES', 60), ('SECONDS', 1)):
+        if seconds % unit_seconds == 0:
+            return unit, seconds // unit_seconds
+    return 'SECONDS', seconds
+
+
 def history(client, obj, key, begin, end, rollup, interval):
     body = {'resourceId': [obj['identifier']], 'statKey': [key], 'begin': begin, 'end': end,
             'rollUpType': rollup}
     if rollup != 'NONE':
-        body.update(intervalType='SECONDS', intervalQuantifier=interval)
+        unit, quantifier = request_interval(interval)
+        body.update(intervalType=unit, intervalQuantifier=quantifier)
     data = client._request('POST', '/resources/stats/query', body=body)
     stats = []
     for row in data.get('values', []):
