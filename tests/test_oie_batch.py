@@ -1288,3 +1288,26 @@ def test_run_never_writes_reflected_credentials_into_the_statkeys_cache(clustere
     for path in cache.iterdir():
         text = path.read_text(encoding='utf-8')
         assert PASSWORD not in text and FIXTURE_TOKEN not in text, path.name
+
+
+def test_a_rejected_stat_key_fails_before_sign_in(clustered, tmp_path, capsys, monkeypatch):
+    """Fix 4: every key in the --metrics file is checked with
+    format_row('coverage.csv', ...) before sign-in. A rejected key - a formula
+    character leading it - is a one-line error, exit 1, nothing fetched, no
+    folder created."""
+    from ops_metric_harvest import cli
+    url, fixture, calls, control = clustered
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    path = os.path.join(str(tmp_path), 'metrics.csv')
+    with open(path, 'w', encoding='utf-8') as handle:
+        handle.write('ResourceKind,statKeys\nVirtualMachine,=invented-formula\n')
+    mark = len(calls)
+    out = tmp_path / 'harvest'
+    code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
+                     'OMH_TEST_PASSWORD', '--out', str(out), '--metrics', path,
+                     '--cluster', 'vc-harbor-01/Quay-A', '--days', '1', '--name', 'harvest'])
+    captured = capsys.readouterr()
+    assert code == 1
+    assert captured.err.strip() and '\n' not in captured.err.strip()
+    assert len(calls) == mark  # refused before any request went out
+    assert not out.exists()  # no folder created

@@ -223,6 +223,20 @@ def _run(args):
     except (OSError, ValueError) as exc:
         print(str(exc).splitlines()[0], file=sys.stderr)
         return 1
+    # Finding 4: every key is checked against the coverage contract before
+    # sign-in, so a formula-leading key never reaches a written coverage.csv.
+    from ops_metric_harvest.oie_csv import format_row
+    for kind in sorted(fields):
+        for key in fields[kind]:
+            try:
+                format_row('coverage.csv', {"pass": 1,
+                                            "object_id": "00000000-0000-4000-8000-000000000000",
+                                            "field_type": "metric", "field_key": key,
+                                            "outcome": "empty"})
+            except (ValueError, TypeError) as exc:
+                print(f'The metrics file holds an invalid stat key for {kind}: {exc}',
+                      file=sys.stderr)
+                return 1
     for name in (f'{stem}.zip', f'{stem}-PARTIAL.zip', f'{stem}-CANCELLED.zip'):
         if os.path.exists(os.path.join(out, name)):
             print(f'{out}/{name} already exists; the run would overwrite it.', file=sys.stderr)
