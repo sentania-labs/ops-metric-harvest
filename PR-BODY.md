@@ -61,3 +61,44 @@ property names another, templates naming hosts outside the estate or in another
 case, and a powered-off VM.
 
 ## Review record
+
+Reviewer: Codex gpt-6.2-sol, high effort, reviewed `40a43a6`. All eleven rules
+held; fourteen findings in `REVIEW.md`. Builder: Qwen4-35B on Spark via opencode.
+
+Findings 1-11 were fixed, one commit each, failing test first:
+
+1. `f1e05ff` - a sign-in error never prints the response body. The token
+   request's error carries no body, and the CLI reports a rejected sign-in as
+   the HTTP status plus "sign-in failed".
+2. `8a877af` - plain HTTP is refused unless the host is loopback, before any
+   request is sent; the GUI's rule, reused by both commands.
+3. `19f7605` - fallback template candidates match on the vCenter's identity
+   (`VMEntityVCID`), not the adapter display name.
+4. `283c6a0` - the output folder's old scope files are removed before the walk
+   and every failure writes a `provenance.json` saying FAILED, so an old
+   COMPLETE record can never survive a failed rerun.
+5. `ace70d1` - a bulk relationships response without a `resourcesRelations`
+   list is an error, not an empty result that would silently erase the walk.
+6. `7ca0907` - a 401 on a cluster query is handled like the 403: the cluster
+   is named on stderr, the record says PARTIAL, the exit is non-zero.
+7. `c807fbd` - the crosswalk row uses the observed host if ANY selected scope
+   observed one, wherever in the scopes it was seen. The rule 7 test was also
+   strengthened per the review table: the fixture fault now hits the direct
+   CHILD query alone.
+8. `7eb40f6` - a PARTIAL scope prints exactly one stderr line per failed
+   cluster (details stay in the record), and a timeout reading an error body
+   ends as a one-line timeout error, never a traceback.
+9. `b62e8ec` - a null property sample leaves the key null in both property
+   envelopes instead of crashing the parser.
+10. `8af08e2` - the listing CSV goes through the shared text guard, so a
+    formula-like cluster name is written inert.
+11. `5a0d5bf` - `inferred_hosts` in provenance is deduplicated: a template
+    inferred under two clusters is recorded once.
+
+Findings 12 and 13 are accepted as is: the selector array keeps argument order
+in provenance on purpose, and the README test covers the two new commands.
+Finding 14 is not a defect: the commit author identity matches the rest of the
+public history.
+
+Fix round: 482 passed, 0 failed (`make check`); 35 headless tests in
+`tests/test_oie_headless.py`.
