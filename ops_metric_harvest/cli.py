@@ -202,8 +202,9 @@ def _run(args):
     from typing import List
     from ops_metric_harvest.client import OpsClientError
     from ops_metric_harvest.oie_batch import (build_coverage, build_plan,
-                                              discover_stat_keys, load_metric_fields,
-                                              run_metric_units, run_property_units)
+                                              check_wildcard_key, discover_stat_keys,
+                                              load_metric_fields, run_metric_units,
+                                              run_property_units)
     from ops_metric_harvest.oie_csv import TableWriter
     from ops_metric_harvest.oie_headless import (ClusterSelectorError, choose_clusters,
                                                  cluster_inventory, resolve_from,
@@ -249,6 +250,7 @@ def _run(args):
         for kind in sorted(property_fields):
             for key in property_fields[kind]:
                 try:
+                    check_wildcard_key(key)  # a malformed wildcard is a usage error, by name
                     format_row('coverage.csv', {"pass": 1,
                                                 "object_id": "00000000-0000-4000-8000-000000000000",
                                                 "field_type": "property", "field_key": key,

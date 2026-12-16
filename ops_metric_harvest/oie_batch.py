@@ -35,6 +35,19 @@ PROP_CAP = 100
 WILDCARD_MARK = ":*|"
 
 
+def check_wildcard_key(key: Any) -> None:
+    """A key with ":*|" is valid only as ``group:*|leaf``: exactly one
+    ":*|", a non-empty group and a non-empty leaf. Anything else raises
+    ValueError naming the key. Keys without the marker pass untouched."""
+    text = str(key)
+    if WILDCARD_MARK not in text:
+        return
+    parts = text.split(WILDCARD_MARK)
+    if len(parts) != 2 or not parts[0] or not parts[1]:
+        raise ValueError(f'property key {text!r}: a wildcard key must be group:*|leaf '
+                         'with a non-empty group, a non-empty leaf and exactly one ":*|"')
+
+
 def load_metric_fields(path: str, keys_header: str = 'statKeys') -> Dict[str, List[str]]:
     """``{kind: [keys]}`` from a CSV headed ``ResourceKind,<keys_header>``.
 
@@ -127,6 +140,8 @@ def build_plan(objects: List[Dict[str, Any]], fields: Dict[str, List[str]], now_
     prop_units: List[Dict[str, Any]] = []
     for kind in sorted(property_fields or {}):
         keys = _unique_keys(property_fields[kind] or [])
+        for key in keys:
+            check_wildcard_key(key)  # a malformed wildcard fails the plan by name
         ids = sorted(set(by_kind.get(kind) or []))
         if not keys or not ids:
             continue

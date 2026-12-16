@@ -2357,3 +2357,38 @@ def test_a_wildcard_answer_naming_another_object_fails_the_unit(tmp_path):
     unit_one = dict(unit, objects=[VM_A])
     sidecar = fetch_property_unit(client, unit_one, str(directory), EPOCH_MS)
     assert sidecar["rows"] == 1
+
+
+@pytest.mark.parametrize("key", [":*|x", "g:*|", "g:*|a:*|b"])
+def test_build_plan_refuses_a_malformed_wildcard_key(key):
+    """Finding 4: a wildcard key is valid only as group:*|leaf - exactly one
+    ":*|", a non-empty group and a non-empty leaf. build_plan raises
+    ValueError naming the key otherwise."""
+    with pytest.raises(ValueError) as caught:
+        build_plan(_objects("a"), {"VirtualMachine": ["cpu|usage_average"]}, EPOCH_MS, days=1,
+                   property_fields={"VirtualMachine": [key]})
+    assert key in str(caught.value)
+
+
+def test_run_reports_a_malformed_wildcard_key_before_any_request(clustered, tmp_path, capsys,
+                                                                 monkeypatch):
+    """Finding 4: run reports the malformed wildcard as a one-line usage
+    error before any request goes out and before the folder exists."""
+    from ops_metric_harvest import cli
+    url, fixture, calls, control = clustered
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    props = os.path.join(str(tmp_path), 'properties.csv')
+    with open(props, 'w', encoding='utf-8') as handle:
+        handle.write('ResourceKind,propertyKeys\nVirtualMachine,:*|x\n')
+    mark = len(calls)
+    out = tmp_path / 'harvest'
+    code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
+                     'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
+                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     '--days', '1', '--name', 'harvest', '--properties', props])
+    captured = capsys.readouterr()
+    assert code == 1
+    assert captured.err.strip() and '\n' not in captured.err.strip()
+    assert ':*|x' in captured.err
+    assert len(calls) == mark
+    assert not out.exists()
