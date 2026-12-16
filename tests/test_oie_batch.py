@@ -1837,6 +1837,68 @@ def test_an_expiry_with_a_refused_sign_in_packages_a_partial(clustered, tmp_path
     assert any('packaged:' in line and 'PARTIAL' in line for line in lines)
 
 
+def test_an_expiry_during_the_property_phase_recovers(clustered, tmp_path, capsys,
+                                                      monkeypatch):
+    """Rule 11c: the token dies on a property unit's first request; the run
+    signs in once, replays that unit, and finishes COMPLETE."""
+    import zipfile
+    from ops_metric_harvest import cli
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    prop_queries = []
+
+    def expire_on_the_first_asked_property_query(method, path, body):
+        # The walk asks latest-properties too; only the file's own key marks
+        # the property phase's units.
+        if path == '/resources/properties/latest/query' \
+                and 'summary|hostname' in (body.get('propertyKeys') or []):
+            prop_queries.append(body)
+            if len(prop_queries) == 1:
+                control['expire_after'] = 0
+        return 0
+
+    control['delay'] = expire_on_the_first_asked_property_query
+    out = tmp_path / 'harvest'
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    props = os.path.join(str(tmp_path), 'properties.csv')
+    with open(props, 'w', encoding='utf-8') as handle:
+        handle.write('ResourceKind,propertyKeys\nVirtualMachine,summary|hostname\n')
+    mark = len(calls)
+    try:
+        code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
+                         'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
+                         _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                         '--days', '1', '--name', 'harvest', '--properties', props])
+    finally:
+        control['delay'] = 0
+        control['expire_after'] = None
+        control['expire_served'] = 0
+        control['expire_done'] = False
+    captured = capsys.readouterr()
+    assert code == 0, captured.out + captured.err
+    lines = [line for line in captured.out.splitlines() if line.strip()]
+    assert lines.count('Session expired; signed in again.') == 1
+    assert lines[-1] == f'packaged: {out / "harvest.zip"} (COMPLETE)'
+    # The property unit was asked twice - the expired request and its replay -
+    # and holds its file pair exactly once.
+    assert len(prop_queries) == 2
+    run_dir = out / 'harvest.run'
+    unit_files = [name for name in os.listdir(run_dir / 'units') if name.startswith('props-')]
+    assert sorted(unit_files) == ['props-VirtualMachine-001.csv', 'props-VirtualMachine-001.json']
+    # No coverage row says the session expired; both sign-ins are recorded.
+    with open(run_dir / 'coverage.csv', newline='', encoding='utf-8') as handle:
+        coverage = list(csv.DictReader(handle))
+    prop_rows = [row for row in coverage if row['field_type'] == 'property']
+    assert prop_rows
+    assert not any(row['detail'] == 'session expired' for row in coverage)
+    assert sum(1 for _method, path in calls[mark:]
+               if path == '/auth/token/acquire') == 2
+    with zipfile.ZipFile(out / 'harvest.zip') as archive:
+        assert json.loads(archive.read('manifest.json'))['sign_ins'] == 2
+    with open(out / 'harvest.provenance.json', encoding='utf-8') as handle:
+        assert json.load(handle)['sign_ins'] == 2
+
+
 # ---------------------------------------------------------------------------
 # Batch part 4: latest properties.
 # ---------------------------------------------------------------------------
