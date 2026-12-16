@@ -226,6 +226,18 @@ def _file_digest(path):
     return digest.hexdigest()
 
 
+def _digest_text(text):
+    """The sha256 of one string's UTF-8 bytes."""
+    return hashlib.sha256(text.encode('utf-8')).hexdigest()
+
+
+def _selectors_digest(selectors):
+    """The plan-recorded digest of the selection as given: the canonical
+    JSON of the raw list, so a resume compares it BEFORE sign-in, with no
+    redaction and no server in the loop."""
+    return _digest_text(json.dumps(list(selectors or []), sort_keys=True))
+
+
 def _resume_problems(args, plan):
     """The frozen inputs a resume must match, checked before sign-in: one
     line per mismatched argument, naming it. A field the plan does not record
@@ -240,9 +252,17 @@ def _resume_problems(args, plan):
                             ('--properties', args.properties, 'properties_sha256')):
         if key not in plan:
             continue
-        digest = _file_digest(path) if path else None
+        try:
+            digest = _file_digest(path) if path else None
+        except OSError:
+            problems.append(f'{flag} cannot be read; start a fresh run.')
+            continue
         if digest != plan[key]:
             problems.append(f'{flag} does not match the frozen plan; start a fresh run.')
+    # Fix 2 (finding 6): the selection is compared through the digest the
+    # plan froze - before sign-in, like every other comparison.
+    if 'selectors_sha256' in plan and plan['selectors_sha256'] != _selectors_digest(args.cluster):
+        problems.append('--cluster does not match the frozen plan; start a fresh run.')
     version = plan.get('tool_version')
     if version and str(version).split('.')[0] != __version__.split('.')[0]:
         problems.append('the tool changed version family since the plan was frozen; '
@@ -303,57 +323,62 @@ def _run(args):
         print(f'stem {stem!r}: use letters, digits, dot, dash, underscore and space only',
               file=sys.stderr)
         return 1
-    # Step 3.1: the metrics file is read before signing in, and an existing
-    # output - a previous ZIP of any status or a run folder - is refused.
-    try:
-        fields = load_metric_fields(args.metrics)
-    except (OSError, ValueError) as exc:
-        print(str(exc).splitlines()[0], file=sys.stderr)
-        return 1
-    # Finding 4: every key is checked against the coverage contract before
-    # sign-in, so a formula-leading key never reaches a written coverage.csv.
-    from ops_metric_harvest.oie_csv import format_row
-    for kind in sorted(fields):
-        for key in fields[kind]:
-            try:
-                format_row('coverage.csv', {"pass": 1,
-                                            "object_id": "00000000-0000-4000-8000-000000000000",
-                                            "field_type": "metric", "field_key": key,
-                                            "outcome": "empty"})
-            except (ValueError, TypeError) as exc:
-                print(f'The metrics file holds an invalid stat key for {kind}: {exc}',
-                      file=sys.stderr)
-                return 1
-    # Batch part 4: the properties file is read and its keys checked with the
-    # same contract check, before any folder is created or sign-in happens.
-    property_fields = None
-    if args.properties:
-        try:
-            property_fields = load_metric_fields(args.properties, keys_header='propertyKeys')
-        except (OSError, ValueError) as exc:
-            print(str(exc).splitlines()[0], file=sys.stderr)
-            return 1
-        for kind in sorted(property_fields):
-            for key in property_fields[kind]:
-                try:
-                    check_wildcard_key(key)  # a malformed wildcard is a usage error, by name
-                    format_row('coverage.csv', {"pass": 1,
-                                                "object_id": "00000000-0000-4000-8000-000000000000",
-                                                "field_type": "property", "field_key": key,
-                                                "outcome": "empty"})
-                except (ValueError, TypeError) as exc:
-                    print(f'The properties file holds an invalid property key for {kind}: {exc}',
-                          file=sys.stderr)
-                    return 1
     from ops_metric_harvest.oie_export import INCOMPLETE_SUFFIX
     # The resume flag: `--resume` finishes an unfinished run in OUT. With no
     # frozen plan to finish it is a usage error - caught before sign-in, like
     # every other one, and it exits 2 to tell a usage error from a failed run.
+    # Fix 2 (finding 11): the plan check comes FIRST, before any input file
+    # is read: a resume with no plan says nothing to resume even when the
+    # metrics file is missing too.
     resume = bool(getattr(args, 'resume', False))
     run_path = os.path.join(out, f'{stem}.run')
     if resume and not os.path.isfile(os.path.join(run_path, 'plan.json')):
         print(f'nothing to resume: {out}/{stem}.run has no plan.json.', file=sys.stderr)
         return 2
+    # Step 3.1: the metrics file is read before signing in. A resume never
+    # reads the input files: _resume_problems checks the digests the plan
+    # froze against the files' bytes.
+    fields, property_fields = None, None
+    if not resume:
+        try:
+            fields = load_metric_fields(args.metrics)
+        except (OSError, ValueError) as exc:
+            print(str(exc).splitlines()[0], file=sys.stderr)
+            return 1
+        # Finding 4: every key is checked against the coverage contract before
+        # sign-in, so a formula-leading key never reaches a written coverage.csv.
+        from ops_metric_harvest.oie_csv import format_row
+        for kind in sorted(fields):
+            for key in fields[kind]:
+                try:
+                    format_row('coverage.csv', {"pass": 1,
+                                                "object_id": "00000000-0000-4000-8000-000000000000",
+                                                "field_type": "metric", "field_key": key,
+                                                "outcome": "empty"})
+                except (ValueError, TypeError) as exc:
+                    print(f'The metrics file holds an invalid stat key for {kind}: {exc}',
+                          file=sys.stderr)
+                    return 1
+        # Batch part 4: the properties file is read and its keys checked with the
+        # same contract check, before any folder is created or sign-in happens.
+        if args.properties:
+            try:
+                property_fields = load_metric_fields(args.properties, keys_header='propertyKeys')
+            except (OSError, ValueError) as exc:
+                print(str(exc).splitlines()[0], file=sys.stderr)
+                return 1
+            for kind in sorted(property_fields):
+                for key in property_fields[kind]:
+                    try:
+                        check_wildcard_key(key)  # a malformed wildcard is a usage error, by name
+                        format_row('coverage.csv', {"pass": 1,
+                                                    "object_id": "00000000-0000-4000-8000-000000000000",
+                                                    "field_type": "property", "field_key": key,
+                                                    "outcome": "empty"})
+                    except (ValueError, TypeError) as exc:
+                        print(f'The properties file holds an invalid property key for {kind}: {exc}',
+                              file=sys.stderr)
+                        return 1
     # Fix 1 (finding 4): a resume refuses only a COMPLETE package - the
     # PARTIAL ZIP a stopped run published is the one package a resume
     # REPLACES, so it no longer refuses the run.
@@ -375,6 +400,7 @@ def _run(args):
             print(f'{out}/{stem}.run already exists; the run would overwrite it.', file=sys.stderr)
             return 1
     plan = None
+    resume_state = None
     if resume:
         # Rule 3: the arguments that shape the plan must match what it froze,
         # checked before sign-in like every other usage error - the plan is
@@ -391,8 +417,26 @@ def _run(args):
             for problem in problems:
                 print(problem, file=sys.stderr)
             return 2
-        # Rule 6: STEM.incomplete left by packaging that died is removed here,
-        # so the resume's own packaging starts from clean ground.
+        # Fix 2 (finding 6): the saved scope record is checked here too -
+        # before sign-in and before ANYTHING is deleted. A resume packages
+        # from this frozen scope, never from a re-walk.
+        try:
+            with open(os.path.join(run_path, 'scope.json'), encoding='utf-8') as handle:
+                prepared = json.load(handle)
+        except (OSError, ValueError):
+            print(f'nothing to resume: {out}/{stem}.run has no saved scope record.',
+                  file=sys.stderr)
+            return 2
+        # Rule 9: the ORIGINAL start time the plan froze, when it froze
+        # one; a plan without it packages without one.
+        frozen_start = plan.get('run_started_at')
+        run_started_at = int(frozen_start) if frozen_start is not None else None
+        # Rules 4, 5 and 6: every comparison is done and nothing can refuse
+        # the resume any more, so the deletions happen here - temp files from
+        # the interrupted attempt first, then every unit to fetch again from
+        # nothing, then STEM.incomplete left by packaging that died, so the
+        # resume's own packaging starts from clean ground.
+        units_dir = os.path.join(run_path, 'units')
         leftover = os.path.join(out, stem + INCOMPLETE_SUFFIX)
         if os.path.lexists(leftover):
             try:
@@ -403,6 +447,14 @@ def _run(args):
             except OSError as exc:
                 print(str(exc).splitlines()[0], file=sys.stderr)
                 return 1
+        clear_temp_files(units_dir)
+        clear_temp_files(os.path.join(run_path, 'statkeys'))
+        all_units = list(plan['units']) + list(plan.get('prop_units') or [])
+        done_units = [unit for unit in all_units if unit_is_done(unit, units_dir)]
+        pending_units = [unit for unit in all_units if not unit_is_done(unit, units_dir)]
+        for unit in pending_units:
+            clear_unit_files(unit, units_dir)
+        resume_state = (prepared, done_units, pending_units)
     try:
         os.makedirs(out, exist_ok=True)
     except OSError as exc:
@@ -477,38 +529,15 @@ def _run(args):
         units_dir = os.path.join(run_dir, 'units')
         resumed = None
         if resume:
-            # Rule 3, the one argument that needs the sign-in's context: the
-            # frozen plan holds the selection redacted, so the current
-            # selection is compared in the same redacted form.
-            if 'selectors' in plan and _redact(list(selectors), secrets) != plan['selectors']:
-                print('--cluster does not match the frozen plan; start a fresh run.',
-                      file=sys.stderr)
-                return 2
-            # Rule 2: the frozen plan and the saved scope record are the
-            # resumed run's whole world - no inventory, no walk, no re-plan.
-            try:
-                with open(os.path.join(run_path, 'scope.json'), encoding='utf-8') as handle:
-                    prepared = json.load(handle)
-            except (OSError, ValueError):
-                print(f'nothing to resume: {out}/{stem}.run has no saved scope record.',
-                      file=sys.stderr)
-                return 2
-            # Rule 9: the ORIGINAL start time the plan froze, when it froze
-            # one; a plan without it packages without one.
-            frozen_start = plan.get('run_started_at')
-            run_started_at = int(frozen_start) if frozen_start is not None else None
-            # Rules 4 and 5: temp files from the interrupted attempt go
-            # first, then every unit to fetch again starts from nothing.
-            clear_temp_files(units_dir)
-            clear_temp_files(os.path.join(run_dir, 'statkeys'))
-            all_units = list(plan['units']) + list(plan.get('prop_units') or [])
-            done_units = [unit for unit in all_units if unit_is_done(unit, units_dir)]
-            pending_units = [unit for unit in all_units if not unit_is_done(unit, units_dir)]
+            # Fix 2: every comparison - the selectors included - and the
+            # saved-scope check happened before sign-in, and the temp, unit
+            # and packaging-junk cleanup already ran. Rule 2: the frozen plan
+            # and the saved scope record are the resumed run's whole world -
+            # no inventory, no walk, no re-plan.
+            prepared, done_units, pending_units = resume_state
             # Rule 10: one line names what is done and what is still to fetch.
             print(f'resuming: {len(done_units)} units already done, '
                   f'{len(pending_units)} to fetch.')
-            for unit in pending_units:
-                clear_unit_files(unit, units_dir)
             planned_objects, discovered = discover_all(plan)
             summary = run_metric_units(
                 client,
@@ -599,6 +628,9 @@ def _run(args):
             # the selection and the two input files' digests.
             plan['run_started_at'] = run_started_at
             plan['selectors'] = list(selectors)
+            # Fix 2 (finding 6): the selection's digest, so a resume compares
+            # it before sign-in - no redaction and no server in the loop.
+            plan['selectors_sha256'] = _selectors_digest(selectors)
             plan['metrics_sha256'] = _file_digest(args.metrics)
             plan['properties_sha256'] = _file_digest(args.properties) if args.properties else None
             with open(os.path.join(run_dir, 'plan.json'), 'w', encoding='utf-8') as handle:

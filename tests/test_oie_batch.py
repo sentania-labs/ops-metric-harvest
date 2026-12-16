@@ -4539,12 +4539,11 @@ def test_resume_with_a_changed_plan_argument_is_refused_by_name(clustered, tmp_p
     # A different server: --server named, before sign-in.
     refused(['--server', 'https://somewhere.invalid'], '--server')
     assert calls[mark:] == []
-    # A different selection: --cluster named. The plan holds the selection
-    # redacted, so the comparison rides on the signed-in client; whatever the
-    # sign-in costs, no unit is fetched and nothing changes.
+    # A different selection: --cluster named. The plan records the selection's
+    # digest, so even this comparison happens before sign-in: not one request.
     mark = len(calls)
     refused(['--cluster', 'vc-harbor-01/Quay-B'], '--cluster')
-    assert not any(path == '/resources/stats/query' for _method, path in calls[mark:])
+    assert calls[mark:] == []
 
 
 def test_a_plan_without_the_new_recorded_fields_still_resumes(clustered, tmp_path, capsys,
@@ -4840,3 +4839,71 @@ def test_a_partial_package_is_resumed_and_replaced(clustered, tmp_path, capsys, 
         manifest = json.loads(resumed.read('manifest.json'))
         assert manifest['status'] == 'COMPLETE'
         assert manifest['resumed'] == 1
+
+
+def _snapshot_tree(directory):
+    """Every file under ``directory`` as {relative path: bytes}."""
+    tree = {}
+    for root, _dirs, names in os.walk(directory):
+        for name in names:
+            path = Path(root) / name
+            tree[str(path.relative_to(directory))] = path.read_bytes()
+    return tree
+
+
+def test_a_refused_resume_changes_nothing_on_disk(clustered, tmp_path, capsys, monkeypatch):
+    """Fix 2 (findings 6, 11): every comparison - the selectors included -
+    and the saved-scope check happen BEFORE sign-in and BEFORE anything is
+    deleted. A refused resume leaves the whole OUT directory byte-identical,
+    leftover packaging junk included, and makes not one request."""
+    from ops_metric_harvest import cli
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    run_cmd = _cancelled_run(clustered, tmp_path, monkeypatch)
+    out = tmp_path / 'harvest'
+    # Leftover packaging junk a refusal must never remove.
+    junk = out / 'harvest.incomplete'
+    junk.mkdir()
+    (junk / 'metrics.csv').write_text('half-written', encoding='utf-8')
+    before = _snapshot_tree(out)
+    capsys.readouterr()
+    mark = len(calls)
+    # A changed selection: refused, with no sign-in and no deletion.
+    code = cli.main([*run_cmd, '--resume', '--cluster', 'vc-harbor-01/Quay-B'])
+    captured = capsys.readouterr()
+    assert code == 2
+    assert '--cluster' in (captured.out + captured.err)
+    assert calls[mark:] == []
+    assert _snapshot_tree(out) == before
+    # A missing saved scope record: refused the same way, before sign-in.
+    (out / 'harvest.run' / 'scope.json').unlink()
+    before = _snapshot_tree(out)
+    mark = len(calls)
+    code = cli.main([*run_cmd, '--resume'])
+    captured = capsys.readouterr()
+    assert code == 2
+    assert 'scope' in (captured.out + captured.err)
+    assert calls[mark:] == []
+    assert _snapshot_tree(out) == before
+
+
+def test_a_missing_plan_is_diagnosed_before_the_input_files(clustered, tmp_path, capsys,
+                                                            monkeypatch):
+    """Fix 2 (finding 11): with no plan AND a metrics file that is not there,
+    the diagnostic is still the one line about nothing to resume, exit 2 -
+    the input files are read after the plan check, never before."""
+    from ops_metric_harvest import cli
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    out = tmp_path / 'harvest'
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    mark = len(calls)
+    code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
+                     'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
+                     str(tmp_path / 'gone.csv'), '--cluster', 'vc-harbor-01/Quay-A',
+                     '--days', '1', '--name', 'harvest', '--resume'])
+    captured = capsys.readouterr()
+    assert code == 2
+    lines = [line for line in (captured.out + captured.err).splitlines() if line.strip()]
+    assert len(lines) == 1 and 'resume' in lines[0]
+    assert calls[mark:] == []
