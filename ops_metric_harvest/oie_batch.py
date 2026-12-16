@@ -113,11 +113,16 @@ def fetch_metric_unit(client: Any, unit: Dict[str, Any], directory: str) -> Dict
     csv_tmp, json_tmp, csv_path, json_path = stem + ".csv.tmp", stem + ".json.tmp", stem + ".csv", stem + ".json"
     try:
         answer = client._request("POST", "/resources/stats/query", body=body)
+        # Only {"values": [...]} is a stats answer: a missing or wrong-shaped
+        # envelope is a failed unit, never an empty one. {"values": []} is the
+        # captured valid empty.
+        if not isinstance(answer, dict) or not isinstance(answer.get("values"), list):
+            raise ValueError('The stats answer is not an object with a "values" list')
         wanted_ids, wanted_keys = set(unit["objects"]), set(unit["keys"])
         # (object, key) -> timestamp -> the values seen at it; and the cadence the answer reports.
         series: Dict[Tuple[str, str], Dict[int, List[float]]] = {}
         cadence: Dict[Tuple[str, str], Tuple[str, Any]] = {}
-        for row in answer.get("values", []):
+        for row in answer["values"]:
             identifier = row.get("resourceId")
             if identifier not in wanted_ids:
                 continue

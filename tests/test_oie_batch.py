@@ -233,6 +233,27 @@ def test_run_metric_units_with_no_units_makes_no_requests(tmp_path):
     assert summary == {"done": 0, "failed": 0, "not_attempted": 0, "samples": 0}
 
 
+@pytest.mark.parametrize("answer", [
+    {"unexpected": []},   # an object with no "values" at all
+    {"values": {}},       # "values" present but not a list
+    {"values": None},
+    [],                   # the whole answer is not an object
+])
+def test_an_answer_that_is_not_the_values_envelope_fails_the_unit(tmp_path, answer):
+    """Finding 1: only {"values": [...]} is a stats answer; anything else - even
+    with HTTP 200 - is a failed unit, and no file for it remains."""
+    with serve_fixture() as (url, fixture, calls, control):
+        session = Session(url, retries=1)
+        session.login('invented-operator', 'invented-password', 'Local Users')
+        obj = _vm_object(session)
+        unit = _day_unit(session, obj)
+        control['override'] = (lambda method, path, body: path == '/resources/stats/query', answer)
+        with pytest.raises(ValueError):
+            fetch_metric_unit(session.client, unit, str(tmp_path))
+        assert os.listdir(tmp_path) == []
+        session.logout()
+
+
 def test_an_http_error_raises_and_leaves_no_files(tmp_path):
     with serve_fixture() as (url, fixture, calls, control):
         session = Session(url, retries=1)
