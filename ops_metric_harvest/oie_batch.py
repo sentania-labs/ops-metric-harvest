@@ -797,6 +797,25 @@ def _import_units(writer: Any, run_dir: str, table: str, units: List[Dict[str, A
                             sidecar.get("sha256", ""))
 
 
+def _import_scope_rows(writer: Any, out: str) -> None:
+    """Read the loose scope files back and type each row as the writer needs.
+
+    relationships.csv and roots.csv sit in OUT beside the run folder; every
+    row goes in through writer.relationship / writer.root with the counts an
+    int and the flag an int, so the ZIP rows equal the loose files' rows.
+    """
+    rel_path = os.path.join(out, "relationships.csv")
+    with open(rel_path, encoding="utf-8", newline="") as handle:
+        for row in csv.DictReader(handle):
+            writer.relationship(**row)
+    roots_path = os.path.join(out, "roots.csv")
+    with open(roots_path, encoding="utf-8", newline="") as handle:
+        for row in csv.DictReader(handle):
+            row["depth"] = int(row["depth"])
+            row["via_unexported"] = int(row["via_unexported"])
+            writer.root(**row)
+
+
 def package_run(out: str, stem: str, plan: Dict[str, Any], prepared: Dict[str, Any],
                 selectors: List[str], coverage_rows: List[Dict[str, Any]],
                 expired: bool = False) -> Any:
@@ -825,4 +844,5 @@ def package_run(out: str, stem: str, plan: Dict[str, Any], prepared: Dict[str, A
         if plan.get("prop_units"):
             _import_units(writer, os.path.join(out, stem + ".run"), "properties.csv",
                           plan.get("prop_units"))
+        _import_scope_rows(writer, out)
         return writer.finish("COMPLETE")

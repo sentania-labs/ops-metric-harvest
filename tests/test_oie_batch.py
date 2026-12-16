@@ -2640,3 +2640,29 @@ def test_package_run_fails_naming_a_unit_whose_fragment_does_not_match(tmp_path)
     assert "\n" not in str(caught.value)
     assert not (out / "harvest.zip").exists()
     assert not (out / "harvest-PARTIAL.zip").exists()
+
+
+def test_the_package_carries_the_scope_rows_from_the_loose_files(tmp_path):
+    """Rule 4: the relationships and roots rows read back from the loose
+    scope files are typed the way the writer requires (depth an int, the
+    flag an int) and the ZIP rows equal the loose files' rows."""
+    import zipfile
+    from ops_metric_harvest.oie_batch import package_run
+    out, _run_dir = _run_layout(
+        tmp_path,
+        rel_rows=[("22222222-2222-2222-2222-222222222222",
+                   "33333333-3333-3333-3333-333333333333",
+                   "2025-11-29T00:00:00.000Z")],
+        root_rows=[("11111111-1111-1111-1111-111111111111",
+                    "44444444-4444-4444-4444-444444444444", "0", "0")])
+    plan = {"units": [], "prop_units": [], "days": 1}
+    prepared = {"scope_status": "COMPLETE", "scope_details": [], "failed_clusters": [],
+                "object_details": [], "omitted_kinds": []}
+    result = package_run(str(out), "harvest", plan, prepared, [], [])
+    with zipfile.ZipFile(result.path) as archive:
+        rel = archive.read("relationships.csv").decode("utf-8").splitlines()
+        roots = archive.read("roots.csv").decode("utf-8").splitlines()
+    loose_rel = (out / "relationships.csv").read_text(encoding="utf-8").splitlines()
+    loose_roots = (out / "roots.csv").read_text(encoding="utf-8").splitlines()
+    assert rel == loose_rel
+    assert roots == loose_roots
