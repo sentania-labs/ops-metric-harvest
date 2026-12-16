@@ -1919,3 +1919,48 @@ def test_an_expired_metric_session_requests_no_property_unit(clustered, tmp_path
     assert prop_rows
     assert all(row['outcome'] == 'failed' and row['detail'] == 'session expired'
                for row in prop_rows)
+
+
+def test_a_failed_unit_closes_its_handles_before_deleting(tmp_path, monkeypatch):
+    """Finding 6: a write-time exception left the writer's file handle open,
+    and Windows cannot delete an open file. Simulate the sharing rule:
+    os.remove refuses a path whose handle is still open; after the failure no
+    .tmp remains and no delete was ever refused."""
+    import builtins
+    from ops_metric_harvest.oie_batch import fetch_property_unit
+    with serve_fixture() as (url, fixture, calls, control):
+        session = Session(url, retries=1)
+        session.login('invented-operator', 'invented-password', 'Local Users')
+        host = _host_object(session)
+        control['override'] = (lambda method, path, body: path == '/resources/properties/latest/query',
+                               {"values": [{"resourceId": host["identifier"],
+                                            "property-contents": {"property-content": [
+                                                {"statKey": "summary|hostname",
+                                                 "timestamps": [EPOCH_MS],
+                                                 "values": ["first", "bad\x00second"]}]}}]})
+        real_open, real_remove = builtins.open, os.remove
+        handles: list = []
+
+        def tracking_open(file, *args, **kwargs):
+            handle = real_open(file, *args, **kwargs)
+            handles.append(handle)
+            return handle
+
+        refused: list = []
+
+        def sharing_remove(path):
+            for handle in handles:
+                if not handle.closed and getattr(handle, 'name', None) == path:
+                    refused.append(str(path))
+                    raise PermissionError(13, 'Permission denied', str(path))
+            real_remove(path)
+
+        monkeypatch.setattr(builtins, 'open', tracking_open)
+        monkeypatch.setattr(os, 'remove', sharing_remove)
+        unit = {"id": "props-HostSystem-001", "kind": "HostSystem",
+                "keys": ["summary|hostname"], "objects": [host["identifier"]]}
+        with pytest.raises(ValueError):
+            fetch_property_unit(session.client, unit, str(tmp_path), EPOCH_MS)
+        monkeypatch.undo()
+        assert refused == []  # no handle was open when a delete was asked
+        assert os.listdir(tmp_path) == []

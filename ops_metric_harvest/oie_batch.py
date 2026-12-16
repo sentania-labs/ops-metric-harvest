@@ -143,6 +143,7 @@ def fetch_metric_unit(client: Any, unit: Dict[str, Any], directory: str) -> Dict
     body["intervalType"], body["intervalQuantifier"] = interval_type, quantifier
     stem = os.path.join(directory, unit["id"])
     csv_tmp, json_tmp, csv_path, json_path = stem + ".csv.tmp", stem + ".json.tmp", stem + ".csv", stem + ".json"
+    writer: Optional[TableWriter] = None
     try:
         started = time.perf_counter()
         answer = client._request("POST", "/resources/stats/query", body=body)
@@ -216,6 +217,12 @@ def fetch_metric_unit(client: Any, unit: Dict[str, Any], directory: str) -> Dict
         return sidecar
     except BaseException:
         # No half-unit: nothing for this unit remains, whatever went wrong.
+        # Windows cannot delete an open file, so every handle closes FIRST.
+        if writer is not None:
+            try:
+                writer.close()
+            except OSError:
+                pass
         for path in (csv_path, json_path, csv_tmp, json_tmp):
             try:
                 os.remove(path)
@@ -241,6 +248,7 @@ def fetch_property_unit(client: Any, unit: Dict[str, Any], directory: str,
     body = {"resourceIds": list(unit["objects"]), "propertyKeys": list(unit["keys"])}
     stem = os.path.join(directory, unit["id"])
     csv_tmp, json_tmp, csv_path, json_path = stem + ".csv.tmp", stem + ".json.tmp", stem + ".csv", stem + ".json"
+    writer: Optional[TableWriter] = None
     try:
         started = time.perf_counter()
         answer = client._request("POST", "/resources/properties/latest/query", body=body)
@@ -302,6 +310,12 @@ def fetch_property_unit(client: Any, unit: Dict[str, Any], directory: str,
         return sidecar
     except BaseException:
         # No half-unit: nothing for this unit remains, whatever went wrong.
+        # Windows cannot delete an open file, so every handle closes FIRST.
+        if writer is not None:
+            try:
+                writer.close()
+            except OSError:
+                pass
         for path in (csv_path, json_path, csv_tmp, json_tmp):
             try:
                 os.remove(path)
