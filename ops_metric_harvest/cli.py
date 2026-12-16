@@ -259,7 +259,9 @@ def _run(args):
                     print(f'The properties file holds an invalid property key for {kind}: {exc}',
                           file=sys.stderr)
                     return 1
-    for name in (f'{stem}.zip', f'{stem}-PARTIAL.zip', f'{stem}-CANCELLED.zip'):
+    from ops_metric_harvest.oie_export import INCOMPLETE_SUFFIX
+    for name in (f'{stem}.zip', f'{stem}-PARTIAL.zip', f'{stem}-CANCELLED.zip',
+                 stem + INCOMPLETE_SUFFIX):
         if os.path.exists(os.path.join(out, name)):
             print(f'{out}/{name} already exists; the run would overwrite it.', file=sys.stderr)
             return 1

@@ -2832,3 +2832,26 @@ def test_publishing_the_package_retires_the_loose_scope_files(tmp_path):
     assert provenance["selectors"] == ["vc-harbor-01/Quay-A"]
     assert provenance["zip_file"] == "harvest.zip"
     assert provenance["zip_status"] == "COMPLETE"
+
+
+def test_an_unfinished_package_folder_stops_the_run_before_sign_in(clustered, tmp_path,
+                                                                   capsys, monkeypatch):
+    """Rule 10: an existing OUT/STEM.zip, the PARTIAL or CANCELLED ZIP, or
+    the writer's unfinished work folder STEM.incomplete is a usage error
+    naming the path - before sign-in, never an overwrite."""
+    from ops_metric_harvest import cli
+    url, fixture, calls, control = clustered
+    out = tmp_path / 'harvest'
+    out.mkdir()
+    (out / 'harvest.incomplete').mkdir()
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    mark = len(calls)
+    code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
+                     'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
+                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     '--days', '2', '--name', 'harvest'])
+    captured = capsys.readouterr()
+    assert code == 1
+    assert 'harvest.incomplete' in captured.err
+    # No request reached the server: the refusal comes before sign-in.
+    assert calls[mark:] == []
