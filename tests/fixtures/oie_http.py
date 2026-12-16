@@ -12,6 +12,11 @@ from ops_metric_harvest.oie_fixtures import make_server, FixtureError
 PROPERTY_LATEST_PATH = '/resources/properties/latest/query'
 BULK_PATH = '/resources/bulk/relationships'
 
+#: The captured expired-token message: a 401 on a held token, key for key as
+#: the real server sends it, with the 401's apiErrorCode of 1512.
+EXPIRED_TOKEN_MESSAGE = ('The provided token for auth scheme "OpsToken" is either '
+                         'invalid or has expired.')
+
 #: Recast hooks for the old guessed shapes, kept as extra test cases only:
 #: 'properties' - objectId/property-list with dict samples; 'identifiers' - flat
 #: name/value identifier pairs; 'rows' - top-level name and adapterInstanceId with
@@ -146,7 +151,16 @@ def serve_fixture(size='small', delay=0, ssl_context=None, version="9.1.2"):
     fixture = make_server(size, version=version)
     calls = []
     control = {'delay': delay, 'failure': None, 'shapes': set(), 'override': None,
-               'stall': None, 'bodies': None, 'case_mangle': None}
+               'stall': None, 'bodies': None, 'case_mangle': None,
+               # 'expire_after': N answers the first N token-holding requests
+               # and then expires the token once - the (N+1)th gets the
+               # captured 401 expired-token body, and every request after it
+               # is served again, as after a sign-in. 'refuse_sign_in': the
+               # next POST /auth/token/acquire is refused with a 401, once.
+               # Tests reset 'expire_after' (and the internal counters below)
+               # when they are done with the option.
+               'expire_after': None, 'expire_served': 0, 'expire_done': False,
+               'refuse_sign_in': False}
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -191,6 +205,21 @@ def serve_fixture(size='small', delay=0, ssl_context=None, version="9.1.2"):
                 return
             status, headers = 200, {}
             try:
+                if control['refuse_sign_in'] and path == '/auth/token/acquire':
+                    # The refusal is for the NEXT sign-in only: it is spent.
+                    control['refuse_sign_in'] = False
+                    raise FixtureError(401, 'Invalid credentials')
+                expiry = control['expire_after']
+                if expiry and self.headers.get('Authorization') and not control['expire_done']:
+                    # Only a request holding a token counts; the sign-in
+                    # itself never does.
+                    control['expire_served'] += 1
+                    if control['expire_served'] > expiry:
+                        # The token is dead from here on - until a new one is
+                        # issued, which the option never kills again.
+                        control['expire_done'] = True
+                        raise FixtureError(401, EXPIRED_TOKEN_MESSAGE,
+                                           body_extra={'apiErrorCode': 1512})
                 failure = control['failure']
                 if failure and (failure[0](self.command, path, body) if callable(failure[0])
                                 else path == failure[0]):

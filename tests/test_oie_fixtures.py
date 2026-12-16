@@ -91,6 +91,84 @@ def test_the_failure_hook_answers_one_expired_token_only_and_recovers():
         assert _query(url, ["vm-0001"])[0] == 200
 
 
+def _acquire(url, user='invented-operator', password='invented-password'):
+    """One raw sign-in; returns the token the fake issues."""
+    import json
+    import urllib.request
+    request = urllib.request.Request(
+        url + "/suite-api/api/auth/token/acquire",
+        data=json.dumps({"username": user, "password": password}).encode())
+    with urllib.request.urlopen(request) as answer:
+        return json.loads(answer.read())["token"]
+
+
+def _authed_query(url, auth):
+    """One raw stats query carrying the given headers; returns (status, body)."""
+    import json
+    import urllib.error
+    import urllib.request
+    request = urllib.request.Request(
+        url + "/suite-api/api/resources/stats/query",
+        data=json.dumps({"resourceId": ["vm-0001"], "statKey": ["cpu|usage_average"],
+                         "begin": fx.EPOCH_MS - 300000, "end": fx.EPOCH_MS,
+                         "intervalType": "MINUTES", "intervalQuantifier": 5,
+                         "rollUpType": "AVG"}).encode(),
+        headers=auth)
+    try:
+        with urllib.request.urlopen(request) as answer:
+            return answer.status, json.loads(answer.read())
+    except urllib.error.HTTPError as error:
+        return error.code, json.loads(error.read())
+
+
+def test_expire_after_serves_n_token_requests_then_answers_the_captured_401_once():
+    from tests.fixtures.oie_http import serve_fixture, EXPIRED_TOKEN_MESSAGE
+    with serve_fixture() as (url, fixture, calls, control):
+        fixture.throttle_served = True
+        control['expire_after'] = 1
+        try:
+            auth = {"Authorization": "OpsToken " + _acquire(url)}
+            # The sign-in itself never counts, and the first token-holding
+            # request is served.
+            assert _authed_query(url, auth)[0] == 200
+            # The next one gets the captured expired-token body: the message,
+            # the status, and the 401's apiErrorCode of 1512.
+            status, body = _authed_query(url, auth)
+            assert status == 401
+            assert body == {"message": EXPIRED_TOKEN_MESSAGE,
+                            "httpStatusCode": 401, "apiErrorCode": 1512, "type": "Error"}
+            # The expiry is once: from here on everything is served again,
+            # exactly as after a real sign-in.
+            assert _authed_query(url, auth)[0] == 200
+            # A request with no token at all never consumes the count.
+            assert _query(url, ["vm-0001"])[0] == 200
+        finally:
+            control['expire_after'] = None
+            control['expire_served'] = 0
+            control['expire_done'] = False
+
+
+def test_refuse_sign_in_turns_away_only_the_next_sign_in():
+    import urllib.error
+    import urllib.request
+    from ops_metric_harvest.oie_fixtures import FIXTURE_TOKEN
+    from tests.fixtures.oie_http import serve_fixture
+    with serve_fixture() as (url, fixture, calls, control):
+        control['refuse_sign_in'] = True
+        try:
+            request = urllib.request.Request(
+                url + "/suite-api/api/auth/token/acquire",
+                data=b'{"username": "invented-operator", "password": "invented-password"}')
+            with pytest.raises(urllib.error.HTTPError) as caught:
+                urllib.request.urlopen(request)
+            assert caught.value.code == 401
+            # The refusal was for the next sign-in only: the one after it
+            # gets a token as always.
+            assert _acquire(url) == FIXTURE_TOKEN
+        finally:
+            control['refuse_sign_in'] = False
+
+
 # ---------------------------------------------------------------------------
 # Call coverage
 # ---------------------------------------------------------------------------
