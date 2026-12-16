@@ -2467,14 +2467,13 @@ def test_a_run_that_fails_before_the_first_unit_does_not_block_the_retry(cluster
     assert (out / 'harvest.run' / 'plan.json').exists()
 
 
-def test_a_failed_record_lets_the_retry_replace_a_leftover_run_folder(clustered, tmp_path,
-                                                                      capsys, monkeypatch):
-    """Follow-up 2: the "already exists" check ignores a provenance.json whose
-    status is FAILED - a leftover run folder beside one is replaced, not
-    refused."""
+def test_an_existing_run_folder_is_refused_even_beside_a_failed_record(clustered, tmp_path,
+                                                                       capsys, monkeypatch):
+    """provenance.json is shared by every run in OUT: a FAILED record from
+    another run never licenses deleting this run folder. An existing STEM.run
+    always refuses the run and is left untouched, before any request."""
     from ops_metric_harvest import cli
     url, fixture, calls, control = clustered
-    fixture.throttle_served = True
     out = tmp_path / 'harvest'
     out.mkdir()
     (out / 'provenance.json').write_text(json.dumps({"scope_status": "FAILED",
@@ -2484,12 +2483,13 @@ def test_a_failed_record_lets_the_retry_replace_a_leftover_run_folder(clustered,
     leftover.mkdir(parents=True)
     (leftover / 'stale.json').write_text('{}', encoding='utf-8')
     monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    mark = len(calls)
     code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
                      'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
                      _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
                      '--days', '1', '--name', 'harvest'])
     captured = capsys.readouterr()
-    assert code == 0, captured.out + captured.err
-    assert not (out / 'harvest.run' / 'units' / 'stale.json').exists()
-    provenance = json.loads((out / 'provenance.json').read_text(encoding='utf-8'))
-    assert provenance['scope_status'] != 'FAILED'
+    assert code == 1
+    assert 'harvest.run already exists' in captured.err
+    assert (leftover / 'stale.json').read_text(encoding='utf-8') == '{}'
+    assert len(calls) == mark  # refused before any request went out

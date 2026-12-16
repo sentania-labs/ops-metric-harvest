@@ -4,7 +4,6 @@ from getpass import getpass
 import json
 import os
 from pathlib import Path
-import shutil
 import sys
 
 from ops_metric_harvest.oie_contract import validate_recipe
@@ -266,18 +265,11 @@ def _run(args):
             return 1
     run_path = os.path.join(out, f'{stem}.run')
     if os.path.exists(run_path):
-        # A FAILED provenance means the last attempt died before fetching
-        # anything: its run folder and its record are replaced by the retry,
-        # never a reason to refuse it.
-        try:
-            with open(os.path.join(out, 'provenance.json'), encoding='utf-8') as handle:
-                failed = json.load(handle).get('scope_status') == 'FAILED'
-        except (OSError, ValueError):
-            failed = False
-        if not failed:
-            print(f'{out}/{stem}.run already exists; the run would overwrite it.', file=sys.stderr)
-            return 1
-        shutil.rmtree(run_path)
+        # An existing run folder always refuses the run: it may hold fetched
+        # data from another run in the shared OUT, and nothing is ever
+        # deleted here. A FAILED provenance.json is simply overwritten.
+        print(f'{out}/{stem}.run already exists; the run would overwrite it.', file=sys.stderr)
+        return 1
     try:
         os.makedirs(out, exist_ok=True)
     except OSError as exc:
