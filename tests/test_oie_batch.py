@@ -2432,3 +2432,64 @@ def test_run_reports_a_malformed_wildcard_key_before_any_request(clustered, tmp_
     assert key in captured.err
     assert len(calls) == mark
     assert not out.exists()
+
+
+def test_a_run_that_fails_before_the_first_unit_does_not_block_the_retry(clustered, tmp_path,
+                                                                         capsys, monkeypatch):
+    """Follow-up 2: a failed sign-in leaves a FAILED provenance record and NO
+    run folder; the next run with the same --out and the right password runs
+    to the end."""
+    from ops_metric_harvest import cli
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    out = tmp_path / 'harvest'
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    # The wrong password: the token request answers 401, nothing is fetched.
+    control['failure'] = ('/auth/token/acquire', 401, 'Unauthorized')
+    code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
+                     'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
+                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     '--days', '1', '--name', 'harvest'])
+    control['failure'] = None
+    captured = capsys.readouterr()
+    assert code == 1, captured.out
+    provenance = json.loads((out / 'provenance.json').read_text(encoding='utf-8'))
+    assert provenance['scope_status'] == 'FAILED'
+    # No run folder was created: nothing blocks the retry.
+    assert not (out / 'harvest.run').exists()
+    # The same command with the right password runs to the end.
+    code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
+                     'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
+                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     '--days', '1', '--name', 'harvest'])
+    captured = capsys.readouterr()
+    assert code == 0, captured.out + captured.err
+    assert (out / 'harvest.run' / 'plan.json').exists()
+
+
+def test_a_failed_record_lets_the_retry_replace_a_leftover_run_folder(clustered, tmp_path,
+                                                                      capsys, monkeypatch):
+    """Follow-up 2: the "already exists" check ignores a provenance.json whose
+    status is FAILED - a leftover run folder beside one is replaced, not
+    refused."""
+    from ops_metric_harvest import cli
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    out = tmp_path / 'harvest'
+    out.mkdir()
+    (out / 'provenance.json').write_text(json.dumps({"scope_status": "FAILED",
+                                                     "scope_details": ["sign-in failed"]}),
+                                         encoding='utf-8')
+    leftover = out / 'harvest.run' / 'units'
+    leftover.mkdir(parents=True)
+    (leftover / 'stale.json').write_text('{}', encoding='utf-8')
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
+                     'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
+                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     '--days', '1', '--name', 'harvest'])
+    captured = capsys.readouterr()
+    assert code == 0, captured.out + captured.err
+    assert not (out / 'harvest.run' / 'units' / 'stale.json').exists()
+    provenance = json.loads((out / 'provenance.json').read_text(encoding='utf-8'))
+    assert provenance['scope_status'] != 'FAILED'

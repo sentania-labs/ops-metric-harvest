@@ -4,6 +4,7 @@ from getpass import getpass
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 
 from ops_metric_harvest.oie_contract import validate_recipe
@@ -263,9 +264,20 @@ def _run(args):
         if os.path.exists(os.path.join(out, name)):
             print(f'{out}/{name} already exists; the run would overwrite it.', file=sys.stderr)
             return 1
-    if os.path.exists(os.path.join(out, f'{stem}.run')):
-        print(f'{out}/{stem}.run already exists; the run would overwrite it.', file=sys.stderr)
-        return 1
+    run_path = os.path.join(out, f'{stem}.run')
+    if os.path.exists(run_path):
+        # A FAILED provenance means the last attempt died before fetching
+        # anything: its run folder and its record are replaced by the retry,
+        # never a reason to refuse it.
+        try:
+            with open(os.path.join(out, 'provenance.json'), encoding='utf-8') as handle:
+                failed = json.load(handle).get('scope_status') == 'FAILED'
+        except (OSError, ValueError):
+            failed = False
+        if not failed:
+            print(f'{out}/{stem}.run already exists; the run would overwrite it.', file=sys.stderr)
+            return 1
+        shutil.rmtree(run_path)
     try:
         os.makedirs(out, exist_ok=True)
     except OSError as exc:
@@ -273,22 +285,10 @@ def _run(args):
         return 1
     selectors = list(args.cluster or [])
     run_dir = os.path.join(out, f'{stem}.run')
-    try:
-        os.makedirs(out, exist_ok=True)
-        # Reserving the run folder comes before ANY scope file in DIR is
-        # written or deleted: a second concurrent run dies here at the door
-        # instead of replacing the first run's scope files around its plan.
-        os.makedirs(run_dir)
-    except FileExistsError:
-        print(f'{out}/{stem}.run already exists; the run would overwrite it.', file=sys.stderr)
-        return 1
-    except OSError as exc:
-        print(str(exc).splitlines()[0], file=sys.stderr)
-        return 1
-    _clear_stale_scope_files(out)
     client = _connect(args)
     if client is None:
         # Finding 9: as `scope` does, a sign-in failure still records FAILED.
+        # No run folder exists yet: a failed attempt blocks no retry.
         _write_failed_provenance(args, selectors, 'sign-in failed')
         return 1
     try:
@@ -307,6 +307,19 @@ def _run(args):
             if not clusters:
                 print('No clusters selected.', file=sys.stderr)
                 return 1
+        # Reserving the run folder comes after sign-in and cluster selection
+        # (so a failure before them leaves no folder to block a retry) and
+        # before ANY scope file in DIR is written or deleted: a second
+        # concurrent run still dies here at the door.
+        try:
+            os.makedirs(run_dir)
+        except FileExistsError:
+            print(f'{out}/{stem}.run already exists; the run would overwrite it.', file=sys.stderr)
+            return 1
+        except OSError as exc:
+            print(str(exc).splitlines()[0], file=sys.stderr)
+            return 1
+        _clear_stale_scope_files(out)
         prepared = walk_scope(client, clusters, payloads, out)
         write_provenance(out, _redact(scope_provenance(client, clusters, selectors, prepared),
                                       secrets))
