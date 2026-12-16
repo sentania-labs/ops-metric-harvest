@@ -11,6 +11,7 @@ import csv
 import hashlib
 import json
 import os
+import tempfile
 import time
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -844,16 +845,31 @@ def _record_scope(writer: Any, prepared: Dict[str, Any]) -> None:
 def _record_zip_in_provenance(out: str, result: Any) -> None:
     """The provenance record gains the ZIP's file name and status. Nothing
     else in OUT is touched: the crosswalk, the run folder and its scope
-    files stay for as long as the operator keeps them."""
+    files stay for as long as the operator keeps them.
+
+    The update is written to a temp file in the same folder and renamed
+    over the old record, so a write that fails part-way leaves the old
+    provenance whole.
+    """
     prov_path = os.path.join(out, "provenance.json")
-    if os.path.exists(prov_path):
-        with open(prov_path, encoding="utf-8") as handle:
-            provenance = json.load(handle)
-        provenance["zip_file"] = os.path.basename(result.path)
-        provenance["zip_status"] = result.status
-        with open(prov_path, "w", encoding="utf-8") as handle:
+    if not os.path.exists(prov_path):
+        return
+    with open(prov_path, encoding="utf-8") as handle:
+        provenance = json.load(handle)
+    provenance["zip_file"] = os.path.basename(result.path)
+    provenance["zip_status"] = result.status
+    fd, tmp_path = tempfile.mkstemp(dir=out, prefix="provenance.json.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(provenance, handle, indent=2, sort_keys=True)
             handle.write("\n")
+        os.replace(tmp_path, prov_path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 def package_run(out: str, stem: str, plan: Dict[str, Any], prepared: Dict[str, Any],

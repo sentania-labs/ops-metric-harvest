@@ -2802,6 +2802,30 @@ def test_a_failed_coverage_row_makes_the_package_partial(tmp_path):
     assert result2.status == "PARTIAL"
 
 
+def test_a_failed_provenance_update_leaves_the_old_record_whole(tmp_path, monkeypatch):
+    """Finding 4: the provenance update goes to a temp file and is renamed
+    over the old record, so a write that fails part-way leaves the old
+    provenance whole and no temp file behind."""
+    from ops_metric_harvest import oie_batch
+    out, _run_dir = _run_layout(tmp_path, provenance=False)
+    old = {"scope_status": "COMPLETE", "selectors": ["vc-harbor-01/Quay-A"]}
+    with open(out / "provenance.json", "w", encoding="utf-8") as handle:
+        json.dump(old, handle)
+
+    def no_replace(*args, **kwargs):
+        raise OSError("the disk is full")
+
+    monkeypatch.setattr(oie_batch.os, "replace", no_replace)
+    plan = {"units": [], "prop_units": [], "days": 1}
+    prepared = {"scope_status": "COMPLETE", "scope_details": [], "failed_clusters": [],
+                "object_details": [], "omitted_kinds": []}
+    with pytest.raises(OSError):
+        oie_batch.package_run(str(out), "harvest", plan, prepared, [], [])
+    with open(out / "provenance.json", encoding="utf-8") as handle:
+        assert json.load(handle) == old
+    assert sorted(os.listdir(out)) == ["harvest.run", "harvest.zip", "provenance.json"]
+
+
 def test_the_package_records_when_the_session_expired(tmp_path):
     """Rule 8: units stopped on expiry say so - the read-me and the manifest
     carry stopped_because 'the session expired'."""
