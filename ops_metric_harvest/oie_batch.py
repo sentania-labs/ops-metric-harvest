@@ -304,9 +304,11 @@ def _fetch_wildcard_unit(client: Any, unit: Dict[str, Any], directory: str,
         response_bytes = 0
         pairs: List[Dict[str, Any]] = []
         rows = 0
+        requests = 0
         writer = TableWriter("properties.csv", csv_tmp)
         for object_id in unit["objects"]:
             observed_at = int(time.time() * 1000)
+            requests += 1
             answer = client._request("GET", "/resources/" + quote(object_id, safe="") + "/properties")
             response_bytes += len(json.dumps(answer).encode("utf-8"))
             # Only {"property": [...]} is a per-object properties answer.
@@ -345,7 +347,7 @@ def _fetch_wildcard_unit(client: Any, unit: Dict[str, Any], directory: str,
             for key in unit["keys"]:
                 pairs.append({"object_id": object_id, "key": key, "rows": matched[key]})
         digest = writer.close()
-        sidecar = {"rows": rows, "sha256": digest, "pairs": pairs,
+        sidecar = {"rows": rows, "requests": requests, "sha256": digest, "pairs": pairs,
                    "response_bytes": response_bytes,
                    "seconds": time.perf_counter() - started}
         with open(json_tmp, "w", encoding="utf-8") as handle:

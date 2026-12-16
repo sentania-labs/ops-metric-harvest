@@ -2142,6 +2142,7 @@ def test_a_wildcard_unit_asks_one_get_per_object_and_matches_the_instance(tmp_pa
     path = os.path.join(str(tmp_path), unit["id"] + ".csv")
     assert validate_csv_file(path, file_name="properties.csv") == 4
     assert sidecar["rows"] == 4
+    assert sidecar["requests"] == 2  # the GETs the unit made
     assert sidecar["pairs"] == [
         {"object_id": VM_A, "key": "virtualDisk:*|datastore", "rows": 3},
         {"object_id": VM_B, "key": "virtualDisk:*|datastore", "rows": 1},
