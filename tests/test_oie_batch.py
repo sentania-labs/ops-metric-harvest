@@ -1583,3 +1583,86 @@ def test_fetch_property_unit_absent_objects_write_nothing_and_bad_answers_fail(t
         assert sorted(n for n in os.listdir(tmp_path) if n != 'failed') == [
             unit["id"] + ".csv", unit["id"] + ".json"]
         session.logout()
+
+
+def _write_prop_sidecar(units_dir, unit, pairs):
+    with open(os.path.join(units_dir, unit["id"] + ".json"), "w", encoding="utf-8") as handle:
+        json.dump({"rows": len(pairs), "sha256": "0" * 64,
+                   "pairs": pairs, "response_bytes": 1, "seconds": 0.0}, handle)
+
+
+def test_build_coverage_adds_one_row_per_planned_property_pair(tmp_path):
+    """Step 3: one row per (object, property key) in the plan's property units;
+    returned, empty and unsupported follow the sidecar; every metric-only
+    column is left empty."""
+    from ops_metric_harvest.oie_batch import build_coverage
+    from ops_metric_harvest.oie_csv import format_row
+    units_dir, statkeys_dir = tmp_path / 'units', tmp_path / 'run'
+    units_dir.mkdir()
+    plan = build_plan(_objects(VM_A), {"VirtualMachine": ["cpu|usage_average"]}, EPOCH_MS,
+                      days=1,
+                      property_fields={"VirtualMachine": ["summary|hostname",
+                                                          "summary|numCpuCore",
+                                                          "summary|absent"]})
+    metric_unit, prop_unit = plan["units"][0], plan["prop_units"][0]
+    _write_statkeys(str(statkeys_dir), VM_A, ["cpu|usage_average"])
+    _write_sidecar(str(units_dir), metric_unit,
+                   [_pair(VM_A, "cpu|usage_average", [metric_unit["begin"] + 299999])])
+    _write_prop_sidecar(str(units_dir), prop_unit, [
+        {"object_id": VM_A, "key": "summary|hostname", "empty": False},
+        {"object_id": VM_A, "key": "summary|numCpuCore", "empty": True},
+    ])
+    rows = build_coverage(plan, str(units_dir), str(statkeys_dir), {})
+    properties = [row for row in rows if row["field_type"] == "property"]
+    assert [(row["object_id"], row["field_key"], row["outcome"]) for row in properties] == [
+        (VM_A, "summary|hostname", "returned"),
+        (VM_A, "summary|numCpuCore", "empty"),
+        (VM_A, "summary|absent", "unsupported"),
+    ]
+    for row in properties:
+        assert row["pass"] == 1
+        # Every metric-only column is empty on a property row.
+        for column in ("samples", "first_timestamp", "last_timestamp", "requested_rollup",
+                       "requested_interval_seconds", "actual_interval_seconds",
+                       "largest_gap_seconds", "conflicts"):
+            assert row.get(column) is None, column
+        format_row("coverage.csv", row)
+    # A property row with a metric column filled is refused by the contract.
+    with pytest.raises(ValueError):
+        format_row("coverage.csv", dict(properties[0], samples=1))
+    # The metric row is untouched by all of this.
+    metrics = [row for row in rows if row["field_type"] == "metric"]
+    assert metrics[0]["outcome"] == "returned" and metrics[0]["samples"] == 1
+
+
+def test_build_coverage_property_denial_stays_inside_its_unit(tmp_path):
+    """T3: a 403 on one property unit denies every pair in THAT unit; metric
+    rows and the other property unit's pairs are unaffected."""
+    from ops_metric_harvest.oie_batch import build_coverage
+    units_dir, statkeys_dir = tmp_path / 'units', tmp_path / 'run'
+    units_dir.mkdir()
+    plan = build_plan(_objects(VM_A, VM_B), {"VirtualMachine": ["cpu|usage_average"]},
+                      EPOCH_MS, days=1,
+                      property_fields={"VirtualMachine": ["summary|hostname"]})
+    # Two property chunks: cut the one planned unit in two by hand is not the
+    # way; instead give the plan a second kind so a second unit exists.
+    plan["prop_units"].append({"id": "props-HostSystem-001", "kind": "HostSystem",
+                               "keys": ["sys|shortVersion"], "objects": [VM_A]})
+    metric_unit, prop_vm, prop_host = plan["units"][0], plan["prop_units"][0], plan["prop_units"][1]
+    _write_statkeys(str(statkeys_dir), VM_A, ["cpu|usage_average"])
+    _write_statkeys(str(statkeys_dir), VM_B, ["cpu|usage_average"])
+    _write_sidecar(str(units_dir), metric_unit, [])
+    _write_prop_sidecar(str(units_dir), prop_vm,
+                        [{"object_id": VM_A, "key": "summary|hostname", "empty": False}])
+    errors = {prop_host["id"]: "denied"}
+    rows = build_coverage(plan, str(units_dir), str(statkeys_dir), errors)
+    by_pair = {(row["field_type"], row["object_id"], row["field_key"]): row["outcome"]
+               for row in rows}
+    assert by_pair[("property", VM_A, "sys|shortVersion")] == "denied"
+    # The other property unit is unaffected, and VM_B simply has no such
+    # property: unsupported, from the unit that DID run.
+    assert by_pair[("property", VM_A, "summary|hostname")] == "returned"
+    assert by_pair[("property", VM_B, "summary|hostname")] == "unsupported"
+    # Metrics unaffected: the unit ran and came back empty.
+    assert by_pair[("metric", VM_A, "cpu|usage_average")] == "empty"
+    assert by_pair[("metric", VM_B, "cpu|usage_average")] == "empty"

@@ -427,7 +427,7 @@ def build_coverage(plan: Dict[str, Any], units_dir: str, statkeys_dir: str,
     units plus one spacing per pair of consecutive days that both hold samples.
     """
     sidecars: Dict[str, Any] = {}
-    for unit in plan["units"]:
+    for unit in list(plan["units"]) + list(plan.get("prop_units") or []):
         path = os.path.join(units_dir, unit["id"] + ".json")
         try:
             with open(path, encoding="utf-8") as handle:
@@ -511,4 +511,32 @@ def build_coverage(plan: Dict[str, Any], units_dir: str, statkeys_dir: str,
         else:
             row["outcome"] = "unsupported"
         rows.append(row)
+
+    # The plan's property units: one row per (object, property key), field_type
+    # "property", every metric-only column left empty. Outcome, first match
+    # wins: a denied unit, then a failed or not-attempted one, then the pair
+    # written and not empty ("returned"), written but empty ("empty"), and
+    # otherwise "unsupported".
+    for unit in plan.get("prop_units") or []:
+        status, sidecar = _unit_status(unit, sidecars, unit_errors)
+        written = {(pair.get("object_id"), pair.get("key")): pair
+                   for pair in (sidecar or {}).get("pairs") or []}
+        for object_id in unit["objects"]:
+            for key in unit["keys"]:
+                row: Dict[str, Any] = {"pass": 1, "object_id": object_id,
+                                       "field_type": "property", "field_key": key}
+                if status == "denied":
+                    row["outcome"], row["detail"] = "denied", "forbidden"
+                elif status in ("failed", "not_attempted", "expired"):
+                    row["outcome"] = "failed"
+                    row["detail"] = {"failed": "unit failed",
+                                     "not_attempted": "not attempted",
+                                     "expired": "session expired"}[status]
+                elif (object_id, key) in written and not written[(object_id, key)].get("empty"):
+                    row["outcome"] = "returned"
+                elif (object_id, key) in written:
+                    row["outcome"] = "empty"
+                else:
+                    row["outcome"] = "unsupported"
+                rows.append(row)
     return rows
