@@ -23,7 +23,7 @@ import time
 from urllib.parse import quote
 
 from .client import RequestCancelledError, SessionExpiredError
-from .engine import Cancelled, ExportPlan, history, object_name, properties, reporter, split_key
+from .engine import Cancelled, ExportPlan, decode_stat_keys, history, object_name, properties, reporter, split_key
 from .oie_contract import OIE_ROLLUP_VALUES
 from .oie_csv import TableWriter, classify_property_value, format_row
 from .oie_export import ExportResult, ExportWriter
@@ -271,7 +271,11 @@ class ScaleRun:
         return row, fragment, writer.rows, sha
 
     def _metric(self, reads, plan, key, field, writer, row):
-        available = reads._request('GET', '/resources/' + quote(plan.obj['identifier'], safe='') + '/statkeys')
+        # A malformed statkeys answer raises ValueError here: the pair is failed
+        # discovery, never "unsupported". An unsupported key is one the object
+        # does not list; a listed key with no samples stays "empty" below.
+        available = decode_stat_keys(
+            reads._request('GET', '/resources/' + quote(plan.obj['identifier'], safe='') + '/statkeys'))
         if key not in available:
             row['outcome'] = 'unsupported'
             return

@@ -37,6 +37,27 @@ def split_key(key):
     return (category + sep + tail, instance) if colon else (key, '')
 
 
+def decode_stat_keys(answer):
+    """The stat keys one object lists, from the real ``{"stat-key": [{"key"}]}`` wrapper.
+
+    Instanced keys come back in full, colon and spaces included. A flat list of key
+    strings is also accepted, the shape existing fixtures and stubs answer with. A
+    malformed answer raises ``ValueError``: failed discovery, never "unsupported".
+    """
+    if isinstance(answer, list):
+        return [str(key) for key in answer]
+    entries = answer.get('stat-key') if isinstance(answer, dict) else None
+    if not isinstance(entries, list):
+        raise ValueError('Statkeys answer is not a {"stat-key": [...]} wrapper')
+    keys = []
+    for entry in entries:
+        key = entry.get('key') if isinstance(entry, dict) else None
+        if not isinstance(key, str):
+            raise ValueError('A statkeys entry carries no key')
+        keys.append(key)
+    return keys
+
+
 def _reporter(obj):
     """The adapter instance that reports on an object.
 
@@ -175,7 +196,11 @@ class Inventory:
         check_cancel(stop)
         metrics = self.client._request('GET', path + '/statkeys').get('resourceTypeAttributes', [])
         check_cancel(stop)
-        keys = self.client._request('GET', '/resources/' + quote(obj['identifier'], safe='') + '/statkeys')
+        try:
+            keys = decode_stat_keys(self.client._request('GET', '/resources/' + quote(obj['identifier'], safe='') + '/statkeys'))
+        except ValueError as error:
+            # A malformed answer is failed discovery, never "unsupported".
+            return [], [], error
         catalog = {entry['key']: entry for entry in metrics}
         # Full keys are returned by the object, never invented from the catalogue.
         groups = {}
@@ -216,7 +241,9 @@ class Inventory:
         props = self.client._request('GET', path + '/properties').get('resourceTypeAttributes', [])
         check_cancel(stop)
         actual = self.client._request('GET', '/resources/' + quote(obj['identifier'], safe='') + '/properties')
-        available = {p['name'] for p in actual}
+        # The real answer is an envelope: {"property": [{"name", "value"}], "resourceId"}.
+        rows = actual.get('property', []) if isinstance(actual, dict) else actual
+        available = {p['name'] for p in rows}
         values = properties(self.client, obj, sorted(available)) if available else {}
         catalogue = {p['key']: p for p in props}
         prop_rows = []

@@ -9,7 +9,7 @@ from uuid import UUID
 import pytest
 
 from ops_metric_harvest.session import Session
-from ops_metric_harvest.engine import Inventory, ExportPlan, export_object, metric_samples
+from ops_metric_harvest.engine import Inventory, ExportPlan, export_object, metric_samples, history
 from ops_metric_harvest.oie_fixtures import EPOCH_MS
 from ops_metric_harvest.oie_csv import validate_csv_file
 from tests.fixtures.oie_http import serve_fixture
@@ -159,6 +159,44 @@ def test_uuid_identity_roundtrip_and_non_vmware_kind(connected):
     metrics, props, error = inv.fields(obj)
     assert error is None
     assert metrics and props
+
+
+def test_field_discovery_reads_the_real_statkeys_wrapper(connected):
+    session, _, _, _ = connected
+    inv = Inventory(session.client)
+    obj = next(o for o in inv.search('web-04') if o['resourceKey']['resourceKindKey'] == 'VirtualMachine')
+    metrics, _props, error = inv.fields(obj)
+    assert error is None
+    by_key = {m['key']: m for m in metrics}
+    # The wrapper decodes to real keys: the literal 'stat-key' is never a field, and
+    # a full instance key with colon and spaces survives discovery and fetches.
+    assert 'stat-key' not in by_key
+    full = 'virtualDisk:Aggregate of all instances|commandsAveraged_average'
+    group = by_key['virtualDisk:*|commandsAveraged_average']
+    assert group['keys'] == [full] and group['instances'] == ['Aggregate of all instances']
+    stats = history(session.client, obj, full, EPOCH_MS - 3600000, EPOCH_MS, 'NONE', None)
+    assert stats and all(len(stat['timestamps']) for stat in stats)
+
+
+def test_a_malformed_statkeys_answer_fails_field_discovery(connected):
+    session, _, _, control = connected
+    inv = Inventory(session.client)
+    obj = next(o for o in inv.search('web-04') if o['resourceKey']['resourceKindKey'] == 'VirtualMachine')
+    control['override'] = (lambda method, path, body: path.endswith('/statkeys') and path.startswith('/resources/'),
+                           {'not': 'a wrapper'})
+    metrics, props, error = inv.fields(obj)
+    assert error is not None and not metrics and not props
+
+
+def test_property_fields_reads_the_real_envelope(connected):
+    session, _, _, _ = connected
+    inv = Inventory(session.client)
+    obj = next(o for o in inv.search('web-01') if o['resourceKey']['resourceKindKey'] == 'VirtualMachine')
+    metrics, props, error = inv.fields(obj)
+    # The {"property": [...], "resourceId"} envelope decodes without crashing.
+    assert error is None and props
+    by_key = {p['key']: p for p in props}
+    assert by_key['summary|guest|fullName']['value'] == 'Ubuntu 22.04.3 LTS'
 
 
 def test_samples_deduplicate_trim_and_keep_conflicts():
