@@ -263,3 +263,115 @@ def discover_stat_keys(client: Any, object_id: str, directory: str) -> Optional[
         except OSError:
             pass
         return None
+
+
+def _unit_status(unit: Dict[str, Any], sidecars: Dict[str, Any],
+                 unit_errors: Dict[str, str]) -> Tuple[str, Optional[Dict[str, Any]]]:
+    """One unit's standing: the sidecar if it exists, else its entry in
+    ``unit_errors`` ("denied" or "failed"), else "not_attempted"."""
+    sidecar = sidecars.get(unit["id"])
+    if sidecar is not None:
+        return "ok", sidecar
+    error = unit_errors.get(unit["id"], "not_attempted")
+    return error, None
+
+
+def build_coverage(plan: Dict[str, Any], units_dir: str, statkeys_dir: str,
+                   unit_errors: Dict[str, str]) -> List[Dict[str, Any]]:
+    """One coverage row per (object, key) pair in the plan, in plan order.
+
+    A pure function over the files: the plan, the unit sidecars in ``units_dir``,
+    the statkeys files in ``statkeys_dir`` and ``unit_errors``. The rows come
+    from the plan, never from the answers. The outcome is decided first match
+    wins: a denied unit holding the pair, then a failed or not-attempted one,
+    then samples anywhere, then a failed key discovery, then the key listed for
+    the object ("empty"), then "unsupported". A returned pair carries the sums
+    and the range, and its cadence adds up the spacing histograms of all its
+    units plus one spacing per pair of consecutive days that both hold samples.
+    """
+    sidecars: Dict[str, Any] = {}
+    for unit in plan["units"]:
+        path = os.path.join(units_dir, unit["id"] + ".json")
+        try:
+            with open(path, encoding="utf-8") as handle:
+                sidecars[unit["id"]] = json.load(handle)
+        except (OSError, ValueError):
+            pass  # no sidecar, or an unreadable one: the unit failed
+
+    # The pairs, in plan order, exactly once each.
+    pairs: List[Tuple[str, str]] = []
+    seen = set()
+    for unit in plan["units"]:
+        for object_id in unit["objects"]:
+            for key in unit["keys"]:
+                if (object_id, key) not in seen:
+                    seen.add((object_id, key))
+                    pairs.append((object_id, key))
+
+    statkeys_cache: Dict[str, Optional[List[str]]] = {}
+
+    def statkeys_for(object_id: str) -> Optional[List[str]]:
+        if object_id not in statkeys_cache:
+            try:
+                with open(os.path.join(statkeys_dir, 'statkeys', object_id + '.json'),
+                          encoding="utf-8") as handle:
+                    keys = json.load(handle)
+                statkeys_cache[object_id] = keys if isinstance(keys, list) else None
+            except (OSError, ValueError):
+                statkeys_cache[object_id] = None
+        return statkeys_cache[object_id]
+
+    rows: List[Dict[str, Any]] = []
+    for object_id, key in pairs:
+        holding = [(unit, _unit_status(unit, sidecars, unit_errors)) for unit in plan["units"]]
+        row: Dict[str, Any] = {"pass": 1, "object_id": object_id, "field_type": "metric",
+                               "field_key": key, "requested_rollup": "AVG",
+                               "requested_interval_seconds": INTERVAL_SECONDS}
+        denied = any(status == "denied" for _unit, (status, _sidecar) in holding)
+        bad = [(unit, status) for unit, (status, _sidecar) in holding
+               if status in ("failed", "not_attempted")]
+        entries = []
+        for unit, (status, sidecar) in holding:
+            if status != "ok":
+                continue
+            for pair in (sidecar or {}).get("pairs") or []:
+                if pair.get("object_id") == object_id and pair.get("key") == key:
+                    entries.append((unit, pair))
+        if denied:
+            row["outcome"], row["detail"] = "denied", "forbidden"
+        elif bad:
+            row["outcome"] = "failed"
+            row["detail"] = "unit failed" if bad[0][1] == "failed" else "not attempted"
+        elif any(int(pair.get("rows") or 0) > 0 for _unit, pair in entries):
+            row["outcome"] = "returned"
+            row["samples"] = sum(int(pair.get("rows") or 0) for _unit, pair in entries)
+            row["first_timestamp"] = min(pair["first_timestamp"] for _unit, pair in entries)
+            row["last_timestamp"] = max(pair["last_timestamp"] for _unit, pair in entries)
+            row["conflicts"] = sum(int(pair.get("conflicts") or 0) for _unit, pair in entries)
+            # The cadence: every within-unit spacing, plus one spacing across each
+            # pair of consecutive days that both hold samples for this pair.
+            histogram: Dict[int, int] = {}
+            for _unit, pair in entries:
+                for spacing, count in (pair.get("gap_histogram") or {}).items():
+                    histogram[int(spacing)] = histogram.get(int(spacing), 0) + int(count)
+            for index in range(len(holding) - 1):
+                here = next((pair for unit, pair in entries if unit is holding[index][0]), None)
+                there = next((pair for unit, pair in entries if unit is holding[index + 1][0]), None)
+                if here is None or there is None:
+                    continue
+                spacing = (int(there["first_timestamp"]) - int(here["last_timestamp"])) // 1000
+                histogram[spacing] = histogram.get(spacing, 0) + 1
+            if histogram:
+                # The modal spacing wins; a tie goes to the smaller (as oie_run.py
+                # does near line 348: ORDER BY count DESC, seconds LIMIT 1).
+                best = max(histogram.values())
+                row["actual_interval_seconds"] = min(s for s in histogram if histogram[s] == best)
+                row["largest_gap_seconds"] = max(histogram)
+        elif statkeys_for(object_id) is None:
+            row["outcome"], row["detail"] = "failed", "key discovery failed"
+        elif key in statkeys_for(object_id):
+            row["outcome"] = "empty"
+        else:
+            row["outcome"] = "unsupported"
+        rows.append(row)
+    return rows

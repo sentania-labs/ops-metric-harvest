@@ -891,3 +891,187 @@ def test_discover_failures_return_none_and_leave_no_file(tmp_path):
         with pytest.raises(SessionExpiredError):
             discover_stat_keys(session.client, obj["identifier"], str(tmp_path))
         session.logout()
+
+
+# ---------------------------------------------------------------------------
+# Step 3: build_coverage, a pure function over the plan and the files.
+# ---------------------------------------------------------------------------
+
+VM_A = "11111111-1111-4111-8111-111111111111"
+VM_B = "22222222-2222-4222-8222-222222222222"
+
+
+def _plan_for(obj_ids, keys, days=1):
+    return build_plan([{"id": i, "adapter_kind": "VMWARE", "kind": "VirtualMachine"}
+                       for i in obj_ids],
+                      {"VirtualMachine": list(keys)}, EPOCH_MS, days=days)
+
+
+def _write_sidecar(units_dir, unit, pairs):
+    with open(os.path.join(units_dir, unit["id"] + ".json"), "w", encoding="utf-8") as handle:
+        json.dump({"rows": sum(pair["rows"] for pair in pairs), "sha256": "0" * 64,
+                   "pairs": pairs, "response_bytes": 1, "seconds": 0.0}, handle)
+
+
+def _pair(obj_id, key, stamps):
+    """A sidecar pair entry: stamps are absolute epoch milliseconds."""
+    stamps = sorted(stamps)
+    histogram = {}
+    for index in range(len(stamps) - 1):
+        gap = str((stamps[index + 1] - stamps[index]) // 1000)
+        histogram[gap] = histogram.get(gap, 0) + 1
+    return {"object_id": obj_id, "key": key, "rows": len(stamps),
+            "first_timestamp": stamps[0], "last_timestamp": stamps[-1],
+            "conflicts": 0, "gap_histogram": histogram}
+
+
+def _write_statkeys(statkeys_dir, obj_id, keys):
+    directory = os.path.join(statkeys_dir, "statkeys")
+    os.makedirs(directory, exist_ok=True)
+    with open(os.path.join(directory, obj_id + ".json"), "w", encoding="utf-8") as handle:
+        json.dump(keys, handle)
+
+
+def _assert_contract_rows(rows):
+    """Step 3.6: every row passes format_row, with the constants of step 3.2."""
+    from ops_metric_harvest.oie_csv import format_row
+    for row in rows:
+        cells = format_row("coverage.csv", row)
+        assert len(cells) == 14
+        assert row["pass"] == 1 and row["field_type"] == "metric"
+        assert row["requested_rollup"] == "AVG" and row["requested_interval_seconds"] == 300
+
+
+def test_build_coverage_one_row_per_plan_pair(tmp_path):
+    """T1: a powered-off object and a listed-but-sampleless key are "empty"; a
+    misspelled key is "unsupported" on every object; nothing is missing."""
+    from ops_metric_harvest.oie_batch import build_coverage
+    units_dir, statkeys_dir = tmp_path / "units", tmp_path / "run"
+    units_dir.mkdir()
+    plan = _plan_for([VM_A, VM_B], ["cpu|usage_average", "cpu|misspelled"])
+    # A is powered off: it lists its keys but returns nothing. B returns samples.
+    _write_statkeys(str(statkeys_dir), VM_A, ["cpu|usage_average"])
+    _write_statkeys(str(statkeys_dir), VM_B, ["cpu|usage_average"])
+    unit = plan["units"][0]
+    _write_sidecar(str(units_dir), unit, [_pair(VM_B, "cpu|usage_average",
+                                                [unit["begin"] + 299999,
+                                                 unit["begin"] + 599999])])
+    rows = build_coverage(plan, str(units_dir), str(statkeys_dir), {})
+    # One row per (object, key) pair in the plan, in plan order.
+    assert [(row["object_id"], row["field_key"], row["outcome"]) for row in rows] == [
+        (VM_A, "cpu|usage_average", "empty"),
+        (VM_A, "cpu|misspelled", "unsupported"),
+        (VM_B, "cpu|usage_average", "returned"),
+        (VM_B, "cpu|misspelled", "unsupported"),
+    ]
+    returned = rows[2]
+    assert returned["samples"] == 2 and returned["first_timestamp"] == unit["begin"] + 299999
+    assert returned["last_timestamp"] == unit["begin"] + 599999 and returned["conflicts"] == 0
+    assert returned["actual_interval_seconds"] == 300
+    assert "samples" not in rows[0] or rows[0].get("samples") is None
+    _assert_contract_rows(rows)
+
+
+def test_build_coverage_hole_across_midnight_is_one_gap(tmp_path):
+    """T2: the last sample of day 1 at 22:59:59.999 and the first of day 2 at
+    01:04:59.999 leave one 7500-second hole, not a per-day one."""
+    from ops_metric_harvest.oie_batch import build_coverage
+    units_dir, statkeys_dir = tmp_path / "units", tmp_path / "run"
+    units_dir.mkdir()
+    plan = _plan_for([VM_A], ["cpu|usage_average"], days=2)
+    _write_statkeys(str(statkeys_dir), VM_A, ["cpu|usage_average"])
+    day1, day2 = plan["units"]
+    # 300-second cadence within each day; day 1 ends at 22:59:59.999, day 2
+    # begins its samples at 01:04:59.999.
+    day1_stamps = [day1["begin"] + k * 300000 + 299999 for k in range(1, 276)]
+    day2_stamps = [day2["begin"] + k * 300000 + 3899999 for k in range(0, 10)]
+    assert day1_stamps[-1] - day1["begin"] == 82799999  # 22:59:59.999
+    _write_sidecar(str(units_dir), day1, [_pair(VM_A, "cpu|usage_average", day1_stamps)])
+    _write_sidecar(str(units_dir), day2, [_pair(VM_A, "cpu|usage_average", day2_stamps)])
+    rows = build_coverage(plan, str(units_dir), str(statkeys_dir), {})
+    row = rows[0]
+    assert row["outcome"] == "returned"
+    assert row["samples"] == len(day1_stamps) + len(day2_stamps)
+    assert row["actual_interval_seconds"] == 300
+    assert row["largest_gap_seconds"] == 7500
+    _assert_contract_rows(rows)
+
+
+def test_build_coverage_denied_beats_samples_in_other_units(tmp_path):
+    """T3: a unit that failed with 403 gives "denied" for every pair in it,
+    even pairs that have samples in other days."""
+    from ops_metric_harvest.oie_batch import build_coverage
+    units_dir, statkeys_dir = tmp_path / "units", tmp_path / "run"
+    units_dir.mkdir()
+    plan = _plan_for([VM_A], ["cpu|usage_average", "mem|usage"], days=2)
+    _write_statkeys(str(statkeys_dir), VM_A, ["cpu|usage_average", "mem|usage"])
+    day1, day2 = plan["units"]
+    # Day 1 was refused; only day 2 came back, and only with cpu samples.
+    _write_sidecar(str(units_dir), day2, [_pair(VM_A, "cpu|usage_average",
+                                                [day2["begin"] + 299999])])
+    rows = build_coverage(plan, str(units_dir), str(statkeys_dir), {day1["id"]: "denied"})
+    assert [row["outcome"] for row in rows] == ["denied", "denied"]
+    assert all(row["object_id"] == VM_A for row in rows)
+    _assert_contract_rows(rows)
+
+
+def test_build_coverage_failed_and_not_attempted_units(tmp_path):
+    """A failed unit is "failed"; a unit with no sidecar and no entry is
+    "failed" with detail "not attempted"."""
+    from ops_metric_harvest.oie_batch import build_coverage
+    units_dir, statkeys_dir = tmp_path / "units", tmp_path / "run"
+    units_dir.mkdir()
+    plan = _plan_for([VM_A], ["cpu|usage_average"], days=2)
+    _write_statkeys(str(statkeys_dir), VM_A, ["cpu|usage_average"])
+    day1, day2 = plan["units"]
+    # Day 1 came back with no samples; day 2 never got its turn. One pair, one row.
+    _write_sidecar(str(units_dir), day1, [])
+    rows = build_coverage(plan, str(units_dir), str(statkeys_dir), {})
+    assert [row["outcome"] for row in rows] == ["failed"]
+    assert [row["detail"] for row in rows] == ["not attempted"]
+    _assert_contract_rows(rows)
+    # A unit that failed with anything but 403 is "failed" too, detail "unit
+    # failed", even where the other day returned samples.
+    os.remove(os.path.join(str(units_dir), day1["id"] + ".json"))
+    _write_sidecar(str(units_dir), day2,
+                   [_pair(VM_A, "cpu|usage_average", [day2["begin"] + 299999])])
+    rows = build_coverage(plan, str(units_dir), str(statkeys_dir), {day1["id"]: "failed"})
+    assert [row["outcome"] for row in rows] == ["failed"]
+    assert [row["detail"] for row in rows] == ["unit failed"]
+    _assert_contract_rows(rows)
+
+
+def test_build_coverage_no_samples_no_statkeys_file_is_failed(tmp_path):
+    """T4: a pair with zero samples and no statkeys file is "failed", never
+    "empty"."""
+    from ops_metric_harvest.oie_batch import build_coverage
+    units_dir, statkeys_dir = tmp_path / "units", tmp_path / "run"
+    units_dir.mkdir()
+    plan = _plan_for([VM_A], ["cpu|usage_average"])
+    # A unit that fetched fine but came back empty, and no statkeys file for the
+    # object: the pair is failed, not empty.
+    _write_sidecar(str(units_dir), plan["units"][0], [])
+    rows = build_coverage(plan, str(units_dir), str(statkeys_dir), {})
+    assert rows[0]["outcome"] == "failed"
+    assert rows[0]["detail"] == "key discovery failed"
+    _assert_contract_rows(rows)
+
+
+def test_build_coverage_cadence_tie_goes_to_the_smaller_spacing(tmp_path):
+    """A tie in the spacing histogram goes to the smaller spacing, as oie_run.py
+    does near line 348."""
+    from ops_metric_harvest.oie_batch import build_coverage
+    units_dir, statkeys_dir = tmp_path / "units", tmp_path / "run"
+    units_dir.mkdir()
+    plan = _plan_for([VM_A], ["cpu|usage_average"])
+    _write_statkeys(str(statkeys_dir), VM_A, ["cpu|usage_average"])
+    unit = plan["units"][0]
+    base = unit["begin"] + 299999
+    _write_sidecar(str(units_dir), unit,
+                   [_pair(VM_A, "cpu|usage_average",
+                          [base, base + 300000, base + 900000, base + 1200000, base + 1800000])])
+    rows = build_coverage(plan, str(units_dir), str(statkeys_dir), {})
+    # Gaps 300, 600, 300, 600: a tie, and 300 wins.
+    assert rows[0]["actual_interval_seconds"] == 300
+    assert rows[0]["largest_gap_seconds"] == 600
+    _assert_contract_rows(rows)
