@@ -1633,6 +1633,63 @@ def test_run_coverage_says_session_expired_after_a_401_on_a_stats_query(clustere
                             for row in coverage)
 
 
+def test_an_expiry_during_discovery_replays_that_object_and_the_run_finishes(
+        clustered, tmp_path, capsys, monkeypatch):
+    """Rule 5: a session expiry on an object's discovery request gets one
+    sign-in and one replay of that request; the run finishes as if nothing
+    had happened, and the records count both sign-ins."""
+    import zipfile
+    from ops_metric_harvest import cli
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    discovery = []
+
+    def expire_on_the_third_discovery(method, path, body):
+        # Called for every request before it is served. When the 3rd
+        # per-object statkeys request arrives, arming the option with 0
+        # expires this very request - whatever the walk asked before it,
+        # the count starts where the option is set.
+        if path.startswith('/resources/') and path.endswith('/statkeys'):
+            discovery.append(path)
+            if len(discovery) == 3:
+                control['expire_after'] = 0
+        return 0
+
+    control['delay'] = expire_on_the_third_discovery
+    out = tmp_path / 'harvest'
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    mark = len(calls)
+    try:
+        code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
+                         'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
+                         _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                         '--days', '2', '--name', 'harvest'])
+    finally:
+        control['delay'] = 0
+        control['expire_after'] = None
+        control['expire_served'] = 0
+        control['expire_done'] = False
+    captured = capsys.readouterr()
+    assert code == 0, captured.out + captured.err
+    run_calls = calls[mark:]
+    # Exactly two sign-ins: the first, and the one that healed the expiry.
+    assert sum(1 for _method, path in run_calls if path == '/auth/token/acquire') == 2
+    lines = [line for line in captured.out.splitlines() if line.strip()]
+    assert lines.count('Session expired; signed in again.') == 1
+    # Every planned object still holds its key file, the replayed one included.
+    run_dir = out / 'harvest.run'
+    with open(run_dir / 'plan.json', encoding='utf-8') as handle:
+        plan = json.load(handle)
+    planned = {object_id for unit in plan['units'] for object_id in unit['objects']}
+    keys = {name[:-len('.json')] for name in os.listdir(run_dir / 'statkeys')}
+    assert keys == planned
+    # Both records count the run's two sign-ins.
+    with zipfile.ZipFile(out / 'harvest.zip') as archive:
+        assert json.loads(archive.read('manifest.json'))['sign_ins'] == 2
+    with open(out / 'harvest.provenance.json', encoding='utf-8') as handle:
+        assert json.load(handle)['sign_ins'] == 2
+
+
 # ---------------------------------------------------------------------------
 # Batch part 4: latest properties.
 # ---------------------------------------------------------------------------

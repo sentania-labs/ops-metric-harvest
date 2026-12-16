@@ -153,12 +153,12 @@ def serve_fixture(size='small', delay=0, ssl_context=None, version="9.1.2"):
     control = {'delay': delay, 'failure': None, 'shapes': set(), 'override': None,
                'stall': None, 'bodies': None, 'case_mangle': None,
                # 'expire_after': N answers the first N token-holding requests
-               # and then expires the token once - the (N+1)th gets the
-               # captured 401 expired-token body, and every request after it
-               # is served again, as after a sign-in. 'refuse_sign_in': the
-               # next POST /auth/token/acquire is refused with a 401, once.
-               # Tests reset 'expire_after' (and the internal counters below)
-               # when they are done with the option.
+               # made after the option is set and then expires the token
+               # once - the (N+1)th gets the captured 401 expired-token body,
+               # and every request after it is served again, as after a
+               # sign-in. 'refuse_sign_in': the next POST /auth/token/acquire
+               # is refused with a 401, once. Tests reset 'expire_after' (and
+               # the internal counters below) when they are done.
                'expire_after': None, 'expire_served': 0, 'expire_done': False,
                'refuse_sign_in': False}
     class Handler(BaseHTTPRequestHandler):
@@ -210,7 +210,8 @@ def serve_fixture(size='small', delay=0, ssl_context=None, version="9.1.2"):
                     control['refuse_sign_in'] = False
                     raise FixtureError(401, 'Invalid credentials')
                 expiry = control['expire_after']
-                if expiry and self.headers.get('Authorization') and not control['expire_done']:
+                if expiry is not None and self.headers.get('Authorization') \
+                        and not control['expire_done']:
                     # Only a request holding a token counts; the sign-in
                     # itself never does.
                     control['expire_served'] += 1

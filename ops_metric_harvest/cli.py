@@ -233,7 +233,7 @@ def _run(args):
     """Walk the scope, plan the batch, and fetch every unit: the headless run."""
     import time
     from typing import List
-    from ops_metric_harvest.client import OpsClientError
+    from ops_metric_harvest.client import OpsClientError, SessionExpiredError
     from ops_metric_harvest.oie_batch import (build_coverage, build_plan,
                                               check_wildcard_key, discover_stat_keys,
                                               load_metric_fields, package_run,
@@ -395,7 +395,16 @@ def _run(args):
                     planned_objects.append(object_id)
         discovered = 0
         for object_id in planned_objects:
-            if discover_stat_keys(client, object_id, run_dir, secrets=secrets) is not None:
+            try:
+                keys = discover_stat_keys(client, object_id, run_dir, secrets=secrets)
+            except SessionExpiredError:
+                # The same treatment a unit gets: one sign-in and one replay
+                # of THIS object's discovery request. A refusal by the server,
+                # or a replay that expires again, travels on to the run's
+                # failure handling, exactly as an expiry did before.
+                re_sign_in()
+                keys = discover_stat_keys(client, object_id, run_dir, secrets=secrets)
+            if keys is not None:
                 discovered += 1
         summary = run_metric_units(client, plan, os.path.join(run_dir, 'units'),
                                    progress=on_progress, relogin=re_sign_in)
