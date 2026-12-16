@@ -124,7 +124,9 @@ def test_adapters_name_the_two_adapter_instances_the_resources_refer_to(server):
     assert set(payload) == {"adapterInstancesInfoDto"}
     named = {row["id"]: row["resourceKey"]["name"] for row in payload["adapterInstancesInfoDto"]}
     assert named == {"ai-0001": "vc-harbor-01", "ai-0002": "sa-harbor-01"}
-    sources = {row["adapterInstanceId"] for row in server.handle("GET", "/resources", {"pageSize": 1000})["resourceList"]}
+    sources = {state["adapterInstanceId"]
+               for row in server.handle("GET", "/resources", {"pageSize": 1000})["resourceList"]
+               for state in row["resourceStatusStates"]}
     assert sources <= set(named)
 
 
@@ -152,8 +154,17 @@ def test_release_returns_a_uuid(server):
 
 def test_version_current_shape(server):
     payload = server.handle("GET", "/versions/current")
-    assert set(payload) == {"releaseName", "major", "minor", "minorMinor", "patch", "buildNumber"}
-    assert payload["releaseName"] == "9.1.0"
+    # The 9.1.2 answer, keys for keys as the real server sends them.
+    assert set(payload) == {"buildNumber", "description", "humanlyReadableReleaseDate",
+                            "major", "minor", "minorMinor", "patch", "releaseName", "releasedDate"}
+    assert payload["releaseName"] == "9.1.2"
+    assert isinstance(payload["buildNumber"], int)
+
+
+def test_the_eighteen_version_reports_no_patch_key():
+    payload = fx.make_server("small", uuid_ids=False, version="8.18.7").handle("GET", "/versions/current")
+    assert "patch" not in payload
+    assert payload["releaseName"] == "8.18.7"
 
 
 def test_current_user_and_permissions(server):
@@ -230,20 +241,44 @@ def test_unknown_adapter_or_kind_is_404(server):
 def test_one_object_has_the_documented_fields(server):
     payload = server.handle("GET", "/resources/vm-0001")
     assert set(payload) == {
+        "badges",
+        "creationTime",
+        "dtEnabled",
         "identifier",
-        "name",
+        "relatedResources",
+        "resourceHealth",
+        "resourceHealthValue",
         "resourceKey",
         "resourceStatusStates",
-        "adapterInstanceId",
-        "creationTime",
     }
     assert set(payload["resourceKey"]) == {
-        "name",
         "adapterKindKey",
-        "resourceKindKey",
+        "name",
         "resourceIdentifiers",
+        "resourceKindKey",
     }
-    assert payload["resourceStatusStates"][0]["dataState"] == "Data receiving"
+    # No top-level adapterInstanceId: the reporting adapters sit in the status states.
+    assert "adapterInstanceId" not in payload
+    state = payload["resourceStatusStates"][0]
+    assert set(state) == {"adapterInstanceId", "resourceState", "resourceStatus", "statusMessage"}
+    assert state["adapterInstanceId"] == "ai-0001"
+    assert state["resourceStatus"] == "DATA_RECEIVING"
+    # Identifiers wear the identifierType envelope, and nothing else.
+    entry = payload["resourceKey"]["resourceIdentifiers"][0]
+    assert set(entry) == {"identifierType", "value"}
+    assert set(entry["identifierType"]) == {"dataType", "isPartOfUniqueness", "name"}
+
+
+def test_an_object_two_adapters_report_carries_one_state_each(server):
+    # The clustered estate's vSAN datastore is reported by the SAN adapter and
+    # the vCenter adapter alike: two entries, the SAN one first.
+    clustered = fx.make_server("clustered", uuid_ids=False)
+    payload = clustered.handle("GET", "/resources/ds-3001")
+    instances = [state["adapterInstanceId"] for state in payload["resourceStatusStates"]]
+    assert instances == ["ai-0004", "ai-0001"]
+    # A VMWARE cluster answers exactly one entry, its own adapter.
+    single = clustered.handle("GET", "/resources/ccr-a")
+    assert [state["adapterInstanceId"] for state in single["resourceStatusStates"]] == ["ai-0001"]
 
 
 def test_search_by_name_takes_one_value(server):
@@ -263,7 +298,8 @@ def test_filters_narrow_by_kind_source_and_id(server):
     kind = server.handle("GET", "/resources", {"resourceKind": "Datastore", "pageSize": 100})
     assert all(row["resourceKey"]["resourceKindKey"] == "Datastore" for row in kind["resourceList"])
     source = server.handle("GET", "/resources", {"adapterInstanceId": "ai-0002", "pageSize": 100})
-    assert all(row["adapterInstanceId"] == "ai-0002" for row in source["resourceList"])
+    assert all(state["adapterInstanceId"] == "ai-0002"
+               for row in source["resourceList"] for state in row["resourceStatusStates"])
     by_id = server.handle("POST", "/resources/query", None, {"resourceId": ["vm-0001", "vm-0002"]})
     assert sorted(_ids(by_id)) == ["vm-0001", "vm-0002"]
 
@@ -274,7 +310,9 @@ def test_duplicate_names_in_one_source_and_across_sources(server):
     assert len({server.handle("GET", f"/resources/{item}")["resourceKey"]["name"] for item in same_source}) == 1
     across = _ids(server.handle("GET", "/resources", {"name": "ledger-db-01", "pageSize": 100}))
     assert "vm-ledger-01" in across and "vol-ledger" in across
-    sources = {server.handle("GET", f"/resources/{item}")["adapterInstanceId"] for item in across}
+    sources = {state["adapterInstanceId"]
+               for item in across
+               for state in server.handle("GET", f"/resources/{item}")["resourceStatusStates"]}
     assert sources == {"ai-0001", "ai-0002"}
 
 
@@ -396,7 +434,8 @@ def test_a_resource_query_narrows_the_rows_not_the_walk(large):
 
 def test_bulk_child_is_one_level_and_names_the_requested_id_each_row_belongs_to(server):
     payload = _bulk(server, "CHILD", ["ccr-a"])
-    assert set(payload) == {"resourcesRelations", "pageInfo", "links"}
+    assert set(payload) == {"resourcesRelations", "pageInfo", "links", "relationshipType"}
+    assert payload["relationshipType"] == "CHILD"
     one_level = server.handle("GET", "/resources/ccr-a/relationships", {"relationshipType": "CHILD", "pageSize": 100})
     assert _edges(payload) == {("ccr-a", identifier) for identifier in _ids(one_level)}
     assert payload["pageInfo"]["totalCount"] == len(_ids(one_level))
@@ -426,6 +465,17 @@ def test_bulk_parent_is_one_level_and_descendant_goes_deeper(server):
     assert "host-0001" in shallow and "vm-0001" not in shallow
 
 
+def test_descendant_rows_name_only_the_requested_root(server):
+    """The real DESCENDANT answer never repeats an immediate parent: every row's
+    relatedResources is just the root the query asked for."""
+    deep = _all_rows(server, "DESCENDANT", ["ccr-a"])
+    assert deep
+    assert all(row["relatedResources"] == ["ccr-a"] for row in deep)
+    # The depth cap still holds: with depth 1 only the first level comes back.
+    shallow = _bulk(server, "DESCENDANT", ["ccr-a"], hierarchyDepth=1)
+    assert all(row["relatedResources"] == ["ccr-a"] for row in shallow["resourcesRelations"])
+
+
 @pytest.mark.parametrize("size", ["small", "large"])
 @pytest.mark.parametrize("relation", ["PARENT", "ANCESTOR"])
 def test_bulk_upward_walks_answer_for_every_kind_of_root(size, relation):
@@ -444,12 +494,14 @@ def test_bulk_upward_walks_answer_for_every_kind_of_root(size, relation):
 def test_bulk_descendant_walk_terminates_on_a_cycle_in_both_sizes(size):
     server = fx.make_server(size, uuid_ids=False)
     rows = _all_rows(server, "DESCENDANT", [fx.CYCLE_POOL])
-    edges = [(row["relatedResources"][0], row["resource"]["identifier"]) for row in rows]
-    # The volume lists the pool as its child, so the pool is reached again, and the walk stops there.
-    assert (fx.CYCLE_POOL, fx.CYCLE_VOLUME) in edges
-    assert (fx.CYCLE_VOLUME, fx.CYCLE_POOL) in edges
-    assert len(edges) == len(set(edges))
-    assert sum(1 for row in rows if row["resource"]["identifier"] == fx.CYCLE_POOL) == 1
+    # The real rows name only the root, so the cycle shows as a repeat reached
+    # but never followed: every row names the pool, and the pool is emitted once.
+    assert rows
+    assert all(row["relatedResources"] == [fx.CYCLE_POOL] for row in rows)
+    identifiers = [row["resource"]["identifier"] for row in rows]
+    assert len(identifiers) == len(set(identifiers))
+    assert sum(1 for identifier in identifiers if identifier == fx.CYCLE_POOL) == 1
+    assert fx.CYCLE_VOLUME in identifiers
 
 
 @pytest.mark.parametrize("relation", ["CHILD", "DESCENDANT"])
@@ -493,7 +545,8 @@ def test_a_property_key_the_kind_does_not_define_is_not_listed(server):
         None,
         {"resourceIds": ["ds-0001", "vm-0001"], "propertyKeys": ["summary|guest|fullName", "summary|nics"]},
     )
-    listed = {row["objectId"]: [entry["key"] for entry in row["property-list"]] for row in payload["values"]}
+    listed = {row["resourceId"]: [entry["statKey"] for entry in row["property-contents"]["property-content"]]
+              for row in payload["values"]}
     assert listed == {"vm-0001": ["summary|guest|fullName", "summary|nics"]}
 
 
@@ -557,7 +610,7 @@ def test_ip_addresses_are_unique_per_object(server):
     ids = [row["identifier"] for row in server.world.objects if row["resourceKindKey"] == "VirtualMachine"]
     body = {"resourceIds": ids, "propertyKeys": ["summary|ipAddress"]}
     values = server.handle("POST", "/resources/properties/latest/query", None, body)["values"]
-    addresses = [row["property-list"][0]["values"][0]["values"][0] for row in values]
+    addresses = [row["property-contents"]["property-content"][0]["values"][0] for row in values]
     assert len(addresses) == len(ids) == len(set(addresses))
 
 
@@ -894,7 +947,7 @@ def test_properties_for_one_object_have_no_timestamp(server):
     assert by_key["summary|nics"] == ""
 
 
-def test_properties_query_separates_text_numbers_empty_and_null(server):
+def test_properties_query_answers_plain_strings_under_the_real_envelope(server):
     payload = server.handle(
         "POST",
         "/resources/properties/latest/query",
@@ -909,16 +962,22 @@ def test_properties_query_separates_text_numbers_empty_and_null(server):
             ],
         },
     )
-    by_object = {row["objectId"]: row["property-list"] for row in payload["values"]}
-    cluster = {row["key"]: row["values"][0] for row in by_object["ccr-a"]}
-    assert cluster == {"summary|haEnabled": {"timestamps": [fx.EPOCH_MS], "values": [None]}}
-    listed = {row["key"]: row["values"] for row in by_object["vm-0001"]}
-    assert all(len(samples) == 1 for samples in listed.values())
-    listed = {key: samples[0] for key, samples in listed.items()}
-    assert listed["summary|guest|fullName"]["values"] == ["Ubuntu 22.04.3 LTS"]
-    assert listed["config|hardware|numVirtualPhysDisk"]["data"] == [2]
-    assert listed["summary|nics"]["values"] == [""]
-    assert all(row["timestamps"] == [fx.EPOCH_MS] for row in listed.values())
+    # The real envelope: resourceId, then property-contents.property-content with
+    # one plain string per sample and parallel timestamps.
+    assert all(set(row) == {"resourceId", "property-contents"} for row in payload["values"])
+    assert all(set(content) == {"statKey", "timestamps", "values"}
+               for row in payload["values"]
+               for content in row["property-contents"]["property-content"])
+    by_object = {row["resourceId"]: {entry["statKey"]: entry
+                                     for entry in row["property-contents"]["property-content"]}
+                 for row in payload["values"]}
+    # A number travels as its string; a null property travels as the empty string.
+    assert by_object["vm-0001"]["summary|guest|fullName"]["values"] == ["Ubuntu 22.04.3 LTS"]
+    assert by_object["vm-0001"]["config|hardware|numVirtualPhysDisk"]["values"] == ["2"]
+    assert by_object["vm-0001"]["summary|nics"]["values"] == [""]
+    assert by_object["ccr-a"]["summary|haEnabled"]["values"] == [""]
+    assert all(entry["timestamps"] == [fx.EPOCH_MS]
+               for row in by_object.values() for entry in row.values())
 
 
 def test_a_denied_property_query_is_403(server):
@@ -941,8 +1000,37 @@ def test_a_property_that_is_structured_json_round_trips(server):
     )
     import json
 
-    row = payload["values"][0]["property-list"][0]["values"][0]["values"][0]
+    row = payload["values"][0]["property-contents"]["property-content"][0]["values"][0]
     assert json.loads(row) == [fx.CYCLE_VOLUME, fx.CYCLE_POOL]
+
+
+# ---------------------------------------------------------------------------
+# The old guessed shapes: extra test cases only, never the default
+# ---------------------------------------------------------------------------
+
+
+def test_the_legacy_server_answers_the_guessed_shapes():
+    legacy = fx.make_server("small", uuid_ids=False, legacy=True)
+    row = legacy.handle("GET", "/resources/vm-0001")
+    assert row["adapterInstanceId"] == "ai-0001"
+    assert row["name"] == "web-01"
+    assert row["resourceStatusStates"] == [{"dataState": "Data receiving", "inventoryState": "UNKNOWN"}]
+    assert row["resourceKey"]["resourceIdentifiers"][0]["name"] == "Unit Number"
+    payload = legacy.handle("POST", "/resources/properties/latest/query", None,
+                            {"resourceIds": ["vm-0001"], "propertyKeys": ["summary|nics"]})
+    entry = payload["values"][0]["property-list"][0]
+    assert entry["key"] == "summary|nics" and entry["values"][0]["values"] == [""]
+    assert "objectId" in payload["values"][0]
+    assert "relationshipType" not in legacy.handle("POST", "/resources/bulk/relationships", None,
+                                                   {"relationshipType": "CHILD", "resourceIds": ["ccr-a"]})
+    descendant = legacy.handle("POST", "/resources/bulk/relationships", None,
+                               {"relationshipType": "DESCENDANT", "resourceIds": ["ccr-a"]})
+    # The legacy DESCENDANT rows name the immediate parent, not the root.
+    vm_rows = [row for row in descendant["resourcesRelations"]
+               if row["resource"]["identifier"] == "vm-0001"]
+    assert vm_rows, "vm-0001 is a descendant of ccr-a"
+    assert all(row["relatedResources"] != ["ccr-a"] for row in vm_rows)
+    assert any(row["relatedResources"] == ["host-0001"] for row in vm_rows)
 
 
 # ---------------------------------------------------------------------------

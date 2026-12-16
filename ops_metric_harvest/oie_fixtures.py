@@ -671,10 +671,22 @@ class _World:
             }
             for adapter in ("VMWARE", "STORAGE")
         ]
-        #: The rows ``GET /adapters`` answers, one per adapter instance, in its own shape.
+        #: The rows ``GET /adapters`` answers, one per adapter instance, in the
+        #: real shape: the id and the resourceKey, with the identifier envelope.
         self._adapter_info_rows = [
-            {"id": instance["id"],
+            {"collectorGroupId": f"cg-{instance['id']}",
+             "collectorId": 1,
+             "credentialInstanceId": instance["id"],
+             "description": "Invented fixture adapter instance",
+             "id": instance["id"],
+             "lastCollected": EPOCH_MS,
+             "lastHeartbeat": EPOCH_MS,
+             "messageFromAdapterInstance": "",
+             "monitoringInterval": 300,
+             "numberOfMetricsCollected": 0,
+             "numberOfResourcesCollected": 0,
              "resourceKey": {"name": instance["name"], "adapterKindKey": adapter,
+                             "resourceIdentifiers": [],
                              "resourceKindKey": adapter + "_ADAPTER_INSTANCE"}}
             for adapter, instance in self.adapter_instances.items()
         ]
@@ -690,6 +702,7 @@ class _World:
         adapter: str,
         parents: Tuple[str, ...] = (),
         data_status: str = "Data receiving",
+        reporters: Tuple[str, ...] = (),
     ) -> Dict[str, Any]:
         self._index += 1
         obj = {
@@ -703,6 +716,7 @@ class _World:
             "sourceId": self.adapter_instances[adapter]["id"],
             "dataStatus": data_status,
             "resourceIdentifiers": [{"name": "Unit Number", "value": str(self._index), "encoded": False}],
+            "reporters": tuple(reporters) or (self.adapter_instances[adapter]["id"],),
         }
         self.objects.append(obj)
         self.by_id[identifier] = obj
@@ -914,15 +928,26 @@ class _ClusteredWorld:
             for identifier, (name, adapter) in self.adapter_instances.items()
         ]
         self._adapter_info_rows = [
-            {"id": identifier,
+            {"collectorGroupId": f"cg-{identifier}",
+             "collectorId": 1,
+             "credentialInstanceId": identifier,
+             "description": "Invented fixture adapter instance",
+             "id": identifier,
+             "lastCollected": EPOCH_MS,
+             "lastHeartbeat": EPOCH_MS,
+             "messageFromAdapterInstance": "",
+             "monitoringInterval": 300,
+             "numberOfMetricsCollected": 0,
+             "numberOfResourcesCollected": 0,
              "resourceKey": {"name": name, "adapterKindKey": adapter,
+                             "resourceIdentifiers": [],
                              "resourceKindKey": adapter + "_ADAPTER_INSTANCE"}}
             for identifier, (name, adapter) in self.adapter_instances.items()
         ]
         self._build()
 
     def _add(self, kind, name, identifier, adapter, parents=(), instance="ai-0001",
-             mo_id=None, vc_id=None) -> Dict[str, Any]:
+             mo_id=None, vc_id=None, reporters=()) -> Dict[str, Any]:
         self._index += 1
         inst_name, inst_adapter = self.adapter_instances[instance]
         assert inst_adapter == adapter
@@ -942,6 +967,7 @@ class _ClusteredWorld:
             "sourceId": instance,
             "dataStatus": "Data receiving",
             "resourceIdentifiers": identifiers,
+            "reporters": tuple(reporters) or (instance,),
         }
         self.objects.append(obj)
         self.by_id[identifier] = obj
@@ -987,7 +1013,11 @@ class _ClusteredWorld:
                         parents=(ccr_a["identifier"], ccr_b["identifier"],
                                  hosts[0]["identifier"], hosts[1]["identifier"],
                                  hosts[4]["identifier"]),
-                        mo_id="datastore-401", vc_id=vc1)
+                        mo_id="datastore-401", vc_id=vc1,
+                        # The SAN adapter reports on the vSAN datastore too, and
+                        # its status entry comes first: code that picks an entry
+                        # by position instead of by adapter kind reads the wrong one.
+                        reporters=("ai-0004", "ai-0001"))
         ds2 = self._add("Datastore", "ds-harbor-32", "ds-3002", "VMWARE",
                         parents=(ccr_b["identifier"], hosts[2]["identifier"]),
                         mo_id="datastore-402", vc_id=vc1)
@@ -995,21 +1025,24 @@ class _ClusteredWorld:
                         parents=(ccr_d["identifier"], hosts[3]["identifier"]),
                         instance="ai-0003", mo_id="datastore-403", vc_id=vc2)
         vms = [
-            ("vm-3001", "web-31", hosts[0], ds1, {"summary|runtime|powerState": "POWERED_ON"}),
+            ("vm-3001", "web-31", hosts[0], ds1, {"summary|runtime|powerState": "Powered On"}),
             # Powered off, but still related to its host and datastore.
-            ("vm-3002", "web-32", hosts[0], ds1, {"summary|runtime|powerState": "POWERED_OFF"}),
-            ("vm-3003", "web-33", hosts[1], ds1, {"summary|runtime|powerState": "POWERED_ON"}),
-            ("vm-3004", "web-34", hosts[2], ds2, {"summary|runtime|powerState": "POWERED_ON"}),
-            ("vm-3005", "web-35", hosts[3], ds3, {"summary|runtime|powerState": "POWERED_ON"}),
+            ("vm-3002", "web-32", hosts[0], ds1, {"summary|runtime|powerState": "Powered Off"}),
+            ("vm-3003", "web-33", hosts[1], ds1, {"summary|runtime|powerState": "Powered On"}),
+            ("vm-3004", "web-34", hosts[2], ds2, {"summary|runtime|powerState": "Powered On"}),
+            ("vm-3005", "web-35", hosts[3], ds3, {"summary|runtime|powerState": "Powered On"}),
             # On the host both clusters share, on the datastore both share.
-            ("vm-3006", "web-36", hosts[4], ds1, {"summary|runtime|powerState": "POWERED_ON"}),
+            ("vm-3006", "web-36", hosts[4], ds1, {"summary|runtime|powerState": "Powered On"}),
         ]
         for identifier, name, host, datastore, facts in vms:
             vc = vc1 if host["adapterInstanceId"] == "ai-0001" else vc2
+            # The VM on the vSAN datastore is reported by the SAN adapter as
+            # well, with its entry first, like the datastore itself.
             self._add("VirtualMachine", name, identifier, "VMWARE",
                       parents=(host["identifier"], datastore["identifier"]),
                       instance=host["adapterInstanceId"],
-                      mo_id="vm-" + identifier.split("-")[1], vc_id=vc)
+                      mo_id="vm-" + identifier.split("-")[1], vc_id=vc,
+                      reporters=("ai-0004", "ai-0001") if identifier == "vm-3001" else ())
             self.vm_facts[identifier] = dict(facts)
         # The live API relates a VM to its datastore in both directions: a VM's
         # children include its datastores, and a datastore's children are the VMs
@@ -1035,7 +1068,7 @@ class _ClusteredWorld:
             self._add("VirtualMachine", name, identifier, "VMWARE", instance=instance,
                       mo_id=mo_id, vc_id=vc)
             self.vm_facts[identifier] = {
-                "summary|runtime|powerState": "POWERED_OFF",
+                "summary|runtime|powerState": "Powered Off",
                 "summary|config|isTemplate": "true",
                 "summary|parentHost": parent_host,
             }
@@ -1049,7 +1082,7 @@ class _ClusteredWorld:
                   parents=(hosts[2]["identifier"], ccr_a["identifier"]), instance="ai-0001",
                   mo_id="vm-534", vc_id=vc1)
         self.vm_facts["vm-3103"] = {
-            "summary|runtime|powerState": "POWERED_OFF",
+            "summary|runtime|powerState": "Powered Off",
             "summary|config|isTemplate": "true",
             "summary|parentHost": "esx-harbor-12",
         }
@@ -1059,7 +1092,7 @@ class _ClusteredWorld:
         self._add("VirtualMachine", "tpl-harbor-35", "vm-3104", "VMWARE", instance="ai-0001",
                   mo_id="vm-535", vc_id=vc1)
         self.vm_facts["vm-3104"] = {
-            "summary|runtime|powerState": "POWERED_OFF",
+            "summary|runtime|powerState": "Powered Off",
             "summary|config|isTemplate": "true",
             "summary|parentHost": "esx-harbor-15",
         }
@@ -1159,13 +1192,48 @@ def _stat_keys_for(world: _World, obj: Dict[str, Any]) -> List[str]:
 # ---------------------------------------------------------------------------
 
 
-class FixtureServer:
-    """Answers the frozen call list for one invented estate. No step or timer is needed."""
+#: The two real server versions the metadata answers as, keys for keys: the
+#: 8.18.7 response carries no ``patch`` key; the 9.1.2 one does.
+_VERSIONS: Dict[str, Dict[str, Any]] = {
+    "9.1.2": {
+        "buildNumber": 25004417,
+        "description": None,
+        "humanlyReadableReleaseDate": "2025-09-15",
+        "major": 9,
+        "minor": 1,
+        "minorMinor": 2,
+        "patch": 2,
+        "releaseName": "9.1.2",
+        "releasedDate": EPOCH_MS - 86400000,
+    },
+    "8.18.7": {
+        "buildNumber": 24712286,
+        "description": None,
+        "humanlyReadableReleaseDate": "2025-01-15",
+        "major": 8,
+        "minor": 18,
+        "minorMinor": 7,
+        "releaseName": "8.18.7",
+        "releasedDate": EPOCH_MS - 86400000,
+    },
+}
 
-    def __init__(self, size: str = "small", *, uuid_ids: bool = True) -> None:
+
+class FixtureServer:
+    """Answers the frozen call list for one invented estate. No step or timer is needed.
+
+    ``legacy`` answers the old guessed response shapes instead of the real
+    ones; ``version`` picks which real server version's metadata is answered
+    (``8.18.7`` reports no ``patch`` key, ``9.1.2`` does).
+    """
+
+    def __init__(self, size: str = "small", *, uuid_ids: bool = True,
+                 legacy: bool = False, version: str = "9.1.2") -> None:
         self.size = size if size in SIZES else "small"
         self.world = _world(self.size)
         self.uuid_ids = uuid_ids
+        self.legacy = legacy
+        self.version = version if version in _VERSIONS else "9.1.2"
         self._public_ids = {key: str(uuid5(NAMESPACE_URL, 'https://harbor.example/objects/' + key))
                             for key in [*self.world.by_id, *(r['identifier'] for r in self.world._adapter_rows)]}
         self._internal_ids = {value: key for key, value in self._public_ids.items()}
@@ -1242,14 +1310,16 @@ class FixtureServer:
         return {"uuid": "0d1f2a3b-0000-4000-8000-000000000001"}
 
     def _version(self, query, body):
-        return {
-            "releaseName": "9.1.0",
-            "major": 9,
-            "minor": 1,
-            "minorMinor": 0,
-            "patch": 0,
-            "buildNumber": "25004417",
-        }
+        if self.legacy:
+            return {
+                "releaseName": "9.1.0",
+                "major": 9,
+                "minor": 1,
+                "minorMinor": 0,
+                "patch": 0,
+                "buildNumber": "25004417",
+            }
+        return dict(_VERSIONS[self.version])
 
     def _current_user(self, query, body):
         return {"username": "harbor-operator", "role-permissions": ["READ"]}
@@ -1261,7 +1331,22 @@ class FixtureServer:
         return {"adapter-kind": list(self.world.adapter_kinds)}
 
     def _adapters(self, query, body):
-        return {"adapterInstancesInfoDto": [dict(row) for row in self.world._adapter_info_rows]}
+        rows = []
+        for row in self.world._adapter_info_rows:
+            if self.legacy:
+                key = row["resourceKey"]
+                rows.append({"id": row["id"],
+                             "resourceKey": {"name": key["name"], "adapterKindKey": key["adapterKindKey"],
+                                             "resourceKindKey": key["resourceKindKey"]}})
+                continue
+            entry = json.loads(json.dumps(row))
+            if self.version == "8.18.7":
+                # The 8.18.7 row carries no physical datacenter key; 9.1.2 does.
+                entry.pop("physicalDatacenterId", None)
+            else:
+                entry["physicalDatacenterId"] = entry["id"]
+            rows.append(entry)
+        return {"adapterInstancesInfoDto": rows}
 
     # -- catalogues ----------------------------------------------------------
 
@@ -1300,7 +1385,7 @@ class FixtureServer:
             raise FixtureError(404, identifier)
         tail = parts[2:]
         if not tail:
-            return _resource_payload(obj)
+            return _resource_payload(obj, legacy=self.legacy)
         if tail == ["relationships"]:
             return self._relationships(identifier, query)
         if tail == ["statkeys"]:
@@ -1329,7 +1414,7 @@ class FixtureServer:
         size = min(int(query.get("pageSize", 1000) or 1000), PAGE_CAP)
         window = rows[page * size : (page + 1) * size]
         return {
-            "resourceList": [_resource_payload(row) for row in window],
+            "resourceList": [_resource_payload(row, legacy=self.legacy) for row in window],
             "pageInfo": {"page": page, "pageSize": size, "totalCount": len(rows)},
             "links": [],
         }
@@ -1432,28 +1517,43 @@ class FixtureServer:
                 continue
             if identifier == "host-0004":
                 raise FixtureError(403, "Forbidden")
-            listed = []
             defined = {
                 entry["key"] for entry in _PROPERTIES.get(f"{obj['adapterKindKey']}/{obj['resourceKindKey']}", [])
             } | {key for key in _VM_INVENTORY_KEYS if _inventory_property(self.world, obj, key) is not None}
+            found = []
             for key in keys:
                 if key not in defined:
                     continue
-                found = _inventory_property(self.world, obj, key)
-                if found is not None:
-                    value, kind = found
-                else:
-                    value, kind = _property_value(obj, key)
-                sample: Dict[str, Any] = {"timestamps": [EPOCH_MS]}
-                if kind == "number":
-                    sample["data"] = [value]
-                elif kind == "null":
-                    sample["values"] = [None]
-                else:
-                    sample["values"] = ["" if value is None else value]
-                listed.append({"key": key, "values": [sample]})
-            if listed:
+                inventory = _inventory_property(self.world, obj, key)
+                value, kind = inventory if inventory is not None else _property_value(obj, key)
+                found.append((key, value, kind))
+            if not found:
+                continue
+            if self.legacy:
+                listed = []
+                for key, value, kind in found:
+                    sample: Dict[str, Any] = {"timestamps": [EPOCH_MS]}
+                    if kind == "number":
+                        sample["data"] = [value]
+                    elif kind == "null":
+                        sample["values"] = [None]
+                    else:
+                        sample["values"] = ["" if value is None else value]
+                    listed.append({"key": key, "values": [sample]})
                 values.append({"objectId": identifier, "property-list": listed})
+                continue
+            # The real answer: one plain string per sample, parallel timestamps.
+            # A value the estate holds as null or a number travels as its string.
+            values.append({
+                "resourceId": identifier,
+                "property-contents": {
+                    "property-content": [
+                        {"statKey": key, "timestamps": [EPOCH_MS],
+                         "values": ["" if value is None else str(value)]}
+                        for key, value, _kind in found
+                    ]
+                },
+            })
         return {"values": values}
 
     def _stats_query(self, query, body) -> Any:
@@ -1505,10 +1605,18 @@ class FixtureServer:
             for item in frontier:
                 table = self.world.parents if upward else self.world.children
                 for child in table.get(item, []):
+                    if upward or (self.legacy and depth > 1):
+                        # Upward walks and the legacy shape name the immediate
+                        # related resource on every row.
+                        related = [item]
+                    else:
+                        # A downward walk names only the requested root: the
+                        # real DESCENDANT answer never repeats an immediate parent.
+                        related = [root]
                     rows.append(
                         {
-                            "resource": _resource_payload(_object_by_id(self.world, child)),
-                            "relatedResources": [item],
+                            "resource": _resource_payload(_object_by_id(self.world, child), legacy=self.legacy),
+                            "relatedResources": related,
                         }
                     )
                     if child not in visited:
@@ -1538,26 +1646,67 @@ class FixtureServer:
         page = int(query.get("page", 0) or 0)
         size = min(int(query.get("pageSize", 1000) or 1000), PAGE_CAP)
         window = rows[page * size : (page + 1) * size]
-        return {
+        payload: Dict[str, Any] = {
             "resourcesRelations": window,
             "pageInfo": {"page": page, "pageSize": size, "totalCount": len(rows)},
             "links": [],
         }
+        if not self.legacy:
+            payload["relationshipType"] = relation
+        return payload
 
 
-def _resource_payload(obj: Dict[str, Any]) -> Dict[str, Any]:
-    return {
-        "identifier": obj["identifier"],
-        "name": obj["name"],
-        "resourceKey": {
+#: The wire ``resourceStatus`` each collected data state answers as.
+_RESOURCE_STATUS = {"Data receiving": "DATA_RECEIVING", "No data received": "NO_DATA_RECEIVING"}
+
+
+def _resource_payload(obj: Dict[str, Any], *, legacy: bool = False) -> Dict[str, Any]:
+    """One resource row, in the shape the real servers answer with.
+
+    The real row carries no top-level ``adapterInstanceId``: the reporting
+    adapters live in ``resourceStatusStates``, one entry each, and the
+    identifiers wear the ``identifierType`` envelope. ``legacy`` answers the
+    old guessed shape instead, kept only as extra test cases.
+    """
+    if legacy:
+        return {
+            "identifier": obj["identifier"],
             "name": obj["name"],
-            "adapterKindKey": obj["adapterKindKey"],
-            "resourceKindKey": obj["resourceKindKey"],
-            "resourceIdentifiers": obj["resourceIdentifiers"],
-        },
-        "resourceStatusStates": [{"dataState": obj["dataStatus"], "inventoryState": "UNKNOWN"}],
-        "adapterInstanceId": obj["adapterInstanceId"],
+            "resourceKey": {
+                "name": obj["name"],
+                "adapterKindKey": obj["adapterKindKey"],
+                "resourceKindKey": obj["resourceKindKey"],
+                "resourceIdentifiers": [dict(entry) for entry in obj["resourceIdentifiers"]],
+            },
+            "resourceStatusStates": [{"dataState": obj["dataStatus"], "inventoryState": "UNKNOWN"}],
+            "adapterInstanceId": obj["adapterInstanceId"],
+            "creationTime": EPOCH_MS,
+        }
+    return {
+        "badges": [],
         "creationTime": EPOCH_MS,
+        "dtEnabled": False,
+        "identifier": obj["identifier"],
+        "relatedResources": [],
+        "resourceHealth": "GREEN",
+        "resourceHealthValue": 1.0,
+        "resourceKey": {
+            "adapterKindKey": obj["adapterKindKey"],
+            "name": obj["name"],
+            "resourceIdentifiers": [
+                {"identifierType": {"dataType": "STRING", "isPartOfUniqueness": False, "name": entry["name"]},
+                 "value": entry["value"]}
+                for entry in obj["resourceIdentifiers"]
+            ],
+            "resourceKindKey": obj["resourceKindKey"],
+        },
+        "resourceStatusStates": [
+            {"adapterInstanceId": instance,
+             "resourceState": "STARTED",
+             "resourceStatus": _RESOURCE_STATUS.get(obj["dataStatus"], "NO_DATA_RECEIVING"),
+             "statusMessage": ""}
+            for instance in obj.get("reporters") or (obj["adapterInstanceId"],)
+        ],
     }
 
 
@@ -1566,9 +1715,10 @@ def _resource_payload(obj: Dict[str, Any]) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def make_server(size: str = "small", *, uuid_ids: bool = True) -> FixtureServer:
+def make_server(size: str = "small", *, uuid_ids: bool = True,
+                legacy: bool = False, version: str = "9.1.2") -> FixtureServer:
     """Return a fixture server for one invented estate: ``small``, ``large`` or ``clustered``."""
-    return FixtureServer(size, uuid_ids=uuid_ids)
+    return FixtureServer(size, uuid_ids=uuid_ids, legacy=legacy, version=version)
 
 
 def call_list() -> List[Dict[str, Any]]:
