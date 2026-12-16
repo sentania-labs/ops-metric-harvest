@@ -260,6 +260,27 @@ def test_templates_enter_only_through_the_parent_host_property(client):
     assert {e['row']['resourceKey']['name'] for e in found2.values()} == {'tpl-harbor-33'}
 
 
+def test_templates_report_their_host_and_datastore_from_plain_string_values(client, tmp_path):
+    """Step 1: a plain-string property value is the value itself - the last one
+    in values[]. A cluster with templates reports each template with its
+    parent-host property's host and its datastore, and the record's inferred
+    hosts lists those links."""
+    out = tmp_path / 'plain-strings'
+    inventory, payloads = cluster_inventory(client)
+    resolved = resolve_from(inventory, ['vc-harbor-01/Quay-A'])
+    prepared = walk_scope(client, resolved, payloads, str(out))
+    by_vm = {row['vm_name']: row for row in read_csv(str(out / 'vm-crosswalk.csv'))}
+    tpl = by_vm['tpl-harbor-31']
+    # The flag, the power state and the host all come out of plain strings.
+    assert tpl['is_template'] == '1'
+    assert tpl['power_state'] == 'Powered Off'
+    assert tpl['host_name'] == 'esx-harbor-12'
+    # The template's datastore, fetched as an observed edge once it is found.
+    assert json.loads(tpl['datastores']) == ['ds-harbor-31']
+    recorded = {(entry['resource_id'], entry['host']) for entry in prepared['inferred_hosts']}
+    assert recorded == {('vm-3100', 'esx-harbor-12'), ('vm-3104', 'esx-harbor-15')}
+
+
 def test_a_template_of_another_vcenter_stays_out_when_the_adapter_names_match(estate, tmp_path,
                                                                               capsys, monkeypatch):
     """Finding 3: fallback template candidates match on the vCenter's identity,
@@ -317,8 +338,8 @@ def test_crosswalk_rows_cover_power_state_templates_and_datastores(client, tmp_p
     by_vm = {row['vm_name']: row for row in rows}
     assert len(rows) == 9  # eight VMs plus tpl-harbor-35, inferred under Quay-A
     # A powered-off VM is in the crosswalk with its state.
-    assert by_vm['web-32']['power_state'] == 'POWERED_OFF'
-    assert by_vm['web-31']['power_state'] == 'POWERED_ON'
+    assert by_vm['web-32']['power_state'] == 'Powered Off'
+    assert by_vm['web-31']['power_state'] == 'Powered On'
     # Templates carry the flag and take their host from the parent-host property.
     tpl = by_vm['tpl-harbor-31']
     assert tpl['is_template'] == '1' and tpl['host_name'] == 'esx-harbor-12'
@@ -431,14 +452,15 @@ def test_fallback_templates_keep_their_datastores_but_no_observed_host_edge(clie
 def test_the_reference_property_shape_answers_the_same_latest_values(tmp_path):
     """Both response shapes for latest properties give one answer.
 
-    The fake API answers with ``objectId`` and ``property-list``; the reference
-    script reads ``resourceId`` and ``property-contents.property-content`` with
-    ``statKey``. A scope walk over either shape writes the same values.
+    The fake API answers with ``resourceId`` and
+    ``property-contents.property-content`` with ``statKey``; the recast hook
+    answers the old guessed ``objectId`` and ``property-list`` shape. A scope
+    walk over either shape writes the same values.
     """
     answers = {}
-    for shape in ('fake', 'reference'):
+    for shape in ('reference', 'guessed'):
         with serve_fixture('clustered') as (url, fixture, calls, control):
-            control['shapes'] = set() if shape == 'fake' else {'properties'}
+            control['shapes'] = set() if shape == 'reference' else {'properties'}
             made = OpsClient(url, retries=1)
             made.login(USER, PASSWORD, 'Local Users')
             try:
@@ -449,11 +471,11 @@ def test_the_reference_property_shape_answers_the_same_latest_values(tmp_path):
                     made, vm_ids, (POWER_KEY, TEMPLATE_FLAG_KEY, PARENT_HOST_KEY))
             finally:
                 made.release_token()
-    assert answers['fake'] == answers['reference']
+    assert answers['reference'] == answers['guessed']
     assert answers['reference']
-    assert {entry[POWER_KEY] for entry in answers['reference'].values()} >= {'POWERED_ON',
-                                                                             'POWERED_OFF'}
-    # And a whole scope walk over the reference shape collects the same crosswalk.
+    assert {entry[POWER_KEY] for entry in answers['reference'].values()} >= {'Powered On',
+                                                                              'Powered Off'}
+    # And a whole scope walk over the guessed shape collects the same crosswalk.
     with serve_fixture('clustered') as (url, fixture, calls, control):
         control['shapes'] = {'properties'}
         made = OpsClient(url, retries=1)
@@ -465,7 +487,7 @@ def test_the_reference_property_shape_answers_the_same_latest_values(tmp_path):
             assert prepared['scope_status'] == 'COMPLETE'
             by_vm = {row['vm_name']: row
                      for row in read_csv(str(tmp_path / 'refshape' / 'vm-crosswalk.csv'))}
-            assert by_vm['web-32']['power_state'] == 'POWERED_OFF'
+            assert by_vm['web-32']['power_state'] == 'Powered Off'
             assert by_vm['tpl-harbor-31']['is_template'] == '1'
             assert 'ds-harbor-31' in json.loads(by_vm['web-31']['datastores'])
         finally:
