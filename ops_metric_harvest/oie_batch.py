@@ -872,4 +872,10 @@ def package_run(out: str, stem: str, plan: Dict[str, Any], prepared: Dict[str, A
         _import_scope_rows(writer, out)
         _import_objects(writer, prepared)
         _import_coverage(writer, coverage_rows)
-        return writer.finish("COMPLETE")
+        # Rule 8: PARTIAL when any coverage row is failed or denied, or the
+        # scope is not COMPLETE; COMPLETE otherwise. Units that stopped on
+        # expiry say so in the read-me and the manifest.
+        gap = any(row.get("outcome") in ("failed", "denied") for row in coverage_rows or [])
+        status = "PARTIAL" if gap or (prepared.get("scope_status") or "COMPLETE") != "COMPLETE" \
+            else "COMPLETE"
+        return writer.finish(status, "the session expired" if expired else "")

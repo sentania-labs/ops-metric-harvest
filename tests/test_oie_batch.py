@@ -2753,3 +2753,54 @@ def test_the_package_records_the_scope_exactly_once(tmp_path, monkeypatch):
     assert any("Relationship query failed" in d for d in details)
     assert any("vc-harbor-01/Quay-A" in d for d in details)
     assert omitted == ["Datastore/datastore at depth 1: 3"]
+
+
+def _prepared(**over):
+    prepared = {"scope_status": "COMPLETE", "scope_details": [], "failed_clusters": [],
+                "object_details": [], "omitted_kinds": []}
+    prepared.update(over)
+    return prepared
+
+
+def test_a_failed_coverage_row_makes_the_package_partial(tmp_path):
+    """Rule 8: PARTIAL when any coverage row is failed or denied, or the scope
+    is not COMPLETE; COMPLETE otherwise."""
+    from ops_metric_harvest.oie_batch import package_run
+    out, _run_dir = _run_layout(tmp_path)
+    plan = {"units": [], "prop_units": [], "days": 1}
+    rows = [_coverage_row(VM_A, "cpu|usage_average"),
+            _coverage_row(VM_B, "cpu|usage_average", outcome="failed", detail="boom")]
+    result = package_run(str(out), "harvest", plan, _prepared(), [], rows)
+    assert result.status == "PARTIAL"
+    assert result.path == os.path.join(str(out), "harvest-PARTIAL.zip")
+
+    other = tmp_path / "second"
+    other.mkdir()
+    with open(other / "relationships.csv", "w", newline="", encoding="utf-8") as handle:
+        handle.write("parent_id,child_id,observed_at\n")
+    with open(other / "roots.csv", "w", newline="", encoding="utf-8") as handle:
+        handle.write("root_id,object_id,depth,via_unexported\n")
+    (other / "harvest.run" / "units").mkdir(parents=True)
+    result2 = package_run(str(other), "harvest", plan, _prepared(scope_status="PARTIAL"), [],
+                          [_coverage_row(VM_A, "cpu|usage_average")])
+    assert result2.status == "PARTIAL"
+
+
+def test_the_package_records_when_the_session_expired(tmp_path):
+    """Rule 8: units stopped on expiry say so - the read-me and the manifest
+    carry stopped_because 'the session expired'."""
+    import zipfile
+    from ops_metric_harvest.oie_batch import package_run
+    out, _run_dir = _run_layout(tmp_path)
+    plan = {"units": [], "prop_units": [], "days": 1}
+    result = package_run(str(out), "harvest", plan, _prepared(), [],
+                         [_coverage_row(VM_A, "cpu|usage_average"),
+                          _coverage_row(VM_B, "cpu|usage_average", outcome="failed",
+                                        detail="session expired")],
+                         expired=True)
+    assert result.status == "PARTIAL"
+    with zipfile.ZipFile(result.path) as archive:
+        readme = archive.read("README.txt").decode("utf-8")
+        manifest = json.loads(archive.read("manifest.json"))
+    assert "the session expired" in readme
+    assert manifest.get("stopped_because") == "the session expired"
