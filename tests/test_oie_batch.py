@@ -4283,3 +4283,42 @@ def test_nothing_held_as_a_secret_reaches_any_zip_member(tmp_path, capsys, monke
                     assert FIXTURE_TOKEN not in text, name
         finally:
             world["name"] = original
+
+
+# ---------------------------------------------------------------------------
+# Resume: finishing an unfinished run with `run --resume`.
+# ---------------------------------------------------------------------------
+
+
+def test_resume_without_a_plan_json_is_a_usage_error_before_sign_in(clustered, tmp_path,
+                                                                    capsys, monkeypatch):
+    """Rule 1: `run --resume` with no STEM.run/plan.json is a usage error
+    BEFORE sign-in: one line saying there is nothing to resume, exit 2, and
+    no request of any kind - the sign-in never happens."""
+    from ops_metric_harvest import cli
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    out = tmp_path / 'harvest'
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    mark = len(calls)
+    # No run folder at all.
+    code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
+                     'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
+                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     '--days', '1', '--name', 'harvest', '--resume'])
+    captured = capsys.readouterr()
+    assert code == 2
+    lines = [line for line in (captured.out + captured.err).splitlines() if line.strip()]
+    assert len(lines) == 1 and 'resume' in lines[0]
+    # A run folder WITHOUT a plan.json is nothing to resume either.
+    (out / 'harvest.run').mkdir(parents=True)
+    code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
+                     'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
+                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     '--days', '1', '--name', 'harvest', '--resume'])
+    captured = capsys.readouterr()
+    assert code == 2
+    lines = [line for line in (captured.out + captured.err).splitlines() if line.strip()]
+    assert len(lines) == 1 and 'resume' in lines[0]
+    # Not one request was made: no sign-in, no scope walk.
+    assert calls[mark:] == []

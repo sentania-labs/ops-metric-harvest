@@ -310,20 +310,29 @@ def _run(args):
                           file=sys.stderr)
                     return 1
     from ops_metric_harvest.oie_export import INCOMPLETE_SUFFIX
+    # The resume flag: `--resume` finishes an unfinished run in OUT. With no
+    # frozen plan to finish it is a usage error - caught before sign-in, like
+    # every other one, and it exits 2 to tell a usage error from a failed run.
+    resume = bool(getattr(args, 'resume', False))
+    run_path = os.path.join(out, f'{stem}.run')
+    if resume and not os.path.isfile(os.path.join(run_path, 'plan.json')):
+        print(f'nothing to resume: {out}/{stem}.run has no plan.json.', file=sys.stderr)
+        return 2
     for name in (f'{stem}.zip', f'{stem}-PARTIAL.zip', f'{stem}-CANCELLED.zip',
-                 stem + INCOMPLETE_SUFFIX):
+                 *(() if resume else (stem + INCOMPLETE_SUFFIX,))):
         # lexists, not exists: a dangling symlink named STEM.zip still names
         # a path the package would publish over, so it refuses the run.
         if os.path.lexists(os.path.join(out, name)):
             print(f'{out}/{name} already exists; the run would overwrite it.', file=sys.stderr)
             return 1
-    run_path = os.path.join(out, f'{stem}.run')
     if os.path.exists(run_path):
-        # An existing run folder always refuses the run: it may hold fetched
-        # data from another run in the shared OUT, and nothing is ever
-        # deleted here. A FAILED provenance.json is simply overwritten.
-        print(f'{out}/{stem}.run already exists; the run would overwrite it.', file=sys.stderr)
-        return 1
+        if not resume:
+            # An existing run folder always refuses a fresh run: it may hold
+            # fetched data from another run in the shared OUT, and nothing is
+            # ever deleted here. A FAILED provenance.json is simply
+            # overwritten. `--resume` is how such a folder is finished.
+            print(f'{out}/{stem}.run already exists; the run would overwrite it.', file=sys.stderr)
+            return 1
     try:
         os.makedirs(out, exist_ok=True)
     except OSError as exc:
@@ -552,6 +561,9 @@ def main(argv=None):
     run.add_argument('--days', type=int, default=30, help='Days of history to fetch')
     run.add_argument('--name', default='harvest',
                      help='Stem for the run folder and future ZIP names')
+    run.add_argument('--resume', action='store_true',
+                     help='Finish the unfinished run in OUT: fetch only the units '
+                          'without a sidecar, then package as a normal run does')
     args = parser.parse_args(argv)
     if args.command == 'recipe-check':
         try:
