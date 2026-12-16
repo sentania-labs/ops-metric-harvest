@@ -1484,6 +1484,81 @@ def test_run_property_units_replays_the_expired_unit_after_one_sign_in(tmp_path)
     assert summary["errors"] == {} and summary["not_attempted"] == 0
 
 
+def test_a_sign_in_that_raises_stops_the_run_exactly_as_an_expiry_did(tmp_path):
+    """Rule 2: a ``relogin`` that raises leaves the unit failed and the rest
+    not attempted, every one of them "expired" - and it is asked only once."""
+    from ops_metric_harvest.client import SessionExpiredError
+    from ops_metric_harvest.oie_batch import run_metric_units
+    plan = {"units": [{"id": f"u-{n:03d}", "objects": ["x"], "keys": ["k"],
+                       "begin": 0, "end": DAY_MS} for n in range(4)]}
+    calls, attempts = [], []
+
+    class Client:
+        def _request(self, method, path, body=None):
+            calls.append(path)
+            if len(calls) == 2:
+                raise SessionExpiredError('expired', 'server', 0)
+            return {"values": []}
+
+    def refused():
+        attempts.append(1)
+        raise RuntimeError('sign-in refused')
+
+    summary = run_metric_units(Client(), plan, str(tmp_path), relogin=refused)
+    # One sign-in attempt, no replay: the story is exactly today's expiry.
+    assert attempts == [1] and len(calls) == 2
+    assert summary["done"] == 1 and summary["failed"] == 1
+    assert summary["not_attempted"] == 2
+    assert summary["errors"] == {"u-001": "expired", "u-002": "expired", "u-003": "expired"}
+
+
+def test_a_replay_that_expires_again_never_signs_in_a_second_time(tmp_path):
+    """Rule 2: the replay of the same unit expires again - one sign-in only,
+    the run stops on the unit, and the rest carry "expired"."""
+    from ops_metric_harvest.client import SessionExpiredError
+    from ops_metric_harvest.oie_batch import run_metric_units
+    plan = {"units": [{"id": f"u-{n:03d}", "objects": ["x"], "keys": ["k"],
+                       "begin": 0, "end": DAY_MS} for n in range(3)]}
+    calls, sign_ins = [], []
+
+    class Client:
+        def _request(self, method, path, body=None):
+            calls.append(path)
+            if len(calls) >= 2:  # the first call is fine; everything after expires
+                raise SessionExpiredError('expired', 'server', 0)
+            return {"values": []}
+
+    summary = run_metric_units(Client(), plan, str(tmp_path),
+                               relogin=lambda: sign_ins.append(1))
+    assert sign_ins == [1] and len(calls) == 3
+    assert summary["done"] == 1 and summary["failed"] == 1
+    assert summary["not_attempted"] == 1
+    assert summary["errors"] == {"u-001": "expired", "u-002": "expired"}
+
+
+def test_a_property_unit_that_expires_twice_stops_the_property_phase(tmp_path):
+    """Rule 2 in the property phase: the replay expires again, the sign-in is
+    not repeated, and the rest of the property units carry "expired"."""
+    from ops_metric_harvest.client import SessionExpiredError
+    from ops_metric_harvest.oie_batch import run_property_units
+    plan = {"prop_units": [{"id": f"props-x-{n:03d}", "objects": ["x"], "keys": ["k"]}
+                           for n in range(3)]}
+    calls, sign_ins = [], []
+
+    class Client:
+        def _request(self, method, path, body=None):
+            calls.append(path)
+            if len(calls) >= 2:
+                raise SessionExpiredError('expired', 'server', 0)
+            return {"values": []}
+
+    summary = run_property_units(Client(), plan, str(tmp_path),
+                                 relogin=lambda: sign_ins.append(1))
+    assert sign_ins == [1] and len(calls) == 3
+    assert summary["done"] == 1 and summary["failed"] == 1
+    assert summary["errors"] == {"props-x-001": "expired", "props-x-002": "expired"}
+
+
 def test_run_coverage_says_session_expired_after_a_401_on_a_stats_query(clustered, tmp_path,
                                                                        capsys, monkeypatch):
     """Fix 7, end to end: discovery succeeds, the first stats query of a
