@@ -2724,3 +2724,32 @@ def test_the_package_coverage_equals_the_run_coverage(tmp_path):
         written = handle.read().splitlines()
     assert zipped == written
     assert manifest_rows(result.path)["coverage.csv"] == 2
+
+
+def test_the_package_records_the_scope_exactly_once(tmp_path, monkeypatch):
+    """Rule 7: writer.scope is called exactly once with the scope status,
+    the failed-cluster details and the kinds walked through but not kept."""
+    from ops_metric_harvest import oie_export
+    from ops_metric_harvest.oie_batch import package_run
+    calls = []
+    real_scope = oie_export.ExportWriter.scope
+
+    def spy(self, status, details, omitted_kinds=()):
+        calls.append((status, list(details), list(omitted_kinds)))
+        return real_scope(self, status, details, omitted_kinds)
+
+    monkeypatch.setattr(oie_export.ExportWriter, "scope", spy)
+    out, _run_dir = _run_layout(tmp_path)
+    prepared = {"scope_status": "COMPLETE",
+                "scope_details": ["Relationship query failed: "
+                                  "11111111-1111-4111-8111-111111111111 (hosts, boom)"],
+                "failed_clusters": ["vc-harbor-01/Quay-A"],
+                "object_details": [], "omitted_kinds": ["Datastore/datastore at depth 1: 3"]}
+    plan = {"units": [], "prop_units": [], "days": 1}
+    package_run(str(out), "harvest", plan, prepared, [], [])
+    assert len(calls) == 1
+    status, details, omitted = calls[0]
+    assert status == "COMPLETE"
+    assert any("Relationship query failed" in d for d in details)
+    assert any("vc-harbor-01/Quay-A" in d for d in details)
+    assert omitted == ["Datastore/datastore at depth 1: 3"]

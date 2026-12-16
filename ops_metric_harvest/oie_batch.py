@@ -830,6 +830,16 @@ def _import_coverage(writer: Any, rows: List[Dict[str, Any]]) -> None:
         writer.coverage(**row)
 
 
+def _record_scope(writer: Any, prepared: Dict[str, Any]) -> None:
+    """One writer.scope call: the scope status, the failure details including
+    the failed clusters, and the kinds the walk passed through without keeping."""
+    details = list(prepared.get("scope_details") or [])
+    details += [f"Cluster not complete: {label}"
+                for label in prepared.get("failed_clusters") or []]
+    writer.scope(prepared.get("scope_status") or "COMPLETE", details,
+                 prepared.get("omitted_kinds") or [])
+
+
 def package_run(out: str, stem: str, plan: Dict[str, Any], prepared: Dict[str, Any],
                 selectors: List[str], coverage_rows: List[Dict[str, Any]],
                 expired: bool = False) -> Any:
@@ -853,6 +863,7 @@ def package_run(out: str, stem: str, plan: Dict[str, Any], prepared: Dict[str, A
                 "property_units": len(plan.get("prop_units") or [])}
     with ExportWriter(out, stem, files=files, expanded=True, manifest=True,
                       run_info=run_info) as writer:
+        _record_scope(writer, prepared)
         _import_units(writer, os.path.join(out, stem + ".run"), "metrics.csv",
                       plan.get("units"))
         if plan.get("prop_units"):
