@@ -2203,6 +2203,68 @@ def test_secrets_in_property_answer_keys_reach_no_file_after_a_re_sign_in(
         assert held not in written
 
 
+def test_the_final_provenance_update_applies_the_runs_full_secrets(
+        clustered, tmp_path, capsys, monkeypatch):
+    """Finding 2: the server reflects the token it will issue at the NEXT
+    sign-in into the version metadata during scope. The record written then
+    cannot know that secret yet; the FINAL provenance update must apply the
+    run's expanded secrets to the whole record, or the replacement token is
+    republished next to sign_ins: 2."""
+    import json as _json
+    from ops_metric_harvest import cli
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    queries = []
+
+    def expire_on_the_second_query(method, path, body):
+        if path == '/resources/stats/query':
+            queries.append(body)
+            if len(queries) == 2:
+                control['expire_after'] = 0
+        return 0
+
+    def tainted(body):
+        # The token the fake issues at the NEXT sign-in: by packaging time the
+        # run holds it, the record written during scope could not know it.
+        held = control['tokens'][-1]
+        return {"releaseName": f"9.9.9 {PASSWORD} "
+                               f"oie-fixture-token-{int(held.rsplit('-', 1)[1]) + 1}",
+                "buildNumber": "12345"}
+
+    control['delay'] = expire_on_the_second_query
+    control['tokens'] = []
+    control['override'] = (lambda method, path, body: path == '/versions/current', tainted)
+    out = tmp_path / 'harvest'
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    try:
+        code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
+                         'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
+                         _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                         '--days', '1', '--name', 'harvest'])
+        issued = list(control['tokens'])
+    finally:
+        control['delay'] = 0
+        control['expire_after'] = None
+        control['expire_served'] = 0
+        control['expire_done'] = False
+        control['tokens'] = None
+        control['override'] = None
+    captured = capsys.readouterr()
+    assert code == 0, captured.out + captured.err
+    first, second = issued
+    assert second != first
+    with open(out / 'harvest.provenance.json', encoding='utf-8') as handle:
+        text = handle.read()
+    prov = _json.loads(text)
+    assert prov['sign_ins'] == 2
+    assert prov['zip_status']  # the final update really ran
+    # The replacement token, reflected during scope before it existed, is
+    # gone from the final record; the release line says redacted.
+    assert second not in text
+    assert PASSWORD not in text
+    assert '[REDACTED]' in prov['operations']['release']
+
+
 # ---------------------------------------------------------------------------
 # Batch part 4: latest properties.
 # ---------------------------------------------------------------------------

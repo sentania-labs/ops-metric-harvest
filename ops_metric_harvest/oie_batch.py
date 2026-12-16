@@ -942,11 +942,18 @@ def _record_scope(writer: Any, prepared: Dict[str, Any]) -> None:
 
 
 def _record_zip_in_provenance(out: str, stem: str, result: Any,
-                              sign_ins: Optional[int] = None) -> None:
+                              sign_ins: Optional[int] = None,
+                              secrets: Optional[List[str]] = None) -> None:
     """The run's provenance record gains the ZIP's file name and status, and
     the number of sign-ins the run needed (the first one included).
     Nothing else in OUT is touched: the crosswalk, the run folder and its
     scope files stay for as long as the operator keeps them.
+
+    Finding 2: the whole record passes through the run's FULL secrets list -
+    by packaging time every token the run ever held is known, including the
+    one the server reflected during scope before it existed. What this does
+    NOT do is re-scan the unit files and scope rows already written: data
+    from before a later sign-in is never re-checked against that token.
 
     The update is written to a temp file in the same folder and renamed
     over the old record, so a write that fails part-way leaves the old
@@ -961,6 +968,9 @@ def _record_zip_in_provenance(out: str, stem: str, result: Any,
     provenance["zip_status"] = result.status
     if sign_ins is not None:
         provenance["sign_ins"] = sign_ins
+    held = [s for s in (secrets or []) if s]
+    if held:
+        provenance = redact_secrets(provenance, held)
     fd, tmp_path = tempfile.mkstemp(dir=out, prefix="provenance.json.", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -1033,5 +1043,5 @@ def package_run(out: str, stem: str, plan: Dict[str, Any], prepared: Dict[str, A
         status = "PARTIAL" if gap or (prepared.get("scope_status") or "COMPLETE") != "COMPLETE" \
             else "COMPLETE"
         result = writer.finish(status, "the session expired" if expired else "")
-        _record_zip_in_provenance(out, stem, result, sign_ins)
+        _record_zip_in_provenance(out, stem, result, sign_ins, secrets=held)
         return result
