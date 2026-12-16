@@ -20,7 +20,7 @@ import re
 from typing import Callable, Dict, List, Optional, Tuple
 
 from .client import OpsClient, OpsClientError, SessionExpiredError
-from .oie_csv import TableWriter, format_timestamp
+from .oie_csv import TableWriter, format_timestamp, guard_text
 from .oie_scope import (Membership, RelationshipFailure, ScopeResult, failure_line,
                         resolve_scope)
 from .version import __version__
@@ -116,9 +116,15 @@ def list_clusters(client: OpsClient) -> List[ClusterRow]:
 
 
 def clusters_csv_rows(clusters: List[ClusterRow]) -> List[dict]:
-    """The listing CSV rows: what a selector can name a cluster by."""
-    return [{"vcenter_name": c.vcenter_name, "cluster_name": c.cluster_name,
-             "cluster_mo_id": c.mo_id, "cluster_resource_id": c.resource_id} for c in clusters]
+    """The listing CSV rows: what a selector can name a cluster by.
+
+    Text cells go through the shared CSV writer's formula guard, so a
+    cluster name a spreadsheet would evaluate is written inert.
+    """
+    return [{"vcenter_name": guard_text(c.vcenter_name),
+             "cluster_name": guard_text(c.cluster_name),
+             "cluster_mo_id": guard_text(c.mo_id),
+             "cluster_resource_id": guard_text(c.resource_id)} for c in clusters]
 
 
 def write_clusters_csv(path: str, clusters: List[ClusterRow]) -> None:

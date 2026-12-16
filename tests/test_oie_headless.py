@@ -16,11 +16,11 @@ from ops_metric_harvest import cli
 from ops_metric_harvest.client import OpsClient
 from ops_metric_harvest.oie_csv import validate_csv_file
 from ops_metric_harvest.oie_headless import (
-    CLUSTER_CSV_COLUMNS, PARENT_HOST_KEY, POWER_KEY, TEMPLATE_FLAG_KEY, ClusterSelectorError,
-    ScopeTables, _identifier, choose_clusters, cluster_inventory, crosswalk_rows,
-    expand_cluster, find_templates, list_clusters, match_selector, merge_templates,
-    properties_latest, resolve_from, search_rows, scope_provenance, walk_scope,
-    write_clusters_csv, write_provenance)
+    CLUSTER_CSV_COLUMNS, PARENT_HOST_KEY, POWER_KEY, TEMPLATE_FLAG_KEY, ClusterRow,
+    ClusterSelectorError, ScopeTables, _identifier, choose_clusters, cluster_inventory,
+    crosswalk_rows, expand_cluster, find_templates, list_clusters, match_selector,
+    merge_templates, properties_latest, resolve_from, search_rows, scope_provenance,
+    walk_scope, write_clusters_csv, write_provenance)
 from tests.fixtures.oie_http import serve_fixture
 
 PASSWORD = 'invented-password'
@@ -192,6 +192,17 @@ def test_cli_clusters_prints_and_writes_without_the_password(estate, tmp_path, c
     assert len(read_csv(str(csv_path))) == 3
     for path in tmp_path.iterdir():
         assert PASSWORD not in path.read_text(encoding='utf-8', errors='ignore')
+
+
+def test_the_clusters_csv_guards_formula_looking_text(tmp_path):
+    """Finding 10: the listing CSV goes through the shared CSV writer's text
+    guard - a cluster name a spreadsheet would read as a formula is written
+    with the leading apostrophe, like every other guarded CSV in the tool."""
+    row = ClusterRow(resource_id='res-1', cluster_name='=1+1', vcenter_name='vc-harbor-01',
+                     vcenter_id='vc-1', mo_id='domain-c101')
+    path = tmp_path / 'clusters.csv'
+    write_clusters_csv(str(path), [row])
+    assert read_csv(str(path))[0]['cluster_name'] == "'=1+1"
 
 
 # ---------------------------------------------------------------------------
