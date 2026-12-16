@@ -40,14 +40,18 @@ def load_metric_fields(path: str) -> Dict[str, List[str]]:
     if not rows or [cell.strip() for cell in rows[0]] != ['ResourceKind', 'statKeys']:
         raise ValueError('The metrics file must start with the header ResourceKind,statKeys')
     fields: Dict[str, List[str]] = {}
-    for row in rows[1:]:
+    for number, row in enumerate(rows[1:], start=2):
         cells = [cell.strip() for cell in row]
-        cells = [cell for cell in cells if cell]
-        if not cells:
+        kept = [cell for cell in cells if cell]
+        if not kept:
             continue
+        if not cells[0]:
+            # A blank kind cell with keys after it is a mistake, never a
+            # kindless row to skip and never a key promoted to a kind.
+            raise ValueError(f'Line {number}: the kind cell is blank but stat keys are present')
         keys = fields.setdefault(cells[0], [])
         for key in cells[1:]:
-            if key not in keys:
+            if key and key not in keys:
                 keys.append(key)
     fields = {kind: keys for kind, keys in fields.items() if keys}
     if not fields:

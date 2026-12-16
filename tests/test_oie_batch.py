@@ -203,6 +203,21 @@ def test_a_bad_metrics_file_is_a_one_line_error(tmp_path, text):
     assert '\n' not in str(caught.value)
 
 
+def test_a_kindless_line_with_keys_is_a_one_line_error_naming_the_line(tmp_path):
+    """Finding 7, first part: a line whose first cell is blank but which carries
+    keys is a one-line error naming its line number - its first key is never
+    promoted into a resource kind."""
+    path = tmp_path / 'metrics.csv'
+    path.write_text('ResourceKind,statKeys\n'
+                    'VirtualMachine,cpu|demandmhz\n'
+                    ',cpu|disk,mem|usage_average\n',
+                    encoding='utf-8')
+    with pytest.raises(ValueError) as caught:
+        load_metric_fields(str(path))
+    assert '3' in str(caught.value)  # the offending line number
+    assert '\n' not in str(caught.value)
+
+
 def test_run_metric_units_goes_on_after_a_failure_and_stops_at_expiry(tmp_path):
     from ops_metric_harvest.client import SessionExpiredError
     from ops_metric_harvest.oie_batch import run_metric_units
