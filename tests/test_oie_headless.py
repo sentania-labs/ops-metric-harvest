@@ -616,6 +616,42 @@ def test_an_observed_host_beats_the_inferred_one_whatever_the_selection_order(es
             assert records['ab'][key] == records['ba'][key], key
 
 
+def test_a_failed_rerun_never_leaves_a_complete_provenance(estate, tmp_path, capsys,
+                                                           monkeypatch):
+    """Finding 4: the output folder's old scope files are removed before the
+    walk starts, and every failure writes a provenance.json that says FAILED -
+    an old COMPLETE record can never survive a failed rerun."""
+    url, _, _, control = estate
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    out = tmp_path / 'rerun'
+    argv = ['scope', '--server', url, '--user', USER, '--password-env', 'OMH_TEST_PASSWORD',
+            '--out', str(out), '--cluster', 'vc-harbor-01/Quay-A']
+    assert cli.main(argv) == 0
+    record = json.loads((out / 'provenance.json').read_text(encoding='utf-8'))
+    assert record['scope_status'] == 'COMPLETE'
+    capsys.readouterr()
+    # A rerun that fails after the CSVs are already replaced: the record must
+    # say FAILED, and nothing may still claim COMPLETE.
+    control['failure'] = ('/versions/current', 403, 'Forbidden')
+    try:
+        assert cli.main(argv) == 1
+    finally:
+        control['failure'] = None
+    capsys.readouterr()
+    record = json.loads((out / 'provenance.json').read_text(encoding='utf-8'))
+    assert record['scope_status'] == 'FAILED'
+    assert 'COMPLETE' not in json.dumps(record)
+    # A rerun that fails at sign-in leaves no old CSV behind either.
+    control['failure'] = ('/auth/token/acquire', 401, 'Unauthorized')
+    try:
+        assert cli.main(argv) == 1
+    finally:
+        control['failure'] = None
+    record = json.loads((out / 'provenance.json').read_text(encoding='utf-8'))
+    assert record['scope_status'] == 'FAILED'
+    assert sorted(os.listdir(out)) == ['provenance.json']
+
+
 def test_cli_scope_marks_a_failed_scope_partial_and_exits_non_zero(estate, tmp_path, capsys,
                                                                   monkeypatch):
     """Rule 7: a 403 on one cluster's CHILD query - exit 1, the cluster named on

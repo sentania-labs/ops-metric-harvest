@@ -97,6 +97,40 @@ def _clusters(args):
         client.release_token()
 
 
+def _clear_stale_scope_files(directory):
+    """Remove the previous run's scope files before a new walk starts.
+
+    A failed rerun must never pair fresh CSVs with an old COMPLETE
+    provenance.json, so the old record goes before any request is sent.
+    """
+    try:
+        os.makedirs(directory, exist_ok=True)
+    except OSError:
+        return
+    for name in ("relationships.csv", "roots.csv", "vm-crosswalk.csv", "provenance.json"):
+        try:
+            os.unlink(os.path.join(directory, name))
+        except OSError:
+            pass
+
+
+def _write_failed_provenance(args, selectors, note):
+    """A provenance.json that says FAILED, for a run that never completed."""
+    from ops_metric_harvest.oie_headless import write_provenance
+    write_provenance(args.out, {
+        "tool_version": __version__,
+        "server": args.server,
+        "operations": None,
+        "selectors": list(selectors),
+        "clusters": [],
+        "scope_status": "FAILED",
+        "scope_details": [note],
+        "failed_clusters": [],
+        "inferred_hosts": [],
+        "objects": [],
+    })
+
+
 def _scope(args):
     from ops_metric_harvest.client import OpsClientError
     from ops_metric_harvest.oie_headless import (ClusterSelectorError, choose_clusters,
@@ -104,21 +138,25 @@ def _scope(args):
                                                  scope_provenance, walk_scope, write_provenance)
     from ops_metric_harvest.oie_scope import failure_line
 
+    selectors = list(args.cluster or [])
+    _clear_stale_scope_files(args.out)
     client = _connect(args)
     if client is None:
+        _write_failed_provenance(args, selectors, "sign-in failed")
         return 1
     try:
         inventory, payloads = cluster_inventory(client)
-        selectors = list(args.cluster or [])
         if selectors:
             clusters = resolve_from(inventory, selectors)
         else:
             if not sys.stdin.isatty():
                 print("No --cluster given and no terminal to pick from.", file=sys.stderr)
+                _write_failed_provenance(args, selectors, "no clusters selected")
                 return 1
             clusters = choose_clusters(inventory)
             if not clusters:
                 print("No clusters selected.", file=sys.stderr)
+                _write_failed_provenance(args, selectors, "no clusters selected")
                 return 1
         prepared = walk_scope(client, clusters, payloads, args.out)
         write_provenance(args.out, scope_provenance(client, clusters, selectors, prepared))
@@ -132,11 +170,14 @@ def _scope(args):
         return 0 if prepared["scope_status"] == "COMPLETE" else 1
     except ClusterSelectorError as exc:
         print(str(exc), file=sys.stderr)
+        _write_failed_provenance(args, selectors, str(exc))
         return 1
     except OpsClientError as exc:
-        # A failed request - at sign-in, inventory or scope - is one line:
-        # status and query, never a body and never a traceback.
-        print(failure_line(exc), file=sys.stderr)
+        # A failed request - at inventory or scope - is one line: status and
+        # query, never a body and never a traceback. The record says FAILED.
+        note = failure_line(exc)
+        print(note, file=sys.stderr)
+        _write_failed_provenance(args, selectors, note)
         return 1
     finally:
         client.release_token()
