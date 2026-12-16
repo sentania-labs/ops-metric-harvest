@@ -262,7 +262,7 @@ def test_run_metric_units_goes_on_after_a_failure_and_stops_at_expiry(tmp_path):
     # Unit 2 fails and the run goes on; unit 4 expires and the last is not attempted.
     assert seen == ['/resources/stats/query'] * 4
     assert summary == {"done": 2, "failed": 2, "not_attempted": 1, "samples": 0,
-                       "errors": {"u-001": "failed", "u-003": "failed"}}
+                       "errors": {"u-001": "failed", "u-003": "expired", "u-004": "expired"}}
     assert progress == [1, 2, 3, 4]
 
 
@@ -1380,3 +1380,68 @@ def test_coverage_a_recorded_error_wins_over_a_stale_sidecar(tmp_path):
         rows = build_coverage(plan, str(units_dir), str(statkeys_dir), {unit["id"]: recorded})
         assert rows[0]["outcome"] == expected, recorded
     _assert_contract_rows(rows)
+
+
+def test_coverage_session_expiry_names_its_cause(tmp_path):
+    """Fix 7: when a unit stops on a session expiry, its pairs and the pairs
+    of units not attempted after it are "failed" with detail "session
+    expired"."""
+    from ops_metric_harvest.oie_batch import build_coverage
+    units_dir, statkeys_dir = tmp_path / 'units', tmp_path / 'run'
+    units_dir.mkdir()
+    plan = _plan_for([VM_A], ["cpu|usage_average"], days=3)
+    _write_statkeys(str(statkeys_dir), VM_A, ["cpu|usage_average"])
+    day1, day2, day3 = plan["units"]
+    _write_sidecar(str(units_dir), day1,
+                   [_pair(VM_A, "cpu|usage_average", [day1["begin"] + 299999])])
+    rows = build_coverage(plan, str(units_dir), str(statkeys_dir),
+                          {day2["id"]: "expired", day3["id"]: "expired"})
+    assert rows[0]["outcome"] == "failed"
+    assert rows[0]["detail"] == "session expired"
+    _assert_contract_rows(rows)
+
+
+def test_run_metric_units_marks_the_expired_unit_and_the_rest(tmp_path):
+    """Fix 7: the run records the expired unit AND every unit not attempted
+    after it as "expired"."""
+    from ops_metric_harvest.client import SessionExpiredError
+    from ops_metric_harvest.oie_batch import run_metric_units
+    plan = {"units": [{"id": f"u-{n:03d}", "objects": ["x"], "keys": ["k"],
+                       "begin": 0, "end": DAY_MS} for n in range(4)]}
+    seen = []
+
+    class Client:
+        def _request(self, method, path, body=None):
+            seen.append(path)
+            if len(seen) == 2:
+                raise SessionExpiredError('expired', 'server', 0)
+            return {"values": []}
+
+    summary = run_metric_units(Client(), plan, str(tmp_path))
+    assert summary["errors"] == {"u-001": "expired", "u-002": "expired", "u-003": "expired"}
+    assert summary["not_attempted"] == 2
+
+
+def test_run_coverage_says_session_expired_after_a_401_on_a_stats_query(clustered, tmp_path,
+                                                                       capsys, monkeypatch):
+    """Fix 7, end to end: discovery succeeds, the first stats query of a
+    two-day run gets a 401: the run exits 1 and every coverage row says the
+    session expired."""
+    from ops_metric_harvest import cli
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    control['failure'] = (lambda method, path, body: path == '/resources/stats/query',
+                          401, 'Unauthorized')
+    out = tmp_path / 'harvest'
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
+                     'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
+                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     '--days', '2', '--name', 'harvest'])
+    captured = capsys.readouterr()
+    control['failure'] = None
+    assert code == 1, captured.out + captured.err
+    with open(out / 'harvest.run' / 'coverage.csv', newline='', encoding='utf-8') as handle:
+        coverage = list(csv.DictReader(handle))
+    assert coverage and all(row["outcome"] == "failed" and row["detail"] == "session expired"
+                            for row in coverage)

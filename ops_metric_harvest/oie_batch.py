@@ -216,9 +216,11 @@ def run_metric_units(client: Any, plan: Dict[str, Any], directory: str,
         try:
             sidecar = fetch_metric_unit(client, unit, directory)
         except SessionExpiredError:
-            # The token is gone: this unit failed and the rest are not attempted.
+            # The token is gone: this unit failed and the rest are not
+            # attempted. All of them carry the cause, "expired".
             failed += 1
-            errors[unit["id"]] = "failed"
+            for later in units[number - 1:]:
+                errors[later["id"]] = "expired"
             not_attempted = len(units) - number
             stopped = True
         except Exception as exc:
@@ -376,7 +378,7 @@ def build_coverage(plan: Dict[str, Any], units_dir: str, statkeys_dir: str,
                                "requested_interval_seconds": INTERVAL_SECONDS}
         denied = any(status == "denied" for _unit, (status, _sidecar) in holding)
         bad = [(unit, status) for unit, (status, _sidecar) in holding
-               if status in ("failed", "not_attempted")]
+               if status in ("failed", "not_attempted", "expired")]
         entries = []
         for unit, (status, sidecar) in holding:
             if status != "ok":
@@ -388,7 +390,8 @@ def build_coverage(plan: Dict[str, Any], units_dir: str, statkeys_dir: str,
             row["outcome"], row["detail"] = "denied", "forbidden"
         elif bad:
             row["outcome"] = "failed"
-            row["detail"] = "unit failed" if bad[0][1] == "failed" else "not attempted"
+            row["detail"] = {"failed": "unit failed", "not_attempted": "not attempted",
+                             "expired": "session expired"}[bad[0][1]]
         elif any(int(pair.get("rows") or 0) > 0 for _unit, pair in entries):
             row["outcome"] = "returned"
             row["samples"] = sum(int(pair.get("rows") or 0) for _unit, pair in entries)
