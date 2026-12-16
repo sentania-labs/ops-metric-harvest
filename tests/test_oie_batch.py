@@ -1779,6 +1779,64 @@ def test_an_expiry_midway_through_the_metrics_phase_recovers_and_completes(
         assert json.load(handle)['sign_ins'] == 2
 
 
+def test_an_expiry_with_a_refused_sign_in_packages_a_partial(clustered, tmp_path, capsys,
+                                                             monkeypatch):
+    """Rule 11b: the token dies mid-metrics and the server refuses the
+    sign-in; the run stops on the unit exactly as an expiry always did, and
+    packages a PARTIAL whose stopped-because says the session expired."""
+    import zipfile
+    from ops_metric_harvest import cli
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    queries = []
+
+    def expire_on_the_second_query_and_refuse_the_sign_in(method, path, body):
+        if path == '/resources/stats/query':
+            queries.append(body)
+            if len(queries) == 2:
+                control['expire_after'] = 0
+                control['refuse_sign_in'] = True
+        return 0
+
+    control['delay'] = expire_on_the_second_query_and_refuse_the_sign_in
+    out = tmp_path / 'harvest'
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    mark = len(calls)
+    try:
+        code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
+                         'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
+                         _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                         '--days', '2', '--name', 'harvest'])
+    finally:
+        control['delay'] = 0
+        control['expire_after'] = None
+        control['expire_served'] = 0
+        control['expire_done'] = False
+        control['refuse_sign_in'] = False
+    captured = capsys.readouterr()
+    assert code == 1, captured.out + captured.err
+    # The refused sign-in is not a sign-in: no line was printed, and the
+    # refused attempt was the only one made.
+    assert 'Session expired; signed in again.' not in captured.out
+    assert sum(1 for _method, path in calls[mark:]
+               if path == '/auth/token/acquire') == 2
+    # The deliverable is a PARTIAL, and it says the session expired.
+    partial = out / 'harvest-PARTIAL.zip'
+    assert partial.exists()
+    with zipfile.ZipFile(partial) as archive:
+        manifest = json.loads(archive.read('manifest.json'))
+        readme = archive.read('README.txt').decode('utf-8')
+    assert manifest['stopped_because'] == 'the session expired'
+    assert 'the session expired' in readme
+    assert manifest['sign_ins'] == 1
+    # The coverage rows the expiry touched say so; the run exited 1.
+    with open(out / 'harvest.run' / 'coverage.csv', newline='', encoding='utf-8') as handle:
+        coverage = list(csv.DictReader(handle))
+    assert any(row['detail'] == 'session expired' for row in coverage)
+    lines = captured.out.splitlines()
+    assert any('packaged:' in line and 'PARTIAL' in line for line in lines)
+
+
 # ---------------------------------------------------------------------------
 # Batch part 4: latest properties.
 # ---------------------------------------------------------------------------
