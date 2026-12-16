@@ -3141,6 +3141,52 @@ def test_the_run_publishes_a_validated_zip(clustered, tmp_path, capsys, monkeypa
     assert len(metrics) - 1 == sidecar_rows
 
 
+def test_the_package_fills_what_the_walk_already_holds(clustered, tmp_path, capsys,
+                                                       monkeypatch):
+    """Finding 12: objects.csv marks the selected clusters picked and every
+    other kept object found_under, and fills source, identifiers and
+    data_status from the payloads the walk already holds - no new request."""
+    import csv
+    import io
+    import zipfile
+    from ops_metric_harvest import cli
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    out = tmp_path / 'harvest'
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    mark = len(calls)
+    code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
+                     'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
+                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     '--days', '1', '--name', 'harvest'])
+    captured = capsys.readouterr()
+    assert code == 0, captured.out + captured.err
+    with zipfile.ZipFile(out / 'harvest.zip') as archive:
+        rows = list(csv.DictReader(io.StringIO(archive.read("objects.csv").decode("utf-8"))))
+    by_name = {row["name"]: row for row in rows}
+    # The selected cluster is the walk's chosen root: picked. Everything the
+    # walk found under it: found_under.
+    assert by_name["Quay-A"]["selected_as"] == "picked"
+    assert by_name["esx-harbor-11"]["selected_as"] == "found_under"
+    assert by_name["web-31"]["selected_as"] == "found_under"
+    # The vCenter that reports on the object, from its status entry.
+    assert by_name["web-31"]["source_name"] == "vc-harbor-01"
+    assert by_name["web-31"]["source_id"]
+    # The status the walk's own payload holds. web-32 has one reporting
+    # adapter; web-31 answers through two (SAN first, VMWARE second) and its
+    # join says so.
+    assert by_name["web-32"]["data_status"] == "DATA_RECEIVING"
+    assert by_name["web-31"]["data_status"] == "DATA_RECEIVING, DATA_RECEIVING"
+    # The vCenter identifiers, from the walk's own payload.
+    assert "VMEntityObjectID" in by_name["web-31"]["identifiers"]
+    assert "VMEntityVCID" in by_name["web-31"]["identifiers"]
+    # kind_name stays empty: the walk never fetched kind names and packaging
+    # makes no new request to fill it (documented in PR-BODY.md).
+    assert all(row["kind_name"] == "" for row in rows)
+    # No kind-name endpoint was ever called.
+    assert not [call for call in calls[mark:] if "resource-kind" in call[1]]
+
+
 def test_the_manifest_carries_when_the_run_started_and_finished(clustered, tmp_path, capsys,
                                                                 monkeypatch):
     """Finding 12: the manifest's run_info carries run_started_at (captured

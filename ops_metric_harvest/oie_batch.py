@@ -829,11 +829,22 @@ def _import_scope_rows(writer: Any, run_dir: str) -> None:
 
 
 def _import_objects(writer: Any, prepared: Dict[str, Any]) -> None:
-    """One objects.csv row per kept scope object, in id order."""
+    """One objects.csv row per kept scope object, in id order.
+
+    The source, identifiers, data status and selection the walk computed
+    pass straight through; an entry without them keeps the old defaults.
+    kind_name stays empty: the walk never fetched kind names and packaging
+    makes no new request to fill it.
+    """
     for entry in prepared.get("object_details") or []:
         writer.object(object_id=entry["id"], name=entry["name"],
                       kind_key=entry["kind"], adapter_kind_key=entry["adapter_kind"],
-                      selected_as="found_under")
+                      kind_name=entry.get("kind_name", ""),
+                      source_id=entry.get("source_id", ""),
+                      source_name=entry.get("source_name", ""),
+                      selected_as=entry.get("selected_as", "found_under"),
+                      identifiers=entry.get("identifiers") or [],
+                      data_status=entry.get("data_status", ""))
 
 
 def _import_coverage(writer: Any, rows: List[Dict[str, Any]]) -> None:

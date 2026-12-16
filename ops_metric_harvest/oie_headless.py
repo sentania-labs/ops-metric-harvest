@@ -623,11 +623,35 @@ def walk_scope(client: OpsClient, clusters: List[ClusterRow],
     failed_clusters = [cluster.label for cluster in ordered
                        if not scopes[cluster.resource_id].complete]
     # What a batch fetch needs to plan from: one entry per kept object, whatever
-    # scope saw it first.
+    # scope saw it first. The details also feed objects.csv: the source, the
+    # identifiers and the data status come from the payloads the walk already
+    # holds (ScopeResult.raw) - no new request - and a selected cluster is the
+    # walk's chosen root, "picked"; everything else is "found_under".
     kept: Dict[str, dict] = {}
     for scope in scopes.values():
         for resource_id, obj in scope.objects.items():
             kept[resource_id] = obj
+    raw_by_id: Dict[str, dict] = {}
+    for scope in scopes.values():
+        for resource_id, payload in scope.raw.items():
+            raw_by_id.setdefault(resource_id, payload)
+    picked = {cluster.resource_id for cluster in clusters}
+    object_details = []
+    for resource_id, obj in sorted(kept.items()):
+        payload = raw_by_id.get(resource_id) or {}
+        source_id = vcenter_reporter(payload, vmware)
+        states = payload.get("resourceStatusStates") or []
+        object_details.append({
+            "id": resource_id, "name": obj["name"],
+            "adapter_kind": obj["adapterKind"], "kind": obj["resourceKind"],
+            "kind_name": "",
+            "source_id": source_id,
+            "source_name": adapters.get(source_id, "") if source_id else "",
+            "selected_as": "picked" if resource_id in picked else "found_under",
+            "identifiers": (payload.get("resourceKey") or {}).get("resourceIdentifiers") or [],
+            "data_status": ", ".join(state.get("resourceStatus") or state.get("dataState", "")
+                                     for state in states),
+        })
     # Every omitted kind, aggregated across the scopes: the same line the
     # desktop export writes, so the read-me can list them.
     tally: Dict[tuple, int] = {}
@@ -644,9 +668,7 @@ def walk_scope(client: OpsClient, clusters: List[ClusterRow],
             "omitted_kinds": omitted_kinds,
             "objects": sorted({resource_id for scope in scopes.values()
                                for resource_id in scope.objects}),
-            "object_details": [{"id": resource_id, "name": obj["name"],
-                                "adapter_kind": obj["adapterKind"], "kind": obj["resourceKind"]}
-                               for resource_id, obj in sorted(kept.items())],
+            "object_details": object_details,
             "crosswalk_rows": len(crosswalk)}
 
 

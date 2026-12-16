@@ -311,8 +311,10 @@ def test_templates_enter_only_through_the_parent_host_property(client):
 
 def test_walk_scope_returns_one_object_detail_entry_per_kept_object(client, estate, tmp_path):
     """Batch part 2, step 1: the scope walk also hands back what the batch plan
-    needs - one {"id", "name", "adapter_kind", "kind"} entry per kept object,
-    nothing more, and nothing else about the walk changes."""
+    needs - one entry per kept object - and nothing else about the walk
+    changes. Finding 12 extended the entry: the source, the identifiers and
+    the data status come from the walk's own payloads, and a selected cluster
+    is 'picked', everything else 'found_under'."""
     _, fixture, _, _ = estate
     inventory, payloads = cluster_inventory(client)
     resolved = resolve_from(inventory, ['vc-harbor-01/Quay-A'])
@@ -322,9 +324,23 @@ def test_walk_scope_returns_one_object_detail_entry_per_kept_object(client, esta
     # One entry per kept object, and exactly the object list the record names.
     assert len(by_id) == len(details)
     assert sorted(by_id) == prepared['objects']
-    assert all(set(entry) == {'id', 'name', 'adapter_kind', 'kind'} for entry in details)
+    keys = {'id', 'name', 'adapter_kind', 'kind', 'kind_name', 'source_id',
+            'source_name', 'selected_as', 'identifiers', 'data_status'}
+    assert all(set(entry) == keys for entry in details)
     off = by_id[fixture._public_ids['vm-3002']]
     assert (off['name'], off['adapter_kind'], off['kind']) == ('web-32', 'VMWARE', 'VirtualMachine')
+    # The selected cluster is the chosen root; the VM found under it is not.
+    assert by_id[fixture._public_ids['ccr-a']]['selected_as'] == 'picked'
+    assert off['selected_as'] == 'found_under'
+    # The source is the VMWARE adapter reporting the row, named from /adapters.
+    assert off['source_id'] == fixture._public_ids['ai-0001']
+    assert off['source_name'] == 'vc-harbor-01'
+    # kind_name stays empty: the walk never fetched kind names.
+    assert off['kind_name'] == ''
+    # The identifiers and the data status come from the payload the walk holds.
+    names = [entry['identifierType']['name'] for entry in off['identifiers']]
+    assert 'VMEntityObjectID' in names and 'VMEntityVCID' in names
+    assert off['data_status'] == 'DATA_RECEIVING'
 
 
 def test_templates_report_their_host_and_datastore_from_plain_string_values(estate, client,
