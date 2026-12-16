@@ -1584,6 +1584,30 @@ def test_a_later_expiry_after_a_success_gets_its_own_single_sign_in(tmp_path):
     assert summary["errors"] == {} and summary["not_attempted"] == 0
 
 
+def test_relogin_none_is_exactly_the_behaviour_without_it(tmp_path):
+    """Rule 4: ``relogin=None`` changes nothing - the expiry is final and the
+    tally is the one the runner has always produced."""
+    from ops_metric_harvest.client import SessionExpiredError
+    from ops_metric_harvest.oie_batch import run_metric_units, run_property_units
+    plan = {"units": [{"id": f"u-{n:03d}", "objects": ["x"], "keys": ["k"],
+                       "begin": 0, "end": DAY_MS} for n in range(3)],
+            "prop_units": [{"id": f"props-x-{n:03d}", "objects": ["x"], "keys": ["k"]}
+                           for n in range(2)]}
+
+    class Client:
+        def _request(self, method, path, body=None):
+            raise SessionExpiredError('expired', 'server', 0)
+
+    # The first unit of each phase expires: without a sign-in the phase stops
+    # exactly as it did before the parameter existed.
+    assert run_metric_units(Client(), plan, str(tmp_path), relogin=None) == {
+        "done": 0, "failed": 1, "not_attempted": 2, "samples": 0,
+        "errors": {"u-000": "expired", "u-001": "expired", "u-002": "expired"}}
+    assert run_property_units(Client(), plan, str(tmp_path), relogin=None) == {
+        "done": 0, "failed": 1, "not_attempted": 1,
+        "errors": {"props-x-000": "expired", "props-x-001": "expired"}}
+
+
 def test_run_coverage_says_session_expired_after_a_401_on_a_stats_query(clustered, tmp_path,
                                                                        capsys, monkeypatch):
     """Fix 7, end to end: discovery succeeds, the first stats query of a
