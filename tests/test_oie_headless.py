@@ -185,8 +185,10 @@ def test_templates_enter_only_through_the_parent_host_property(client):
     vm_rows = vm_payloads(client)
     found = find_templates(client, scope, cluster, vm_rows, adapters)
     parents = {entry['row']['resourceKey']['name']: entry['parent_host'] for entry in found.values()}
-    # The template on an estate host is found; the one naming an outside host is not.
-    assert parents == {'tpl-harbor-31': 'esx-harbor-12'}
+    # The templates whose property names an estate host of this cluster's vCenter
+    # are found; the one naming an outside host is not. tpl-harbor-34 belongs to
+    # Quay-B by relationship, but a Quay-A-only search has no way to see that.
+    assert parents == {'tpl-harbor-31': 'esx-harbor-12', 'tpl-harbor-34': 'esx-harbor-12'}
     merge_templates(scope, cluster, found)
     names = {obj['name'] for obj in scope.objects.values()}
     assert 'tpl-harbor-31' in names and 'tpl-harbor-32' not in names
@@ -204,7 +206,7 @@ def test_crosswalk_rows_cover_power_state_templates_and_datastores(client, tmp_p
     prepared = walk_scope(client, resolved, payloads, str(out))
     rows = read_csv(str(out / 'vm-crosswalk.csv'))
     by_vm = {row['vm_name']: row for row in rows}
-    assert len(rows) == 7
+    assert len(rows) == 8
     # A powered-off VM is in the crosswalk with its state.
     assert by_vm['web-32']['power_state'] == 'POWERED_OFF'
     assert by_vm['web-31']['power_state'] == 'POWERED_ON'
@@ -222,7 +224,7 @@ def test_crosswalk_rows_cover_power_state_templates_and_datastores(client, tmp_p
     for name in ('relationships.csv', 'roots.csv', 'vm-crosswalk.csv'):
         validate_csv_file(str(out / name))
     assert prepared['scope_status'] == 'COMPLETE'
-    assert prepared['crosswalk_rows'] == 7
+    assert prepared['crosswalk_rows'] == 8
 
 
 def test_crosswalk_rows_accept_a_prebuilt_scope(client):
@@ -235,9 +237,12 @@ def test_crosswalk_rows_accept_a_prebuilt_scope(client):
     rows = crosswalk_rows(client, scope, cluster, vm_rows, {})
     # Datastores are end points of the walk: the shared datastore enters through
     # Quay-B's own hosts, and no VM of the sibling cluster follows it. Quay-B
-    # does reach web-36, the VM on the host both clusters hold.
-    assert {row['vm_name'] for row in rows} == {'web-34', 'web-36'}
-    assert rows[0]['is_template'] == 0 and rows[0]['cluster_name'] == 'Quay-B'
+    # does reach web-36, the VM on the host both clusters hold, and
+    # tpl-harbor-34, the template related to its own host.
+    by_name = {row['vm_name']: row for row in rows}
+    assert set(by_name) == {'web-34', 'web-36', 'tpl-harbor-34'}
+    assert by_name['web-34']['is_template'] == 0
+    assert by_name['web-34']['cluster_name'] == 'Quay-B'
 
 
 def test_datastores_are_end_points_of_the_walk(client):
@@ -246,15 +251,15 @@ def test_datastores_are_end_points_of_the_walk(client):
     scope = expand_cluster(client, cluster)
     names = {obj['name'] for obj in scope.objects.values()}
     assert 'web-34' in names and 'ds-harbor-31' in names
-    # web-36 belongs to Quay-B through its own shared host; web-31 to web-33
-    # belong to Quay-A and may enter only through the shared datastore, which
-    # never happens.
-    assert 'web-36' in names
+    # web-36 and tpl-harbor-34 belong to Quay-B through its own hosts; web-31 to
+    # web-33 belong to Quay-A and may enter only through the shared datastore,
+    # which never happens.
+    assert 'web-36' in names and 'tpl-harbor-34' in names
     assert not {'web-31', 'web-32', 'web-33'} & names
     # The walk never asked a datastore for children: only the cluster, its hosts
     # and its VMs were queried.
     kinds = Counter(obj['resourceKind'] for obj in scope.objects.values())
-    assert kinds == Counter({'HostSystem': 2, 'VirtualMachine': 2, 'Datastore': 2,
+    assert kinds == Counter({'HostSystem': 2, 'VirtualMachine': 3, 'Datastore': 2,
                              'ClusterComputeResource': 1})
 
 
@@ -295,10 +300,14 @@ def test_fallback_templates_keep_their_datastores_but_no_observed_host_edge(clie
     rel = read_csv(str(out / 'relationships.csv'))
     assert all(r['child_id'] != tpl['vm_resource_id'] for r in rel)
     assert [r for r in rel if r['parent_id'] == tpl['vm_resource_id']]
-    # The inference is recorded as inferred, in the provenance record.
+    # The inference is recorded as inferred, in the provenance record: both the
+    # template naming esx-harbor-12 in another case and the one Quay-B's walk
+    # cannot see are inferences here.
     record = json.loads((out / 'provenance.json').read_text(encoding='utf-8'))
-    assert record['inferred_hosts'] == [{'resource_id': tpl['vm_resource_id'],
-                                         'host': 'esx-harbor-12'}]
+    by_name = {row['vm_name']: row for row in rows}
+    assert {(entry['resource_id'], entry['host']) for entry in record['inferred_hosts']} == {
+        (by_name['tpl-harbor-31']['vm_resource_id'], 'esx-harbor-12'),
+        (by_name['tpl-harbor-34']['vm_resource_id'], 'esx-harbor-12')}
     # The template still roots under its cluster.
     roots = read_csv(str(out / 'roots.csv'))
     assert any(r['object_id'] == tpl['vm_resource_id'] for r in roots)
@@ -464,3 +473,48 @@ def test_two_selected_clusters_sharing_a_host_produce_no_duplicate_rows(estate, 
                          for entry in json.loads((out / 'provenance.json')
                                                  .read_text(encoding='utf-8'))['clusters'])
     assert host_roots == cluster_ids
+
+
+def test_an_observed_host_beats_the_inferred_one_whatever_the_selection_order(estate, tmp_path,
+                                                                              capsys, monkeypatch):
+    """Rule 5: tpl-harbor-34 is observed under esx-harbor-13 (Quay-B) while its
+    parent-host property names esx-harbor-12, a host in Quay-A's scope.
+    Selecting both clusters gives identical scope files in either selector
+    order, and the host is the observed one, never the inferred."""
+    url, _, _, _ = estate
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    outs = {}
+    for name, order in (('ab', ('vc-harbor-01/Quay-A', 'vc-harbor-01/Quay-B')),
+                        ('ba', ('vc-harbor-01/Quay-B', 'vc-harbor-01/Quay-A'))):
+        out = tmp_path / name
+        outs[name] = out
+        code = cli.main(['scope', '--server', url, '--user', USER,
+                         '--password-env', 'OMH_TEST_PASSWORD', '--out', str(out),
+                         '--cluster', order[0], '--cluster', order[1]])
+        assert code == 0
+    # The three files hold the same rows, in the same order; only the
+    # observed_at stamps of two separate walks may differ.
+    def rows_of(name):
+        return read_csv(str(outs['ab'] / name)), read_csv(str(outs['ba'] / name))
+    rel_a, rel_b = rows_of('relationships.csv')
+    edges_a = sorted((row['parent_id'], row['child_id']) for row in rel_a)
+    edges_b = sorted((row['parent_id'], row['child_id']) for row in rel_b)
+    assert edges_a == edges_b
+    roots_a, roots_b = rows_of('roots.csv')
+    assert roots_a == roots_b
+    cross_a, cross_b = rows_of('vm-crosswalk.csv')
+    assert cross_a == cross_b
+    rows = cross_a
+    tpl = next(row for row in rows if row['vm_name'] == 'tpl-harbor-34')
+    # The observed host wins over the property's host.
+    assert tpl['host_name'] == 'esx-harbor-13'
+    assert tpl['is_template'] == '1'
+    # It is not an inference: provenance names no inferred link for it, and the
+    # two records differ only in the selector order they were asked in.
+    records = {name: json.loads((outs[name] / 'provenance.json').read_text(encoding='utf-8'))
+               for name in outs}
+    assert tpl['vm_resource_id'] not in {entry['resource_id']
+                                         for entry in records['ab']['inferred_hosts']}
+    for key in records['ab']:
+        if key != 'selectors':
+            assert records['ab'][key] == records['ba'][key], key
