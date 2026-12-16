@@ -272,7 +272,9 @@ def test_expansion_reaches_hosts_datastores_and_the_vsan_object(client):
     scope = expand_cluster(client, cluster)
     kinds = Counter(obj['resourceKind'] for obj in scope.objects.values())
     assert kinds['HostSystem'] == 3
-    assert kinds['VirtualMachine'] == 5  # web-31/32/33/36 plus tpl-harbor-34's direct edge
+    assert kinds['VirtualMachine'] == 6  # web-31/32/33/36, tpl-harbor-34's edge and svc-harbor-31
+    assert kinds['Pod'] == 1  # under the Namespace, which is itself not kept
+    assert 'Namespace' not in kinds and 'GuestCluster' not in kinds
     assert kinds['Datastore'] >= 1
     # The vSAN cluster object hangs under the cluster under a second adapter kind.
     vsan = [obj for obj in scope.objects.values()
@@ -350,6 +352,57 @@ def test_other_adapter_objects_under_datastores_stay_out_and_the_scope_completes
     for name in ('relationships.csv', 'roots.csv', 'vm-crosswalk.csv'):
         assert junk not in (out / name).read_text(encoding='utf-8')
     assert junk not in record['objects']
+
+
+def test_a_foreign_kind_under_a_host_reads_no_gap(estate, tmp_path, capsys, monkeypatch):
+    """Fix 1: a per-host vSAN diagnostic kind hangs under a host the walk
+    follows. Both sides of the cross-check compare kept kinds only, so the run
+    ends COMPLETE, exit 0, and the foreign object reaches no file."""
+    url, fixture, _, _ = estate
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    out = tmp_path / 'foreign-host'
+    code = cli.main(['scope', '--server', url, '--user', USER,
+                     '--password-env', 'OMH_TEST_PASSWORD', '--out', str(out),
+                     '--cluster', 'vc-harbor-01/Quay-A'])
+    captured = capsys.readouterr()
+    assert code == 0, captured.out + captured.err
+    record = json.loads((out / 'provenance.json').read_text(encoding='utf-8'))
+    assert record['scope_status'] == 'COMPLETE'
+    junk = fixture._public_ids['vsandisk-9002']
+    for name in ('relationships.csv', 'roots.csv', 'vm-crosswalk.csv'):
+        assert junk not in (out / name).read_text(encoding='utf-8')
+    assert junk not in record['objects']
+
+
+def test_supervisor_kinds_are_walked_through_and_not_kept(estate, tmp_path, capsys,
+                                                          monkeypatch):
+    """Fix 1: a supervisor cluster holds Namespace and GuestCluster between the
+    cluster and its Pods. They are walked THROUGH but not kept: the Pod and the
+    VM under them stay in scope, the two kinds appear in no file, every ID in
+    the files still resolves, and the run ends COMPLETE, exit 0."""
+    url, fixture, _, _ = estate
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    out = tmp_path / 'supervisor'
+    code = cli.main(['scope', '--server', url, '--user', USER,
+                     '--password-env', 'OMH_TEST_PASSWORD', '--out', str(out),
+                     '--cluster', 'vc-harbor-01/Quay-A'])
+    captured = capsys.readouterr()
+    assert code == 0, captured.out + captured.err
+    record = json.loads((out / 'provenance.json').read_text(encoding='utf-8'))
+    assert record['scope_status'] == 'COMPLETE'
+    ns = fixture._public_ids['ns-3001']
+    gc = fixture._public_ids['gc-3001']
+    pod = fixture._public_ids['pod-3001']
+    svc = fixture._public_ids['vm-3009']
+    for name in ('relationships.csv', 'roots.csv', 'vm-crosswalk.csv'):
+        text = (out / name).read_text(encoding='utf-8')
+        assert ns not in text and gc not in text
+    assert ns not in record['objects'] and gc not in record['objects']
+    # The Pod under the Namespace and the VM under the GuestCluster stay in scope.
+    assert pod in record['objects'] and svc in record['objects']
+    assert pod in (out / 'roots.csv').read_text(encoding='utf-8')
+    rows = {row['vm_name']: row for row in read_csv(str(out / 'vm-crosswalk.csv'))}
+    assert rows['svc-harbor-31']['power_state'] == 'Powered On'
 
 
 def test_a_cross_check_difference_names_the_objects_in_scope_details(client, tmp_path):
@@ -431,7 +484,7 @@ def test_crosswalk_rows_cover_power_state_templates_and_datastores(client, tmp_p
     prepared = walk_scope(client, resolved, payloads, str(out))
     rows = read_csv(str(out / 'vm-crosswalk.csv'))
     by_vm = {row['vm_name']: row for row in rows}
-    assert len(rows) == 9  # eight VMs plus tpl-harbor-35, inferred under Quay-A
+    assert len(rows) == 10  # nine VMs plus tpl-harbor-35, inferred under Quay-A
     # A powered-off VM is in the crosswalk with its state.
     assert by_vm['web-32']['power_state'] == 'Powered Off'
     assert by_vm['web-31']['power_state'] == 'Powered On'
@@ -449,7 +502,7 @@ def test_crosswalk_rows_cover_power_state_templates_and_datastores(client, tmp_p
     for name in ('relationships.csv', 'roots.csv', 'vm-crosswalk.csv'):
         validate_csv_file(str(out / name))
     assert prepared['scope_status'] == 'COMPLETE'
-    assert prepared['crosswalk_rows'] == 9
+    assert prepared['crosswalk_rows'] == 10
 
 
 def test_a_deleted_vm_leaves_the_files_and_a_stalled_vm_stays(estate, tmp_path, capsys,

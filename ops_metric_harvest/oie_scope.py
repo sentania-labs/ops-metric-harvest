@@ -53,6 +53,10 @@ class CrossCheck:
     #: requested root alone. Then an object under an end point cannot be told
     #: from one the walk missed, and only a walked ghost fails the check.
     structured: bool = True
+    #: Per differing side, the count per kind - "Adapter/kind" to count - so
+    #: details name what differs at a glance, never a list of every ID.
+    only_walked_kinds: dict = field(default_factory=dict)
+    only_independent_kinds: dict = field(default_factory=dict)
 
     @property
     def matches(self):
@@ -135,10 +139,11 @@ def _pruned_descendants(root, rows, endpoints, kept=None):
     ``rows`` are the response rows of one deep relationship query; each names the
     child and its immediate related resource. An end point is a member, but the
     walk never follows what sits under it, so the comparison set must not either.
-    Returns ``(ids, structured)``: ``structured`` is False when no row names a
-    related resource other than the requested root - a root-only answer carries
-    no structure to prune with, so ``kept`` (the (adapter, kind) pairs the
-    caller's walk exports) narrows the comparison to the kinds that matter.
+    Returns ``(ids, structured, kinds)``: ``structured`` is False when no row
+    names a related resource other than the requested root - a root-only answer
+    carries no structure to prune with, so ``kept`` (the (adapter, kind) pairs
+    the caller's walk exports) narrows the comparison to the kinds that matter;
+    ``kinds`` maps every row's resource ID to its (adapter, kind) pair.
     """
     children: dict[str, set] = {}
     kinds: dict[str, tuple] = {}
@@ -162,7 +167,27 @@ def _pruned_descendants(root, rows, endpoints, kept=None):
                     queue.append(child)
     if kept is not None:
         seen = {obj for obj in seen if kinds.get(obj) in kept}
-    return seen - {root}, structured
+    return seen - {root}, structured, kinds
+
+
+def _kind_tally(ids, kind_of):
+    tally: dict = {}
+    for object_id in ids:
+        label = kind_of(object_id)
+        tally[label] = tally.get(label, 0) + 1
+    return tally
+
+
+def _difference_side(ids, kinds):
+    """One side of a difference: the count, the count per kind, and at most the
+    first five IDs - never one long string of every ID."""
+    if not ids:
+        return 'none'
+    counts = ', '.join(f'{kind} x{count}' for kind, count in sorted(kinds.items()))
+    preview = ', '.join(sorted(ids)[:5])
+    more = f' (+{len(ids) - 5} more)' if len(ids) > 5 else ''
+    counted = str(len(ids)) + (f' ({counts})' if counts else '')
+    return f'{counted}: {preview}{more}'
 
 
 def cross_check_lines(checks):
@@ -173,8 +198,9 @@ def cross_check_lines(checks):
             continue
         lines.append(f"Scope cross-check: {check.root_id} (walked {check.walked_count}, "
                      f"independent {check.independent_count}; only walked: "
-                     f"{', '.join(sorted(check.only_walked)) or 'none'}; only independent: "
-                     f"{', '.join(sorted(check.only_independent)) or 'none'})")
+                     f"{_difference_side(check.only_walked, check.only_walked_kinds)}; "
+                     f"only independent: "
+                     f"{_difference_side(check.only_independent, check.only_independent_kinds)})")
     return lines
 
 
@@ -207,9 +233,10 @@ def resolve_scope(client, roots, *, direction: str, max_depth: int,
     ``end_kinds`` is an iterable of (adapter, kind) pairs whose objects are end
     points of the walk: discovered, but their relationships are never queried and
     the cross-check counts descendants only up to them. ``crosscheck_kinds``, when
-    given, narrows the CHILD-vs-DESCENDANT comparison to those (adapter, kind)
-    pairs - a root-only DESCENDANT answer carries no structure, so kinds the walk
-    does not export are not candidates for the comparison. ``on_level(depth,
+    given, narrows BOTH sides of the CHILD-vs-DESCENDANT comparison to those
+    (adapter, kind) pairs: a root-only DESCENDANT answer carries no structure, and
+    a foreign-kind object under the root is no candidate for the difference.
+    ``on_level(depth,
     discovered_count)`` supports a worker's progress signal. Cancellation returns
     an explicitly incomplete result; session expiry propagates to the session
     owner. Failed bulk batches are split to isolate each failed ID.
@@ -303,11 +330,27 @@ def resolve_scope(client, roots, *, direction: str, max_depth: int,
         for root in root_objects:
             check_stop()
             walked = set(_distances(root, graph, max_depth)) - {root}
+            if crosscheck is not None:
+                # Both sides of the comparison hold the kinds the walk exports
+                # only: a foreign-kind object hanging under the root - a vSAN
+                # diagnostic under a host, a supervisor kind between the cluster
+                # and its Pods - is no candidate for the difference.
+                walked = {object_id for object_id in walked
+                          if (objects[object_id]['adapterKind'],
+                              objects[object_id]['resourceKind']) in crosscheck}
             try:
                 deep_rows = read([root], deep_relation) if max_depth else []
-                independent, structured = _pruned_descendants(root, deep_rows, endpoints, crosscheck)
-                result.cross_checks.append(CrossCheck(root, len(walked), len(independent),
-                    frozenset(walked - independent), frozenset(independent - walked), structured))
+                independent, structured, deep_kinds = _pruned_descendants(
+                    root, deep_rows, endpoints, crosscheck)
+                only_walked = walked - independent
+                only_independent = independent - walked
+                result.cross_checks.append(CrossCheck(
+                    root, len(walked), len(independent),
+                    frozenset(only_walked), frozenset(only_independent), structured,
+                    _kind_tally(only_walked, lambda oid:
+                                f"{objects[oid]['adapterKind']}/{objects[oid]['resourceKind']}"),
+                    _kind_tally(only_independent, lambda oid:
+                                f"{deep_kinds[oid][0]}/{deep_kinds[oid][1]}")))
             except SessionExpiredError:
                 raise
             except OpsClientError as exc:

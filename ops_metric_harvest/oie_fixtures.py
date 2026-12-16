@@ -96,6 +96,9 @@ QUIRKS: Dict[str, str] = {
     "vm-tpl-0001": "template with no data at all",
     "vm-3007": "deleted in vCenter: one NOT_EXISTING status entry, no properties row",
     "vm-3008": "the VMWARE status entry reads NO_DATA_RECEIVING: a live object",
+    "vsandisk-9002": "a vSAN diagnostic kind under a host, not only under the datastore",
+    "ns-3001": "a supervisor kind between the cluster and its Pods: walked through, not kept",
+    "gc-3001": "a supervisor kind between the cluster and its VMs: walked through, not kept",
 }
 
 _KINDEX: Dict[str, Tuple[str, str]] = {
@@ -105,6 +108,9 @@ _KINDEX: Dict[str, Tuple[str, str]] = {
     "HostSystem": ("Host System", "VMWARE"),
     "VirtualMachine": ("Virtual Machine", "VMWARE"),
     "Datastore": ("Datastore", "VMWARE"),
+    "Namespace": ("Namespace", "VMWARE"),
+    "GuestCluster": ("Guest Cluster", "VMWARE"),
+    "Pod": ("Pod", "VMWARE"),
     "ResPool": ("Resource Pool", "VMWARE"),
     "StorageArray": ("Storage Array", "STORAGE"),
     "StoragePool": ("Storage Pool", "STORAGE"),
@@ -905,7 +911,8 @@ class _ClusteredWorld:
             {"key": "VirtualAndPhysicalSANAdapter", "name": "vSAN"},
         ]
         self.resource_kinds = {
-            "VMWARE": ["ClusterComputeResource", "HostSystem", "VirtualMachine", "Datastore"],
+            "VMWARE": ["ClusterComputeResource", "HostSystem", "VirtualMachine", "Datastore",
+                       "Namespace", "GuestCluster", "Pod"],
             "VirtualAndPhysicalSANAdapter": ["VirtualSANDCCluster", "VsanDisk"],
         }
         #: id -> (name, adapter kind), the instances ``GET /adapters`` and the resource
@@ -1113,6 +1120,23 @@ class _ClusteredWorld:
         self._add("VsanDisk", "vsandisk-harbor-01", "vsandisk-9001",
                   "VirtualAndPhysicalSANAdapter", parents=(ds1["identifier"],),
                   instance="ai-0004")
+        # A vSAN diagnostic kind under a host the walk follows, as a real cluster
+        # holds: a foreign-kind child of a WALKED object must not read as a gap.
+        self._add("VsanDisk", "vsandisk-harbor-02", "vsandisk-9002",
+                  "VirtualAndPhysicalSANAdapter", parents=(hosts[0]["identifier"],),
+                  instance="ai-0004")
+        # A supervisor cluster holds kinds BETWEEN the cluster and its Pods and
+        # VMs: Namespace and GuestCluster are walked THROUGH but not kept - the
+        # objects under them stay in scope, they appear in no file.
+        ns = self._add("Namespace", "ns-harbor-01", "ns-3001", "VMWARE",
+                       parents=(ccr_a["identifier"],))
+        self._add("Pod", "pod-harbor-01", "pod-3001", "VMWARE",
+                  parents=(ns["identifier"],))
+        gc = self._add("GuestCluster", "gc-harbor-01", "gc-3001", "VMWARE",
+                       parents=(ccr_a["identifier"],))
+        self._add("VirtualMachine", "svc-harbor-31", "vm-3009", "VMWARE",
+                  parents=(gc["identifier"],), mo_id="vm-309", vc_id=vc1)
+        self.vm_facts["vm-3009"] = {"summary|runtime|powerState": "Powered On"}
         # A VM deleted in vCenter stays in Operations for a while: one status
         # entry, its VMWARE adapter reading NOT_EXISTING, and the properties
         # query answers no row for it. Beside it, a live VM whose VMWARE entry
