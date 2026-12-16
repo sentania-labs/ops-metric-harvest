@@ -135,16 +135,16 @@ def build_plan(objects: List[Dict[str, Any]], fields: Dict[str, List[str]], now_
         # their own, one GET per object, after that kind's ordinary units.
         ordinary = [key for key in keys if WILDCARD_MARK not in key]
         wild = [key for key in keys if WILDCARD_MARK in key]
-        for number, index in enumerate(range(0, len(ids), PROP_CAP), start=1):
-            if ordinary:
+        if ordinary:
+            for number, index in enumerate(range(0, len(ids), PROP_CAP), start=1):
                 prop_units.append({
                     "id": f"props-{kind}-{number:03d}",
                     "kind": kind,
                     "keys": list(ordinary),
                     "objects": ids[index:index + PROP_CAP],
                 })
-        for number, index in enumerate(range(0, len(ids), PROP_CAP), start=1):
-            if wild:
+        if wild:
+            for number, index in enumerate(range(0, len(ids), PROP_CAP), start=1):
                 prop_units.append({
                     "id": f"propsw-{kind}-{number:03d}",
                     "kind": kind,
