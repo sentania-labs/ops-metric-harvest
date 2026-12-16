@@ -14,7 +14,7 @@ import os
 import pytest
 
 from ops_metric_harvest.engine import Inventory
-from ops_metric_harvest.oie_batch import DAY_MS, build_plan, fetch_metric_unit
+from ops_metric_harvest.oie_batch import DAY_MS, build_plan, fetch_metric_unit, load_metric_fields
 from ops_metric_harvest.oie_fixtures import EPOCH_MS
 from ops_metric_harvest.session import Session
 from tests.fixtures.oie_http import serve_fixture
@@ -166,6 +166,40 @@ def test_a_bad_answer_raises_and_leaves_no_files(tmp_path, shape):
             fetch_metric_unit(session.client, unit, str(tmp_path))
         assert os.listdir(tmp_path) == []
         session.logout()
+
+
+def test_load_metric_fields_reads_kind_rows_exactly(tmp_path):
+    path = tmp_path / 'metrics.csv'
+    path.write_text(
+        'ResourceKind,statKeys\n'
+        'VirtualMachine,cpu|demandmhz,virtualDisk:Aggregate of all instances|commandsAveraged_average\n'
+        '\n'
+        'HostSystem,sys|shortVersion,,mem|usage_average\n'
+        # A kind with no keys on its line is skipped; a repeated key is kept once.
+        'Datastore\n'
+        'VirtualMachine,cpu|demandmhz,disk|requests\n',
+        encoding='utf-8')
+    assert load_metric_fields(str(path)) == {
+        'VirtualMachine': ['cpu|demandmhz',
+                           'virtualDisk:Aggregate of all instances|commandsAveraged_average',
+                           'disk|requests'],
+        'HostSystem': ['sys|shortVersion', 'mem|usage_average']}
+
+
+@pytest.mark.parametrize("text", [
+    # No header at all.
+    'VirtualMachine,cpu|demandmhz\n',
+    # A header, but no kind on any line carries a key.
+    'ResourceKind,statKeys\n'
+    'Datastore\n'
+    '\n',
+])
+def test_a_bad_metrics_file_is_a_one_line_error(tmp_path, text):
+    path = tmp_path / 'metrics.csv'
+    path.write_text(text, encoding='utf-8')
+    with pytest.raises(ValueError) as caught:
+        load_metric_fields(str(path))
+    assert '\n' not in str(caught.value)
 
 
 def test_an_http_error_raises_and_leaves_no_files(tmp_path):

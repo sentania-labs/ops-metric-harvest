@@ -7,6 +7,7 @@ is a separate thing and stays out of this module.
 
 from __future__ import annotations
 
+import csv
 import json
 import os
 from datetime import datetime, timezone
@@ -23,6 +24,34 @@ ID_CAP = 1000
 SAMPLES_PER_DAY = 288
 #: The one cadence the batch fetches: five-minute AVG.
 INTERVAL_SECONDS = 300
+
+
+def load_metric_fields(path: str) -> Dict[str, List[str]]:
+    """``{kind: [stat keys]}`` from a CSV headed ``ResourceKind,statKeys``.
+
+    The first cell of a line is the kind; every cell after it is one stat key,
+    kept exactly - keys hold ``|``, ``:`` and spaces. Blank lines and blank
+    cells are skipped and a repeated key for a kind is kept once, in order. A
+    missing header, or a file where no kind carries keys, is a one-line error.
+    """
+    with open(path, newline='', encoding='utf-8-sig') as handle:
+        rows = list(csv.reader(handle))
+    if not rows or [cell.strip() for cell in rows[0]] != ['ResourceKind', 'statKeys']:
+        raise ValueError('The metrics file must start with the header ResourceKind,statKeys')
+    fields: Dict[str, List[str]] = {}
+    for row in rows[1:]:
+        cells = [cell.strip() for cell in row]
+        cells = [cell for cell in cells if cell]
+        if not cells:
+            continue
+        keys = fields.setdefault(cells[0], [])
+        for key in cells[1:]:
+            if key not in keys:
+                keys.append(key)
+    fields = {kind: keys for kind, keys in fields.items() if keys}
+    if not fields:
+        raise ValueError('The metrics file names no kind with stat keys')
+    return fields
 
 
 def build_plan(objects: List[Dict[str, Any]], fields: Dict[str, List[str]], now_ms: int,
