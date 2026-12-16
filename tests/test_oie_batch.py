@@ -560,3 +560,29 @@ def test_reflected_credentials_are_redacted_before_any_file_is_written(clustered
             text = open(os.path.join(root, name), encoding='utf-8', errors='replace').read()
             assert PASSWORD not in text, name
             assert FIXTURE_TOKEN not in text, name
+
+
+@pytest.mark.parametrize("days", ["0", "-1", "367"])
+def test_days_outside_1_to_366_is_a_one_line_error_before_sign_in(days, clustered, tmp_path,
+                                                                  capsys, monkeypatch):
+    """Finding 8: --days must be 1 to 366; anything else is a one-line error
+    before sign-in, and no output folder is created."""
+    from ops_metric_harvest import cli
+    url, fixture, calls, control = clustered
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    # Should the check ever be missing, a 403 on every stats query keeps the
+    # wrongly-started run's units failing fast instead of fetching a year.
+    control['failure'] = (lambda method, path, body: path == '/resources/stats/query',
+                          403, 'Forbidden')
+    mark = len(calls)
+    out = tmp_path / f'harvest-{days}'
+    code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
+                     'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
+                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     '--days', days])
+    captured = capsys.readouterr()
+    control['failure'] = None
+    assert code == 1
+    assert captured.err.strip() and '\n' not in captured.err.strip()
+    assert len(calls) == mark  # refused before sign-in
+    assert not out.exists()

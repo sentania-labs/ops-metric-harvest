@@ -214,6 +214,11 @@ def _run(args):
     from ops_metric_harvest.oie_scope import failure_line
 
     out, stem = args.out, args.name
+    # Finding 8: a day count outside 1..366 is a one-line error before
+    # anything happens - sign-in included.
+    if not 1 <= args.days <= 366:
+        print('--days must be between 1 and 366.', file=sys.stderr)
+        return 1
     # Step 3.1: the metrics file is read before signing in, and an existing
     # output - a previous ZIP of any status or a run folder - is refused.
     try:
