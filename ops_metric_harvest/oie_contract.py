@@ -89,6 +89,17 @@ OIE_CSV_COLUMNS: Dict[str, List[str]] = {
         "conflicts",
         "detail",
     ],
+    "vm-crosswalk.csv": [
+        "vcenter_name",
+        "cluster_name",
+        "host_name",
+        "vm_name",
+        "vm_resource_id",
+        "vm_object_id",
+        "power_state",
+        "is_template",
+        "datastores",
+    ],
 }
 
 #: Key columns per file, in order.
@@ -99,6 +110,7 @@ OIE_CSV_KEYS: Dict[str, List[str]] = {
     "relationships.csv": ["parent_id", "child_id"],
     "roots.csv": ["root_id", "object_id"],
     "coverage.csv": ["pass", "object_id", "field_type", "field_key"],
+    "vm-crosswalk.csv": ["vm_resource_id"],
 }
 
 #: Rollup values, as Operations reports them: metrics.csv column ``rollup`` and
@@ -136,6 +148,15 @@ OIE_SPREADSHEET_SAFE_COLUMNS: Dict[str, List[str]] = {
     "metrics.csv": ["instance", "unit"],
     "properties.csv": ["value", "source_type"],
     "coverage.csv": ["detail"],
+    "vm-crosswalk.csv": [
+        "vcenter_name",
+        "cluster_name",
+        "host_name",
+        "vm_name",
+        "vm_object_id",
+        "power_state",
+        "datastores",
+    ],
 }
 
 #: properties.csv ``value`` is not guarded when ``value_kind`` is one of these.

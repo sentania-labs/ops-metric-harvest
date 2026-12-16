@@ -8,12 +8,48 @@ import time
 
 from ops_metric_harvest.oie_fixtures import make_server, FixtureError
 
+#: Response keys the reference PowerShell script reads instead of the fake API's.
+PROPERTY_LATEST_PATH = '/resources/properties/latest/query'
+
+
+def _reference_shape(data, path, shapes):
+    """Recast fake-API responses into the reference script's shapes, in place."""
+    if path == PROPERTY_LATEST_PATH and 'properties' in shapes:
+        values = []
+        for row in data.get('values') or []:
+            contents = [{'statKey': prop['key'], 'values': prop.get('values', [])}
+                        for prop in row.get('property-list') or []]
+            values.append({'resourceId': row.get('objectId'),
+                           'property-contents': {'property-content': contents}})
+        return {'values': values}
+    if 'identifiers' in shapes:
+        return _recast_identifiers(data)
+    return data
+
+
+def _recast_identifiers(value):
+    """``{"name": n, "value": v}`` becomes ``{"identifierType": {"name": n}, "value": v}``."""
+    if isinstance(value, list):
+        return [_recast_identifiers(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    out = {}
+    for key, item in value.items():
+        if key == 'resourceIdentifiers' and isinstance(item, list):
+            out[key] = [
+                {'identifierType': {'name': entry['name']}, 'value': entry.get('value')}
+                if isinstance(entry, dict) and 'name' in entry else _recast_identifiers(entry)
+                for entry in item]
+        else:
+            out[key] = _recast_identifiers(item)
+    return out
+
 
 @contextmanager
 def serve_fixture(size='small', delay=0, ssl_context=None):
     fixture = make_server(size)
     calls = []
-    control = {'delay': delay, 'failure': None}
+    control = {'delay': delay, 'failure': None, 'shapes': set()}
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -31,14 +67,19 @@ def serve_fixture(size='small', delay=0, ssl_context=None):
             body = json.loads(self.rfile.read(int(self.headers.get('Content-Length', 0))) or '{}')
             # Record methods and paths only: never credentials or tokens.
             calls.append((self.command, path))
-            time.sleep(control['delay'])
+            delay = control['delay']
+            time.sleep(delay(self.command, path, body) if callable(delay) else delay)
             status, headers = 200, {}
             try:
-                if control['failure'] and path == control['failure'][0]:
-                    raise FixtureError(*control['failure'][1:])
+                failure = control['failure']
+                if failure and (failure[0](self.command, path, body) if callable(failure[0])
+                                else path == failure[0]):
+                    raise FixtureError(*failure[1:])
                 data = fixture.handle(self.command, path, query, body)
             except FixtureError as exc:
                 status, headers, data = exc.status, exc.headers, {'message': exc.reason}
+            if status == 200 and control['shapes']:
+                data = _reference_shape(data, path, control['shapes'])
             data = json.dumps(data).encode()
             self.send_response(status)
             self.send_header('Content-Type', 'application/json')

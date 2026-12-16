@@ -27,6 +27,7 @@ SECTION_FOR_FILE = {
     "relationships.csv": "relationships.csv",
     "roots.csv": "roots.csv",
     "coverage.csv": "coverage.csv",
+    "vm-crosswalk.csv": "vm-crosswalk.csv",
 }
 
 
@@ -284,7 +285,7 @@ def test_guide_lists_spreadsheet_safe_columns():
     section = guide[guide.index("## 1.") : guide.index("## 2.")]
     guarded = {}
     unguarded_kinds = []
-    for file_name, rest in re.findall(r"^  - `([a-z]+\.csv)`: (.+)$", section, re.M):
+    for file_name, rest in re.findall(r"^  - `([a-z-]+\.csv)`: (.+)$", section, re.M):
         for kind in re.findall(r"not when `value_kind` is `([^`]+)`", rest):
             unguarded_kinds.append(kind)
         guarded[file_name] = re.findall(r"`([^`]+)`", re.sub(r"\([^)]*\)", "", rest))

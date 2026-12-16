@@ -61,6 +61,9 @@ class ScopeResult:
     traversed_count: int = 0
     omitted_kinds: list[OmittedKind] = field(default_factory=list)
     cancelled: bool = False
+    #: Full resource payloads of the objects the walk discovered, by resource ID.
+    #: Roots are the caller's own; add their payloads when a caller needs them.
+    raw: dict[str, dict] = field(default_factory=dict)
 
     @property
     def complete(self):
@@ -109,6 +112,32 @@ def _resource(row):
             'adapterKind': key['adapterKindKey'], 'resourceKind': key['resourceKindKey']}
 
 
+def _pruned_descendants(root, rows, endpoints):
+    """Descendant IDs from deep-relation rows, never through an end-point object.
+
+    ``rows`` are the response rows of one deep relationship query; each names the
+    child and its immediate related resource. An end point is a member, but the
+    walk never follows what sits under it, so the comparison set must not either.
+    """
+    children: dict[str, set] = {}
+    kinds: dict[str, tuple] = {}
+    for row in rows:
+        obj = _resource(row['resource'])
+        kinds[obj['resourceId']] = (obj['adapterKind'], obj['resourceKind'])
+        for parent in row['relatedResources']:
+            children.setdefault(parent, set()).add(obj['resourceId'])
+    seen: set = set()
+    queue = deque([root])
+    while queue:
+        current = queue.popleft()
+        for child in children.get(current, ()):
+            if child not in seen:
+                seen.add(child)
+                if kinds.get(child) not in endpoints:
+                    queue.append(child)
+    return seen - {root}
+
+
 def _distances(root, graph, max_depth, allowed=None):
     if allowed is not None and root not in allowed:
         return {}
@@ -128,15 +157,20 @@ def _distances(root, graph, max_depth, allowed=None):
 def resolve_scope(client, roots, *, direction: str, max_depth: int,
                   export_kinds=None, left_out_objects=(), batch_size: int = 100,
                   page_size: int = 1000, should_stop: Optional[Callable[[], bool]] = None,
-                  on_level=None) -> ScopeResult:
+                  on_level=None, root_payloads=None, end_kinds=None) -> ScopeResult:
     """Resolve normalized client resources in ``roots`` up to zero to ten levels.
 
     ``export_kinds`` is None for all kinds, or an iterable of (adapter, kind)
     pairs. An empty iterable exports no kinds. ``left_out_objects`` also affects
     output only. Depth zero returns selected objects without relationship calls.
-    ``on_level(depth, discovered_count)`` supports a worker's progress signal.
-    Cancellation returns an explicitly incomplete result; session expiry propagates
-    to the session owner. Failed bulk batches are split to isolate each failed ID.
+    ``end_kinds`` is an iterable of (adapter, kind) pairs whose objects are end
+    points of the walk: discovered, but their relationships are never queried and
+    the cross-check counts descendants only up to them. ``on_level(depth,
+    discovered_count)`` supports a worker's progress signal. Cancellation returns
+    an explicitly incomplete result; session expiry propagates to the session
+    owner. Failed bulk batches are split to isolate each failed ID.
+    ``root_payloads`` maps root resource IDs to their full resource payloads, which
+    join the walk's own in ``ScopeResult.raw``.
     """
     if direction not in OIE_RECIPE_EXPAND_DIRECTIONS:
         raise ValueError('direction: expected down or up')
@@ -149,6 +183,7 @@ def resolve_scope(client, roots, *, direction: str, max_depth: int,
     if not root_objects:
         raise ValueError('roots: select at least one object')
     kinds = None if export_kinds is None else set(map(tuple, export_kinds))
+    endpoints = set(map(tuple, end_kinds or ()))
     omitted = set(left_out_objects)
 
     def included(obj):
@@ -157,6 +192,7 @@ def resolve_scope(client, roots, *, direction: str, max_depth: int,
 
     result = ScopeResult()
     objects = dict(root_objects)
+    raw = dict(root_payloads or ())
     graph, edges = {}, {}
     levels = dict.fromkeys(root_objects, 0)
     relation = 'CHILD' if direction == 'down' else 'PARENT'
@@ -203,10 +239,13 @@ def resolve_scope(client, roots, *, direction: str, max_depth: int,
                 for row in rows:
                     obj = _resource(row['resource'])
                     other = obj['resourceId']
+                    raw.setdefault(other, row['resource'])
                     if other not in objects:
                         objects[other] = obj
                         levels[other] = depth + 1
-                        nxt.append(other)
+                        # End points are discovered but never queried for children.
+                        if (obj['adapterKind'], obj['resourceKind']) not in endpoints:
+                            nxt.append(other)
                     for source in row['relatedResources']:
                         if source not in batch:
                             raise OpsClientError('Relationship response refers to an unrequested object')
@@ -220,8 +259,8 @@ def resolve_scope(client, roots, *, direction: str, max_depth: int,
             check_stop()
             walked = set(_distances(root, graph, max_depth)) - {root}
             try:
-                independent = {_resource(row['resource'])['resourceId']
-                               for row in read([root], deep_relation)} - {root} if max_depth else set()
+                deep_rows = read([root], deep_relation) if max_depth else []
+                independent = _pruned_descendants(root, deep_rows, endpoints)
                 result.cross_checks.append(CrossCheck(root, len(walked), len(independent),
                     frozenset(walked - independent), frozenset(independent - walked)))
             except SessionExpiredError:
@@ -232,6 +271,7 @@ def resolve_scope(client, roots, *, direction: str, max_depth: int,
     except _Cancelled:
         result.cancelled = True
     result.traversed_count = len(objects)
+    result.raw = raw
     result.objects = {key: obj for key, obj in objects.items() if included(obj)}
     tally = {}
     for key, obj in objects.items():
