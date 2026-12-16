@@ -2874,6 +2874,29 @@ def test_publishing_the_package_keeps_the_scope_files_in_the_run_folder(tmp_path
     assert provenance["zip_status"] == "COMPLETE"
 
 
+def test_a_dangling_symlink_named_like_the_zip_refuses_the_run(clustered, tmp_path,
+                                                               capsys, monkeypatch):
+    """Finding 6: a dangling symlink named STEM.zip still names the path the
+    package would publish over; the preflight uses lexists and refuses
+    before sign-in."""
+    from ops_metric_harvest import cli
+    url, fixture, calls, control = clustered
+    out = tmp_path / 'harvest'
+    out.mkdir()
+    (out / 'harvest.zip').symlink_to(tmp_path / 'nowhere')
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    mark = len(calls)
+    code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
+                     'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
+                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     '--days', '1', '--name', 'harvest'])
+    captured = capsys.readouterr()
+    assert code == 1
+    assert 'harvest.zip already exists' in captured.err
+    assert calls[mark:] == []  # refused before sign-in
+    assert (out / 'harvest.zip').is_symlink()
+
+
 def test_an_unfinished_package_folder_stops_the_run_before_sign_in(clustered, tmp_path,
                                                                    capsys, monkeypatch):
     """Rule 10: an existing OUT/STEM.zip, the PARTIAL or CANCELLED ZIP, or

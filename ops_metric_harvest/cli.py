@@ -265,7 +265,9 @@ def _run(args):
     from ops_metric_harvest.oie_export import INCOMPLETE_SUFFIX
     for name in (f'{stem}.zip', f'{stem}-PARTIAL.zip', f'{stem}-CANCELLED.zip',
                  stem + INCOMPLETE_SUFFIX):
-        if os.path.exists(os.path.join(out, name)):
+        # lexists, not exists: a dangling symlink named STEM.zip still names
+        # a path the package would publish over, so it refuses the run.
+        if os.path.lexists(os.path.join(out, name)):
             print(f'{out}/{name} already exists; the run would overwrite it.', file=sys.stderr)
             return 1
     run_path = os.path.join(out, f'{stem}.run')
