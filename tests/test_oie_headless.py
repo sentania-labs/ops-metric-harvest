@@ -683,3 +683,58 @@ def test_every_id_in_the_three_files_resolves(estate, tmp_path, capsys, monkeypa
     # The object list is real: it names the walked objects, not just the files'.
     assert len(record['objects']) >= len(known)
     assert all(isinstance(item, str) and item for item in record['objects'])
+
+
+def test_readme_documents_only_the_headless_commands_and_runs_when_pasted(estate, tmp_path,
+                                                                          capsys, monkeypatch):
+    """Rule 11: the README documents ``clusters`` and ``scope`` only - no run, no
+    recipe, no window export command - and every documented command works when
+    copied literally, retargeted at the fake estate."""
+    import builtins
+    import re
+    import shlex
+    from pathlib import Path
+    url, _, _, _ = estate
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    monkeypatch.setattr(cli, 'getpass', lambda prompt: PASSWORD)
+    monkeypatch.setattr(builtins, 'input', lambda prompt='': USER)
+    readme = Path(__file__).resolve().parents[1] / 'README.md'
+    text = readme.read_text(encoding='utf-8')
+    # The headless surface is exactly the two commands this part adds.
+    assert 'ops-metric-harvest clusters' in text
+    assert 'ops-metric-harvest scope' in text
+    assert 'ops-metric-harvest run' not in text
+    assert '--recipe' not in text and '--days' not in text
+    lines = []
+    for block in re.findall(r'```sh\n(.*?)```', text, re.S):
+        for line in block.replace('\\\n', ' ').splitlines():
+            line = line.strip()
+            if line.startswith('ops-metric-harvest'):
+                lines.append(line)
+    assert lines, 'the README documents no commands'
+    root = readme.parent
+    retarget = {'ops.example.test': url,
+                'examples/sample-recipe.json': str(root / 'examples' / 'sample-recipe.json'),
+                'clusters.csv': str(tmp_path / 'clusters.csv'),
+                './scope-out': str(tmp_path / 'scope-out'),
+                'vc-1/cluster-1': 'vc-harbor-01/Quay-A',
+                'vc-2/cluster-2': 'vc-harbor-02/Quay-A'}
+    ran = 0
+    for line in lines:
+        argv = shlex.split(line)[1:]
+        if argv and argv[0] == 'gui':
+            continue  # opening the window is the window tests' job
+        argv = [retarget.get(arg, arg) for arg in argv]
+        try:
+            code = cli.main(argv)
+        except SystemExit as exc:
+            pytest.fail(f'the documented command does not parse as written: {line} '
+                        f'(argparse exited {exc.code})')
+        captured = capsys.readouterr()
+        assert code == 0, f'{line} exited {code}: {captured.out + captured.err}'
+        assert 'Traceback' not in captured.out + captured.err
+        ran += 1
+    assert ran >= 3, 'the listing, scope and recipe examples must all execute'
+    assert len(read_csv(str(tmp_path / 'clusters.csv'))) == 3
+    assert (tmp_path / 'scope-out' / 'vm-crosswalk.csv').exists()
+    assert (tmp_path / 'scope-out' / 'provenance.json').exists()
