@@ -1720,6 +1720,65 @@ def test_an_expiry_during_discovery_replays_that_object_and_the_run_finishes(
         assert json.load(handle)['sign_ins'] == 2
 
 
+def test_an_expiry_midway_through_the_metrics_phase_recovers_and_completes(
+        clustered, tmp_path, capsys, monkeypatch):
+    """Rule 11a: the token dies on a unit's first request mid-metrics; the
+    run signs in once, replays that unit, and finishes COMPLETE with every
+    unit present."""
+    import zipfile
+    from ops_metric_harvest import cli
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    queries = []
+
+    def expire_on_the_second_query(method, path, body):
+        if path == '/resources/stats/query':
+            queries.append(body)
+            if len(queries) == 2:
+                control['expire_after'] = 0
+        return 0
+
+    control['delay'] = expire_on_the_second_query
+    out = tmp_path / 'harvest'
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    mark = len(calls)
+    try:
+        code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
+                         'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
+                         _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                         '--days', '2', '--name', 'harvest'])
+    finally:
+        control['delay'] = 0
+        control['expire_after'] = None
+        control['expire_served'] = 0
+        control['expire_done'] = False
+    captured = capsys.readouterr()
+    assert code == 0, captured.out + captured.err
+    lines = [line for line in captured.out.splitlines() if line.strip()]
+    assert lines.count('Session expired; signed in again.') == 1
+    assert lines[-1] == f'packaged: {out / "harvest.zip"} (COMPLETE)'
+    # Every unit holds its pair exactly once; the expired unit asked twice.
+    run_dir = out / 'harvest.run'
+    with open(run_dir / 'plan.json', encoding='utf-8') as handle:
+        plan = json.load(handle)
+    assert sorted(os.listdir(run_dir / 'units')) == sorted(
+        name for unit in plan['units']
+        for name in (unit["id"] + ".csv", unit["id"] + ".json"))
+    stats = [call for call in calls[mark:] if call[1] == '/resources/stats/query']
+    assert len(stats) == len(plan['units']) + 1  # the replay of the expired unit
+    # No coverage row says the session expired; the tally is all done.
+    with open(run_dir / 'coverage.csv', newline='', encoding='utf-8') as handle:
+        coverage = list(csv.DictReader(handle))
+    assert coverage and not any(row['detail'] == 'session expired' for row in coverage)
+    # One sign-in healed the expiry, and both records say so.
+    assert sum(1 for _method, path in calls[mark:]
+               if path == '/auth/token/acquire') == 2
+    with zipfile.ZipFile(out / 'harvest.zip') as archive:
+        assert json.loads(archive.read('manifest.json'))['sign_ins'] == 2
+    with open(out / 'harvest.provenance.json', encoding='utf-8') as handle:
+        assert json.load(handle)['sign_ins'] == 2
+
+
 # ---------------------------------------------------------------------------
 # Batch part 4: latest properties.
 # ---------------------------------------------------------------------------
