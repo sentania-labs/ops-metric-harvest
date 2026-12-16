@@ -2058,14 +2058,27 @@ def test_build_plan_cuts_wildcard_units_into_chunks_of_at_most_100():
 
 
 def test_a_plan_without_wildcard_keys_is_untouched():
-    """Rule 1.2: no wildcard key anywhere plans exactly what it plans today."""
+    """Finding 7 (Rule 1.2): no wildcard key anywhere plans exactly what it
+    plans today - the WHOLE serialized plan, every top-level field, compared
+    against a frozen literal, so even an extra field fails the test."""
+    import json
     plain = build_plan(_objects("a", "b"), {"VirtualMachine": ["cpu|usage_average"]},
                        EPOCH_MS, days=1,
                        property_fields={"VirtualMachine": ["summary|hostname"]})
-    assert plain["prop_units"] == [
-        {"id": "props-VirtualMachine-001", "kind": "VirtualMachine",
-         "keys": ["summary|hostname"], "objects": ["a", "b"]}]
-    assert all("wildcard" not in unit for unit in plain["prop_units"])
+    expected = {
+        "begin": 1764374400000,
+        "end": 1764460800000,
+        "days": 1,
+        "sample_budget": 200000,
+        "kinds": {"VirtualMachine": {"keys": ["cpu|usage_average"], "chunks": [["a", "b"]]}},
+        "units": [{"id": "metrics-2025-11-29-VirtualMachine-001",
+                   "begin": 1764374400000, "end": 1764460800000,
+                   "kind": "VirtualMachine", "keys": ["cpu|usage_average"],
+                   "objects": ["a", "b"]}],
+        "prop_units": [{"id": "props-VirtualMachine-001", "kind": "VirtualMachine",
+                        "keys": ["summary|hostname"], "objects": ["a", "b"]}],
+    }
+    assert json.dumps(plain, sort_keys=True) == json.dumps(expected, sort_keys=True)
 
 
 def _wildcard_client(answers):
