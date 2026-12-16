@@ -509,6 +509,7 @@ def walk_scope(client: OpsClient, clusters: List[ClusterRow],
     crosswalk: List[dict] = []
     seen_vms: set = set()
     inferred_hosts: List[dict] = []
+    seen_inferences: set = set()
     for cluster in ordered:
         scope = scopes[cluster.resource_id]
         try:
@@ -520,7 +521,13 @@ def walk_scope(client: OpsClient, clusters: List[ClusterRow],
             scope.failures.append(RelationshipFailure(cluster.resource_id,
                                                       "TEMPLATE_PROPERTIES", failure_line(exc)))
             templates = {}
-        inferred_hosts.extend(merge_templates(scope, cluster, templates))
+        # A template two clusters both infer is recorded once, not per scope.
+        for entry in merge_templates(scope, cluster, templates):
+            key = (entry['resource_id'], entry['host'])
+            if key in seen_inferences:
+                continue
+            seen_inferences.add(key)
+            inferred_hosts.append(entry)
         walk_template_datastores(client, cluster, scope, templates)
         # One row per virtual machine: an object belongs to the first cluster
         # in canonical order that holds it, never to two.

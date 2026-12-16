@@ -247,7 +247,9 @@ def test_templates_enter_only_through_the_parent_host_property(client):
     # The template whose property names an estate host of this cluster's vCenter
     # is found; the one naming an outside host is not. tpl-harbor-34 belongs to
     # Quay-A through an observed relationship now, so the search never sees it.
-    assert parents == {'tpl-harbor-31': 'esx-harbor-12'}
+    # tpl-harbor-35 names the shared esx-harbor-15 and is found here too.
+    assert parents == {'tpl-harbor-31': 'esx-harbor-12',
+                       'tpl-harbor-35': 'esx-harbor-15'}
     merge_templates(scope, cluster, found)
     names = {obj['name'] for obj in scope.objects.values()}
     assert 'tpl-harbor-31' in names and 'tpl-harbor-32' not in names
@@ -313,7 +315,7 @@ def test_crosswalk_rows_cover_power_state_templates_and_datastores(client, tmp_p
     prepared = walk_scope(client, resolved, payloads, str(out))
     rows = read_csv(str(out / 'vm-crosswalk.csv'))
     by_vm = {row['vm_name']: row for row in rows}
-    assert len(rows) == 8
+    assert len(rows) == 9  # eight VMs plus tpl-harbor-35, inferred under Quay-A
     # A powered-off VM is in the crosswalk with its state.
     assert by_vm['web-32']['power_state'] == 'POWERED_OFF'
     assert by_vm['web-31']['power_state'] == 'POWERED_ON'
@@ -331,7 +333,7 @@ def test_crosswalk_rows_cover_power_state_templates_and_datastores(client, tmp_p
     for name in ('relationships.csv', 'roots.csv', 'vm-crosswalk.csv'):
         validate_csv_file(str(out / name))
     assert prepared['scope_status'] == 'COMPLETE'
-    assert prepared['crosswalk_rows'] == 8
+    assert prepared['crosswalk_rows'] == 9
 
 
 def test_crosswalk_rows_accept_a_prebuilt_scope(client):
@@ -408,12 +410,14 @@ def test_fallback_templates_keep_their_datastores_but_no_observed_host_edge(clie
     assert all(r['child_id'] != tpl['vm_resource_id'] for r in rel)
     assert [r for r in rel if r['parent_id'] == tpl['vm_resource_id']]
     # The inference is recorded as inferred, in the provenance record: the
-    # template naming esx-harbor-12 in another case is inferred here.
-    # tpl-harbor-34 is observed through its own relationship, never inferred.
+    # template naming esx-harbor-12 in another case and the one naming the
+    # shared esx-harbor-15 are inferred here. tpl-harbor-34 is observed
+    # through its own relationship, never inferred.
     record = json.loads((out / 'provenance.json').read_text(encoding='utf-8'))
     by_name = {row['vm_name']: row for row in rows}
     assert {(entry['resource_id'], entry['host']) for entry in record['inferred_hosts']} == {
-        (by_name['tpl-harbor-31']['vm_resource_id'], 'esx-harbor-12')}
+        (by_name['tpl-harbor-31']['vm_resource_id'], 'esx-harbor-12'),
+        (by_name['tpl-harbor-35']['vm_resource_id'], 'esx-harbor-15')}
     # The template still roots under its cluster.
     roots = read_csv(str(out / 'roots.csv'))
     assert any(r['object_id'] == tpl['vm_resource_id'] for r in roots)
@@ -686,6 +690,26 @@ def test_a_cluster_failure_prints_one_stderr_line_and_a_stalled_error_body_is_a_
     lines = [line for line in text.splitlines() if line.strip()]
     assert len(lines) == 1, text
     assert 'Timeout' in lines[0], text
+
+
+def test_inferred_hosts_never_repeats_an_entry(estate, tmp_path, capsys, monkeypatch):
+    """Finding 11: a template inferred under two selected clusters - the host
+    both belong to is shared - appears once in the provenance record, not once
+    per scope."""
+    url, _, _, _ = estate
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    out = tmp_path / 'dedup'
+    code = cli.main(['scope', '--server', url, '--user', USER,
+                     '--password-env', 'OMH_TEST_PASSWORD', '--out', str(out),
+                     '--cluster', 'vc-harbor-01/Quay-A', '--cluster', 'vc-harbor-01/Quay-B'])
+    captured = capsys.readouterr()
+    assert code == 0, captured.out + captured.err
+    record = json.loads((out / 'provenance.json').read_text(encoding='utf-8'))
+    entries = [(entry['resource_id'], entry['host']) for entry in record['inferred_hosts']]
+    assert len(entries) == len(set(entries)), entries
+    # The shared-host template is inferred - under both clusters - once here.
+    by_name = {row['vm_name']: row for row in read_csv(str(out / 'vm-crosswalk.csv'))}
+    assert by_name['tpl-harbor-35']['vm_resource_id'] in {rid for rid, _ in entries}
 
 
 def test_a_failed_rerun_never_leaves_a_complete_provenance(estate, tmp_path, capsys,

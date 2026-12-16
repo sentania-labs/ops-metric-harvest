@@ -1053,6 +1053,16 @@ class _ClusteredWorld:
             "summary|config|isTemplate": "true",
             "summary|parentHost": "esx-harbor-12",
         }
+        # A template naming the host BOTH Quay-A and Quay-B hold: each scope
+        # infers it on its own, so the provenance record must deduplicate the
+        # inference instead of repeating it per scope.
+        self._add("VirtualMachine", "tpl-harbor-35", "vm-3104", "VMWARE", instance="ai-0001",
+                  mo_id="vm-535", vc_id=vc1)
+        self.vm_facts["vm-3104"] = {
+            "summary|runtime|powerState": "POWERED_OFF",
+            "summary|config|isTemplate": "true",
+            "summary|parentHost": "esx-harbor-15",
+        }
         # A template found by its parent-host property still relates to a
         # datastore, exactly as the live API does: the run that discovers it by
         # property must fetch its datastore links itself. The middle template
