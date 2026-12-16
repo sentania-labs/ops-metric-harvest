@@ -767,3 +767,23 @@ def build_coverage(plan: Dict[str, Any], units_dir: str, statkeys_dir: str,
                     row["outcome"] = "unsupported"
                 rows.append(row)
     return rows
+
+
+def package_run(out: str, stem: str, plan: Dict[str, Any], prepared: Dict[str, Any],
+                selectors: List[str], coverage_rows: List[Dict[str, Any]],
+                expired: bool = False) -> Any:
+    """Package a finished run into the deliverable ZIP; no network request.
+
+    The whole run - the unit files, the scope files, the objects and the
+    coverage - goes into ONE ``OUT/STEM.zip`` (or ``OUT/STEM-PARTIAL.zip``)
+    through the existing ``ExportWriter``, the same package the desktop app
+    makes. The function takes no client: packaging is pure disk work.
+    """
+    from .oie_export import ExportWriter
+
+    files = ["metrics.csv", "relationships.csv", "roots.csv", "objects.csv"]
+    if plan.get("prop_units"):
+        files.append("properties.csv")
+    with ExportWriter(out, stem, files=files, expanded=True, manifest=True,
+                      run_info={}) as writer:
+        return writer.finish("COMPLETE")

@@ -2493,3 +2493,51 @@ def test_an_existing_run_folder_is_refused_even_beside_a_failed_record(clustered
     assert 'harvest.run already exists' in captured.err
     assert (leftover / 'stale.json').read_text(encoding='utf-8') == '{}'
     assert len(calls) == mark  # refused before any request went out
+
+
+# ---------------------------------------------------------------------------
+# Packaging the finished run into the deliverable ZIP.
+# ---------------------------------------------------------------------------
+
+
+def _run_layout(tmp_path, *, rel_rows=(), root_rows=(), unit_files=(), provenance=True):
+    """A finished run on disk: OUT with the scope files and STEM.run with units."""
+    out = tmp_path / "out"
+    out.mkdir()
+    with open(out / "relationships.csv", "w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["parent_id", "child_id", "observed_at"])
+        writer.writerows(rel_rows)
+    with open(out / "roots.csv", "w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["root_id", "object_id", "depth", "via_unexported"])
+        writer.writerows(root_rows)
+    if provenance:
+        with open(out / "provenance.json", "w", encoding="utf-8") as handle:
+            json.dump({"scope_status": "COMPLETE"}, handle)
+    run_dir = out / "harvest.run"
+    (run_dir / "units").mkdir(parents=True)
+    for unit_id, rows, sidecar in unit_files:
+        with open(run_dir / "units" / (unit_id + ".csv"), "w", encoding="utf-8") as handle:
+            handle.write(rows)
+        with open(run_dir / "units" / (unit_id + ".json"), "w", encoding="utf-8") as handle:
+            json.dump(sidecar, handle)
+    return out, run_dir
+
+
+def test_package_run_makes_the_zip_and_needs_no_client(tmp_path):
+    """Rule 1: package_run makes the deliverable ZIP through the existing
+    ExportWriter and takes no client - it cannot make a network request.
+    run calls it after the coverage is written."""
+    from ops_metric_harvest.oie_batch import package_run
+    out, _run_dir = _run_layout(tmp_path)
+    plan = {"units": [], "prop_units": [], "days": 1}
+    prepared = {"scope_status": "COMPLETE", "scope_details": [], "failed_clusters": [],
+                "object_details": [], "omitted_kinds": []}
+    result = package_run(str(out), "harvest", plan, prepared, [], [])
+    assert result.status == "COMPLETE" and result.packaged
+    assert result.path == os.path.join(str(out), "harvest.zip")
+    assert os.path.exists(result.path)
+    # The run folder and the scope files are untouched by packaging itself.
+    assert (out / "harvest.run").is_dir()
+    assert (out / "relationships.csv").exists()
