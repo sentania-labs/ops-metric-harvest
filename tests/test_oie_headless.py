@@ -654,3 +654,32 @@ def test_cli_turns_http_errors_and_timeouts_into_one_line_errors(estate, tmp_pat
     lines = [line for line in text.splitlines() if line.strip()]
     assert len(lines) == 1, text
     assert 'Network error' in lines[0], text
+
+
+def test_every_id_in_the_three_files_resolves(estate, tmp_path, capsys, monkeypatch):
+    """Rule 10: no ID floats free. Every ID the three files name is the
+    crosswalk's own VM, a row of roots.csv, or an endpoint provenance.json's
+    object list names - there is no objects.csv in this part to lean on."""
+    url, _, _, _ = estate
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    out = tmp_path / 'resolve'
+    code = cli.main(['scope', '--server', url, '--user', USER,
+                     '--password-env', 'OMH_TEST_PASSWORD', '--out', str(out),
+                     '--cluster', 'vc-harbor-01/Quay-A', '--cluster', 'vc-harbor-01/Quay-B',
+                     '--cluster', 'vc-harbor-02/Quay-A'])
+    captured = capsys.readouterr()
+    assert code == 0, captured.out + captured.err
+    rel = read_csv(str(out / 'relationships.csv'))
+    roots = read_csv(str(out / 'roots.csv'))
+    rows = read_csv(str(out / 'vm-crosswalk.csv'))
+    record = json.loads((out / 'provenance.json').read_text(encoding='utf-8'))
+    # What the files can resolve an ID against.
+    known = ({row['vm_resource_id'] for row in rows}
+             | {row['object_id'] for row in roots} | set(record['objects']))
+    named = ({row['parent_id'] for row in rel} | {row['child_id'] for row in rel}
+             | {row['root_id'] for row in roots} | {row['object_id'] for row in roots}
+             | {row['vm_resource_id'] for row in rows})
+    assert named - known == set()
+    # The object list is real: it names the walked objects, not just the files'.
+    assert len(record['objects']) >= len(known)
+    assert all(isinstance(item, str) and item for item in record['objects'])
