@@ -475,28 +475,38 @@ def validate_csv_file(path: str, file_name: Optional[str] = None) -> int:
         head = raw.read(3)
     if head == b"\xef\xbb\xbf":
         raise ValueError(f"{name}: starts with a byte-order mark")
+    # A long property value writes fine but the csv module's default field
+    # limit (128KiB) refuses to read it back. Raise the limit for this read
+    # only - 4,000,000 characters at the widest four UTF-8 bytes each - and
+    # restore the process default afterwards.
+    limit = csv.field_size_limit()
+    if limit < 16_000_000:
+        csv.field_size_limit(16_000_000)
     rows = 0
-    with open(path, "r", encoding="utf-8", newline="") as handle:
-        reader = csv.reader(handle, strict=True)
-        header = next(reader, None)
-        if header != columns:
-            raise ValueError(f"{name}: header is {header}, expected {columns}")
-        for cells in reader:
-            line = reader.line_num
-            if len(cells) != len(columns):
-                raise ValueError(f"{name} line {line}: {len(cells)} cells, expected {len(columns)}")
-            by_column = dict(zip(columns, cells))
-            for column, (kind, required) in specs.items():
-                text = by_column[column]
-                if text == "" and required:
-                    raise ValueError(f"{name} line {line} {column}: required value missing")
-                problem = _check_cell(name, column, kind, text, by_column)
-                if problem:
-                    raise ValueError(f"{name} line {line} {column}: {problem}")
-            try:
-                _check_row(name, by_column)
-            except ValueError as error:
-                raise ValueError(f"line {line}: {error}") from None
-            rows += 1
+    try:
+        with open(path, "r", encoding="utf-8", newline="") as handle:
+            reader = csv.reader(handle, strict=True)
+            header = next(reader, None)
+            if header != columns:
+                raise ValueError(f"{name}: header is {header}, expected {columns}")
+            for cells in reader:
+                line = reader.line_num
+                if len(cells) != len(columns):
+                    raise ValueError(f"{name} line {line}: {len(cells)} cells, expected {len(columns)}")
+                by_column = dict(zip(columns, cells))
+                for column, (kind, required) in specs.items():
+                    text = by_column[column]
+                    if text == "" and required:
+                        raise ValueError(f"{name} line {line} {column}: required value missing")
+                    problem = _check_cell(name, column, kind, text, by_column)
+                    if problem:
+                        raise ValueError(f"{name} line {line} {column}: {problem}")
+                try:
+                    _check_row(name, by_column)
+                except ValueError as error:
+                    raise ValueError(f"line {line}: {error}") from None
+                rows += 1
+    finally:
+        csv.field_size_limit(limit)
     return rows
 

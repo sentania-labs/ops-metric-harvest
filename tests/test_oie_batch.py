@@ -1835,3 +1835,16 @@ def test_run_redacts_held_credentials_from_property_values(clustered, tmp_path, 
             written += open(out / 'harvest.run' / 'units' / name, encoding='utf-8').read()
     assert '[REDACTED]' in written
     assert PASSWORD not in written and FIXTURE_TOKEN not in written
+
+
+def test_validate_reads_an_oversized_property_field(tmp_path):
+    """Finding 2: a long property value writes fine but the validator's csv
+    field limit (128KiB by default) refuses to read it back. validate_csv_file
+    must read a field of at least 4,000,000 characters."""
+    from ops_metric_harvest.oie_csv import TableWriter, validate_csv_file
+    path = os.path.join(str(tmp_path), 'props-HostSystem-001.csv')
+    writer = TableWriter('properties.csv', path)
+    writer.write(**{"pass": 1, "object_id": VM_A, "property_key": "summary|hostname",
+                    "value": 'x' * 200_000, "source_type": "", "observed_at": EPOCH_MS})
+    writer.close()
+    assert validate_csv_file(path, file_name='properties.csv') == 1
