@@ -2137,7 +2137,7 @@ def test_a_wildcard_unit_fails_wholesale_and_leaves_nothing(tmp_path):
             self.calls += 1
             if self.calls == 2:
                 raise self.error
-            return {"resourceId": path, "property": []}
+            return {"resourceId": path.split("/")[2], "property": []}
 
     unit = {"id": "propsw-VirtualMachine-001", "kind": "VirtualMachine",
             "keys": ["virtualDisk:*|datastore"],
@@ -2330,3 +2330,30 @@ def test_one_answered_property_writes_at_most_one_row(tmp_path):
         {"object_id": VM_A, "key": "virtualDisk:*|datastore", "rows": 1},
         {"object_id": VM_A, "key": "VIRTUALDISK:*|DATASTORE", "rows": 1},
     ]
+
+
+def test_a_wildcard_answer_naming_another_object_fails_the_unit(tmp_path):
+    """Finding 3: a GET for object A whose answer carries object B's
+    resourceId fails the unit before anything is written - B's disks never
+    land under A."""
+    from ops_metric_harvest.oie_batch import fetch_property_unit
+    answers = {
+        f"/resources/{VM_A}/properties": {"resourceId": VM_B, "property": [
+            {"name": "virtualDisk:scsi0:0|datastore", "value": "ds-one"},
+        ]},
+        f"/resources/{VM_B}/properties": {"resourceId": VM_B, "property": []},
+    }
+    unit = {"id": "propsw-VirtualMachine-001", "kind": "VirtualMachine",
+            "keys": ["virtualDisk:*|datastore"], "objects": [VM_A, VM_B], "wildcard": True}
+    directory = tmp_path / "units"
+    directory.mkdir()
+    with pytest.raises(ValueError):
+        fetch_property_unit(_wildcard_client(answers), unit, str(directory), EPOCH_MS)
+    assert os.listdir(directory) == []
+    # An answer without a resourceId is accepted: the endpoint carries one,
+    # but its absence is not a mismatch.
+    client = _wildcard_client({f"/resources/{VM_A}/properties": {"property": [
+        {"name": "virtualDisk:scsi0:0|datastore", "value": "ds-one"}]}})
+    unit_one = dict(unit, objects=[VM_A])
+    sidecar = fetch_property_unit(client, unit_one, str(directory), EPOCH_MS)
+    assert sidecar["rows"] == 1

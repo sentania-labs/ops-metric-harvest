@@ -297,6 +297,11 @@ def _fetch_wildcard_unit(client: Any, unit: Dict[str, Any], directory: str,
             # Only {"property": [...]} is a per-object properties answer.
             if not isinstance(answer, dict) or not isinstance(answer.get("property"), list):
                 raise ValueError('The properties answer is not an object with a "property" list')
+            # An answer naming another object is another object's answer: the
+            # unit fails before a single row is written.
+            if "resourceId" in answer and answer["resourceId"] != object_id:
+                raise ValueError(
+                    f'The properties answer for {object_id} names {answer["resourceId"]!r}')
             matched = {key: 0 for key in unit["keys"]}
             for prop in answer["property"]:
                 name = prop.get("name")
