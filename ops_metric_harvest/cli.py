@@ -441,7 +441,8 @@ def _run(args):
             result = package_run(out, stem, plan, prepared, selectors, rows,
                                  expired=expired, secrets=secrets,
                                  run_started_at=run_started_at,
-                                 run_finished_at=run_finished_at)
+                                 run_finished_at=run_finished_at,
+                                 sign_ins=sign_ins[0])
         except Exception as exc:
             # Finding 8: a raise with an empty message still prints one line -
             # the exception's class name - never a traceback.

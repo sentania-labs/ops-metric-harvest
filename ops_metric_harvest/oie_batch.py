@@ -905,8 +905,10 @@ def _record_scope(writer: Any, prepared: Dict[str, Any]) -> None:
                  prepared.get("omitted_kinds") or [])
 
 
-def _record_zip_in_provenance(out: str, stem: str, result: Any) -> None:
-    """The run's provenance record gains the ZIP's file name and status.
+def _record_zip_in_provenance(out: str, stem: str, result: Any,
+                              sign_ins: Optional[int] = None) -> None:
+    """The run's provenance record gains the ZIP's file name and status, and
+    the number of sign-ins the run needed (the first one included).
     Nothing else in OUT is touched: the crosswalk, the run folder and its
     scope files stay for as long as the operator keeps them.
 
@@ -921,6 +923,8 @@ def _record_zip_in_provenance(out: str, stem: str, result: Any) -> None:
         provenance = json.load(handle)
     provenance["zip_file"] = os.path.basename(result.path)
     provenance["zip_status"] = result.status
+    if sign_ins is not None:
+        provenance["sign_ins"] = sign_ins
     fd, tmp_path = tempfile.mkstemp(dir=out, prefix="provenance.json.", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -939,7 +943,8 @@ def package_run(out: str, stem: str, plan: Dict[str, Any], prepared: Dict[str, A
                 selectors: List[str], coverage_rows: List[Dict[str, Any]],
                 expired: bool = False, secrets: Optional[List[str]] = None,
                 run_started_at: Optional[int] = None,
-                run_finished_at: Optional[int] = None) -> Any:
+                run_finished_at: Optional[int] = None,
+                sign_ins: Optional[int] = None) -> Any:
     """Package a finished run into the deliverable ZIP; no network request.
 
     The whole run - the unit files, the scope files, the objects and the
@@ -972,6 +977,9 @@ def package_run(out: str, stem: str, plan: Dict[str, Any], prepared: Dict[str, A
         run_info["run_started_at"] = format_timestamp(run_started_at)
     if run_finished_at is not None:
         run_info["run_finished_at"] = format_timestamp(run_finished_at)
+    # How many sign-ins the run needed; the first sign-in counts as one.
+    if sign_ins is not None:
+        run_info["sign_ins"] = sign_ins
     with ExportWriter(out, stem, files=files, expanded=True, manifest=True,
                       run_info=run_info) as writer:
         run_dir = os.path.join(out, stem + ".run")
@@ -989,5 +997,5 @@ def package_run(out: str, stem: str, plan: Dict[str, Any], prepared: Dict[str, A
         status = "PARTIAL" if gap or (prepared.get("scope_status") or "COMPLETE") != "COMPLETE" \
             else "COMPLETE"
         result = writer.finish(status, "the session expired" if expired else "")
-        _record_zip_in_provenance(out, stem, result)
+        _record_zip_in_provenance(out, stem, result, sign_ins)
         return result

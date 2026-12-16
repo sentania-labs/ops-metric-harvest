@@ -2756,6 +2756,34 @@ def test_the_manifest_carries_the_run_info(tmp_path):
     assert manifest["property_units"] == 2
 
 
+def test_the_package_records_how_many_sign_ins_the_run_needed(tmp_path):
+    """Rule 9: sign_ins rides in the manifest's run_info and into the run's
+    provenance record; a run that never re-signed in still records 1, and a
+    package without the count records no key at all."""
+    import zipfile
+    from ops_metric_harvest.oie_batch import package_run
+    out, _run_dir = _run_layout(tmp_path)
+    plan = {"units": [], "prop_units": [], "days": 1}
+    prepared = {"scope_status": "COMPLETE", "scope_details": [], "failed_clusters": [],
+                "object_details": [], "omitted_kinds": []}
+    result = package_run(str(out), "harvest", plan, prepared, [], [], sign_ins=2)
+    with zipfile.ZipFile(result.path) as archive:
+        assert json.loads(archive.read("manifest.json"))["sign_ins"] == 2
+    with open(out / "harvest.provenance.json", encoding="utf-8") as handle:
+        assert json.load(handle)["sign_ins"] == 2
+    # A run with no re-sign-in records the one sign-in it did make.
+    second = tmp_path / "second"
+    second.mkdir()
+    other, _other_dir = _run_layout(second, provenance=False)
+    (other / "harvest.provenance.json").write_text('{"scope_status": "COMPLETE"}',
+                                                   encoding="utf-8")
+    result = package_run(str(other), "harvest", plan, prepared, [], [], sign_ins=1)
+    with zipfile.ZipFile(result.path) as archive:
+        assert json.loads(archive.read("manifest.json"))["sign_ins"] == 1
+    with open(other / "harvest.provenance.json", encoding="utf-8") as handle:
+        assert json.load(handle)["sign_ins"] == 1
+
+
 def _metric_unit_row(object_id, key="cpu|usage_average", value=1.0):
     return {"pass": 1, "object_id": object_id, "stat_key": key, "base_key": key.split("|")[0],
             "timestamp": "2025-11-29T00:00:00.000Z", "value": value, "rollup": "AVG"}
