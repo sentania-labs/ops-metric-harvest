@@ -2092,23 +2092,33 @@ def _wildcard_client(answers):
     return Client()
 
 
-def test_a_wildcard_unit_asks_one_get_per_object_and_matches_the_instance(tmp_path):
+def test_a_wildcard_unit_asks_one_get_per_object_and_matches_the_instance(tmp_path, monkeypatch):
     """Rules 2, 3, 4 and 6: a wildcard unit makes exactly one GET per object,
     in order, and no POST. One row per matching answered property, the
     answered spelling, empty source timestamp, held secrets redacted, and the
-    sidecar counts the rows per (object, wildcard key)."""
+    sidecar counts the rows per (object, wildcard key). Finding 8: two
+    objects with matches, each row stamped at ITS object's own request time,
+    and an empty instance ("virtualDisk:|datastore") matches nothing."""
+    import time as time_module
     from ops_metric_harvest.oie_batch import fetch_property_unit
-    from ops_metric_harvest.oie_csv import validate_csv_file
+    from ops_metric_harvest.oie_csv import format_timestamp, validate_csv_file
     answers = {
         f"/resources/{VM_A}/properties": {"resourceId": VM_A, "property": [
             {"name": "virtualDisk:scsi0:0|datastore", "value": "ds-one invented-password"},
             {"name": "virtualDisk:scsi0:1|datastore", "value": "ds-two"},
             {"name": "virtualdisk:SCSI0:2|datastore", "value": "case-insensitive match"},
+            {"name": "virtualDisk:|datastore", "value": "empty instance, no match"},
             {"name": "virtualDisk:scsi0:0|capacity", "value": "matches no wildcard"},
             {"name": "summary|hostname", "value": "matches no wildcard either"},
         ]},
-        f"/resources/{VM_B}/properties": {"resourceId": VM_B, "property": []},
+        f"/resources/{VM_B}/properties": {"resourceId": VM_B, "property": [
+            {"name": "virtualDisk:ide:0:0|datastore", "value": "ds-three"},
+        ]},
     }
+    # A clock that advances one second per read: the GETs read it in order,
+    # so a fixed stamp for all requests cannot pass.
+    ticks = iter([1764508800.0, 1764508801.0])
+    monkeypatch.setattr(time_module, "time", lambda: next(ticks))
     client = _wildcard_client(answers)
     unit = {"id": "propsw-VirtualMachine-001", "kind": "VirtualMachine",
             "keys": ["virtualDisk:*|datastore"],
@@ -2124,14 +2134,17 @@ def test_a_wildcard_unit_asks_one_get_per_object_and_matches_the_instance(tmp_pa
         (VM_A, "virtualDisk:scsi0:0|datastore", "ds-one [REDACTED]", ""),
         (VM_A, "virtualDisk:scsi0:1|datastore", "ds-two", ""),
         (VM_A, "virtualdisk:SCSI0:2|datastore", "case-insensitive match", ""),
+        (VM_B, "virtualDisk:ide:0:0|datastore", "ds-three", ""),
     ]
-    assert all(row["observed_at"] for row in rows)  # a real observation time per object
+    # Each row carries its OWN object's request time, not a fixed stamp.
+    first, second = format_timestamp(1764508800000), format_timestamp(1764508801000)
+    assert [row["observed_at"] for row in rows] == [first, first, first, second]
     path = os.path.join(str(tmp_path), unit["id"] + ".csv")
-    assert validate_csv_file(path, file_name="properties.csv") == 3
-    assert sidecar["rows"] == 3
+    assert validate_csv_file(path, file_name="properties.csv") == 4
+    assert sidecar["rows"] == 4
     assert sidecar["pairs"] == [
         {"object_id": VM_A, "key": "virtualDisk:*|datastore", "rows": 3},
-        {"object_id": VM_B, "key": "virtualDisk:*|datastore", "rows": 0},
+        {"object_id": VM_B, "key": "virtualDisk:*|datastore", "rows": 1},
     ]
 
 
