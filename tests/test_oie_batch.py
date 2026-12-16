@@ -4907,3 +4907,34 @@ def test_a_missing_plan_is_diagnosed_before_the_input_files(clustered, tmp_path,
     lines = [line for line in (captured.out + captured.err).splitlines() if line.strip()]
     assert len(lines) == 1 and 'resume' in lines[0]
     assert calls[mark:] == []
+
+
+def test_the_same_server_spelling_always_matches(clustered, tmp_path, capsys, monkeypatch):
+    """Fix 3 (finding 10): the server is compared in its normalized form, so
+    the same command line always matches: a trailing slash on --server - or
+    the /suite-api/api suffix, or a bare host - no longer fails a resume's
+    own comparison, because the client normalizes all of them the same way."""
+    import time
+    from ops_metric_harvest import cli
+    from ops_metric_harvest.client import OpsClient
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    # The normalization itself: every spelling of the same server is one.
+    assert (OpsClient(url).server == OpsClient(url + '/').server
+            == OpsClient(url + '/suite-api/api').server)
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    monkeypatch.setattr(time, 'time', lambda: EPOCH_MS / 1000)
+    run_cmd = ['run', '--server', url + '/', '--user', USER, '--password-env',
+               'OMH_TEST_PASSWORD', '--out', str(tmp_path / 'harvest'), '--metrics',
+               _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+               '--days', '2', '--name', 'harvest']
+    real_request = _interrupt_after(monkeypatch, 1)
+    with pytest.raises(KeyboardInterrupt):
+        cli.main(run_cmd)
+    monkeypatch.setattr(OpsClient, '_request', real_request)
+    capsys.readouterr()
+    # The identical command line with --resume: no refusal, a finished run.
+    code = cli.main([*run_cmd, '--resume'])
+    captured = capsys.readouterr()
+    assert code == 0, captured.out + captured.err
+    assert (tmp_path / 'harvest' / 'harvest.zip').exists()

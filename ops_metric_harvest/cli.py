@@ -243,8 +243,12 @@ def _resume_problems(args, plan):
     line per mismatched argument, naming it. A field the plan does not record
     cannot be checked - an older plan - and is skipped."""
     problems = []
+    # Fix 3 (finding 10): the server is compared in its NORMALIZED form, the
+    # same one the client froze into the plan, so a trailing slash or the
+    # /suite-api/api suffix on the command line always matches.
+    from ops_metric_harvest.client import normalize_server
     server = plan.get('server')
-    if server is not None and server != args.server:
+    if server is not None and normalize_server(args.server) != server:
         problems.append('--server does not match the frozen plan; start a fresh run.')
     if 'days' in plan and plan['days'] != args.days:
         problems.append('--days does not match the frozen plan; start a fresh run.')

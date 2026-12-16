@@ -63,6 +63,19 @@ class SessionExpiredError(OpsAuthError):
         self.at = at if at is not None else time.time()
 
 
+def normalize_server(server: str) -> str:
+    """The canonical form of a --server argument: stripped, no trailing
+    slash, no /suite-api/api suffix, https:// scheme added when none is
+    given. The client and the resume's plan comparison share it, so the
+    same command line always matches."""
+    server_clean = server.strip().rstrip("/")
+    if server_clean.endswith("/suite-api/api"):
+        server_clean = server_clean[:-len("/suite-api/api")].rstrip("/")
+    if not server_clean.startswith(("http://", "https://")):
+        server_clean = "https://" + server_clean
+    return server_clean
+
+
 def _make_ssl_context(verify: bool, ca_bundle: Optional[str]) -> ssl.SSLContext:
     """Native trust store (truststore), plus an optional CA file."""
     if not verify:
@@ -92,11 +105,7 @@ class OpsClient:
         if not server:
             raise ValueError("Server FQDN or IP is required")
 
-        server_clean = server.strip().rstrip("/")
-        if server_clean.endswith("/suite-api/api"):
-            server_clean = server_clean[:-len("/suite-api/api")].rstrip("/")
-        if not server_clean.startswith(("http://", "https://")):
-            server_clean = "https://" + server_clean
+        server_clean = normalize_server(server)
         self.server = server_clean
         self.base_url = server_clean.rstrip("/") + "/suite-api/api"
         self.verify = verify
