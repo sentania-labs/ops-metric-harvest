@@ -486,6 +486,15 @@ def walk_scope(client: OpsClient, clusters: List[ClusterRow],
     # A canonical order: the files depend only on the selection set.
     ordered = sorted(clusters, key=lambda c: (c.vcenter_name.lower(), c.cluster_name.lower(),
                                               c.resource_id))
+    # Every host any selected scope observed for a VM, wherever it was seen:
+    # a row attributed to the first cluster still carries the observed host.
+    observed_hosts: Dict[str, set] = {}
+    for scope in scopes.values():
+        kinds = {resource_id: obj["resourceKind"] for resource_id, obj in scope.objects.items()}
+        for first, second in scope.relationships:
+            for vm, host in ((first, second), (second, first)):
+                if kinds.get(vm) == VM_KIND and kinds.get(host) == HOST_KIND:
+                    observed_hosts.setdefault(vm, set()).add(scope.objects[host]["name"])
     tables = ScopeTables(directory)
     crosswalk: List[dict] = []
     seen_vms: set = set()
@@ -515,6 +524,9 @@ def walk_scope(client: OpsClient, clusters: List[ClusterRow],
             if row["vm_resource_id"] in seen_vms:
                 continue
             seen_vms.add(row["vm_resource_id"])
+            hosts = observed_hosts.get(row["vm_resource_id"])
+            if hosts:
+                row["host_name"] = ";".join(sorted(hosts))
             crosswalk.append(row)
     for cluster in ordered:
         scopes[cluster.resource_id].write_csv(tables)

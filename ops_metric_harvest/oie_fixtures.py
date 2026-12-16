@@ -1041,10 +1041,12 @@ class _ClusteredWorld:
             }
         # An observed template: a real child of esx-harbor-13, so Quay-B's walk
         # finds it by relationship, while its parent-host property still names
-        # esx-harbor-12 under Quay-A. The observed host must win over the
-        # inferred one, whatever order the two clusters were selected in.
+        # esx-harbor-12 under Quay-A. It also hangs directly under Quay-A with
+        # no host: a row attributed to Quay-A must still carry the host Quay-B
+        # observed. The observed host wins over the inferred one, whatever
+        # order the two clusters were selected in.
         self._add("VirtualMachine", "tpl-harbor-34", "vm-3103", "VMWARE",
-                  parents=(hosts[2]["identifier"],), instance="ai-0001",
+                  parents=(hosts[2]["identifier"], ccr_a["identifier"]), instance="ai-0001",
                   mo_id="vm-534", vc_id=vc1)
         self.vm_facts["vm-3103"] = {
             "summary|runtime|powerState": "POWERED_OFF",

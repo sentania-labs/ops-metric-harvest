@@ -214,7 +214,7 @@ def test_expansion_reaches_hosts_datastores_and_the_vsan_object(client):
     scope = expand_cluster(client, cluster)
     kinds = Counter(obj['resourceKind'] for obj in scope.objects.values())
     assert kinds['HostSystem'] == 3
-    assert kinds['VirtualMachine'] == 4
+    assert kinds['VirtualMachine'] == 5  # web-31/32/33/36 plus tpl-harbor-34's direct edge
     assert kinds['Datastore'] >= 1
     # The vSAN cluster object hangs under the cluster under a second adapter kind.
     vsan = [obj for obj in scope.objects.values()
@@ -233,10 +233,10 @@ def test_templates_enter_only_through_the_parent_host_property(client):
     vm_rows = vm_payloads(client)
     found = find_templates(client, scope, cluster, vm_rows, adapters)
     parents = {entry['row']['resourceKey']['name']: entry['parent_host'] for entry in found.values()}
-    # The templates whose property names an estate host of this cluster's vCenter
-    # are found; the one naming an outside host is not. tpl-harbor-34 belongs to
-    # Quay-B by relationship, but a Quay-A-only search has no way to see that.
-    assert parents == {'tpl-harbor-31': 'esx-harbor-12', 'tpl-harbor-34': 'esx-harbor-12'}
+    # The template whose property names an estate host of this cluster's vCenter
+    # is found; the one naming an outside host is not. tpl-harbor-34 belongs to
+    # Quay-A through an observed relationship now, so the search never sees it.
+    assert parents == {'tpl-harbor-31': 'esx-harbor-12'}
     merge_templates(scope, cluster, found)
     names = {obj['name'] for obj in scope.objects.values()}
     assert 'tpl-harbor-31' in names and 'tpl-harbor-32' not in names
@@ -396,14 +396,13 @@ def test_fallback_templates_keep_their_datastores_but_no_observed_host_edge(clie
     rel = read_csv(str(out / 'relationships.csv'))
     assert all(r['child_id'] != tpl['vm_resource_id'] for r in rel)
     assert [r for r in rel if r['parent_id'] == tpl['vm_resource_id']]
-    # The inference is recorded as inferred, in the provenance record: both the
-    # template naming esx-harbor-12 in another case and the one Quay-B's walk
-    # cannot see are inferences here.
+    # The inference is recorded as inferred, in the provenance record: the
+    # template naming esx-harbor-12 in another case is inferred here.
+    # tpl-harbor-34 is observed through its own relationship, never inferred.
     record = json.loads((out / 'provenance.json').read_text(encoding='utf-8'))
     by_name = {row['vm_name']: row for row in rows}
     assert {(entry['resource_id'], entry['host']) for entry in record['inferred_hosts']} == {
-        (by_name['tpl-harbor-31']['vm_resource_id'], 'esx-harbor-12'),
-        (by_name['tpl-harbor-34']['vm_resource_id'], 'esx-harbor-12')}
+        (by_name['tpl-harbor-31']['vm_resource_id'], 'esx-harbor-12')}
     # The template still roots under its cluster.
     roots = read_csv(str(out / 'roots.csv'))
     assert any(r['object_id'] == tpl['vm_resource_id'] for r in roots)
@@ -650,6 +649,31 @@ def test_a_failed_rerun_never_leaves_a_complete_provenance(estate, tmp_path, cap
     record = json.loads((out / 'provenance.json').read_text(encoding='utf-8'))
     assert record['scope_status'] == 'FAILED'
     assert sorted(os.listdir(out)) == ['provenance.json']
+
+
+def test_an_observed_host_survives_when_another_scope_holds_the_vm(estate, tmp_path, capsys,
+                                                                   monkeypatch):
+    """Finding 7: tpl-harbor-34 has a direct Quay-A edge with no host and its
+    observed host edge under Quay-B. Selecting both: the one crosswalk row is
+    attributed to the first cluster in canonical order, and it carries the
+    host ANY selected scope observed."""
+    url, _, _, _ = estate
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    out = tmp_path / 'observed-host'
+    code = cli.main(['scope', '--server', url, '--user', USER,
+                     '--password-env', 'OMH_TEST_PASSWORD', '--out', str(out),
+                     '--cluster', 'vc-harbor-01/Quay-A', '--cluster', 'vc-harbor-01/Quay-B'])
+    captured = capsys.readouterr()
+    assert code == 0, captured.out + captured.err
+    rows = read_csv(str(out / 'vm-crosswalk.csv'))
+    shared = [row for row in rows if row['vm_name'] == 'tpl-harbor-34']
+    assert len(shared) == 1
+    row = shared[0]
+    assert row['cluster_name'] == 'Quay-A'  # the first cluster in canonical order
+    assert row['host_name'] == 'esx-harbor-13'  # the observed host, never empty
+    rel = read_csv(str(out / 'relationships.csv'))
+    host_ids = {r['parent_id'] for r in rel if r['child_id'] == row['vm_resource_id']}
+    assert host_ids  # the observed host edge is in the file too
 
 
 def test_a_401_during_a_cluster_query_is_handled_like_a_403(estate, tmp_path, capsys,
