@@ -75,8 +75,9 @@ LARGE_COUNTS: Dict[str, int] = {
 #: The pool holding a branch of volumes, and its first volume, whose child list repeats the pool.
 CYCLE_POOL = "sap-0001"
 CYCLE_VOLUME = "vol-0001"
-#: The sample 12 hours before ``EPOCH_MS``: the one ``vm-0011`` returns differently when a window begins on it.
-EDGE_SAMPLE = EPOCH_MS - 43200000
+#: The sample stamped 12 hours before ``EPOCH_MS`` (bucket end minus 1 ms, like every sample):
+#: the one ``vm-0011`` returns differently when a window begins on it.
+EDGE_SAMPLE = EPOCH_MS - 43200000 + INTERVAL_MS - 1
 
 #: Objects with a named quirk, listed by ``describe_fixture``.
 QUIRKS: Dict[str, str] = {
@@ -204,6 +205,15 @@ _STATKEYS: Dict[str, List[Dict[str, Any]]] = {
             "unit": "number/sec",
             "dataType": "numeric",
             "instanceType": "None",
+            "rollupType": "AVG",
+            "defaultMonitored": False,
+        },
+        {
+            "key": "virtualDisk:*|commandsAveraged_average",
+            "name": "Virtual Disk Commands Averaged",
+            "unit": "number/sec",
+            "dataType": "numeric",
+            "instanceType": "Other",
             "rollupType": "AVG",
             "defaultMonitored": False,
         },
@@ -449,6 +459,8 @@ _INSTANCES: Dict[str, Dict[str, List[str]]] = {
     },
     "mem:*|usage_average": {"VirtualMachine": ["nic0", "nic1", "nic2"]},
     "guestfilesystem:*|usage": {"VirtualMachine": ["/", "/var", "/tmp"]},
+    # The real server lists this aggregate under its full name, colon and spaces included.
+    "virtualDisk:*|commandsAveraged_average": {"VirtualMachine": ["Aggregate of all instances"]},
     # Invented kinds carry instance names of their own, so no code path relies on a vSphere shape.
     "pool:*|iops": {"VirtualMachine": ["0", "1"], "StoragePool": ["0", "1"], "ResPool": ["0", "1", "2"]},
     "volume:*|iops": {"StorageVolume": ["0", "1"]},
@@ -461,6 +473,7 @@ _INSTANCE_COUNTS = {
     "cpu:*|usage_average": [4, 4, 2, 8, 4, 4],
     "mem:*|usage_average": [3, 1, 3, 2, 3, 3],
     "guestfilesystem:*|usage": [3, 3, 1, 3, 2, 3],
+    "virtualDisk:*|commandsAveraged_average": [1, 1, 1, 1, 1, 1],
 }
 
 #: The keys with the awkward shapes, by object ID.
@@ -505,11 +518,16 @@ def _value_for(key: str, index: int) -> float:
 
 
 def _pairs(count: int, step_ms: int, key: str, begin: int, end: int) -> List[Tuple[int, float]]:
-    """The samples of one series that fall in ``[begin, end)``; only those are generated."""
+    """The samples of one series that fall in ``[begin, end)``; only those are generated.
+
+    Like the real server, every sample is stamped at its bucket end minus 1 ms
+    (``stamp % step_ms == step_ms - 1``, UTC-aligned), and a sample belongs to
+    the window by its stamp.
+    """
     start = _start_for(count, step_ms)
-    first = max(0, -((start - begin) // step_ms))
-    last = min(count, -((start - end) // step_ms))
-    return [(start + index * step_ms, _value_for(key, index)) for index in range(first, last)]
+    first = max(0, -((start - begin - 1) // step_ms) - 1)
+    last = min(count, -((start - end - 1) // step_ms) - 1)
+    return [(start + (index + 1) * step_ms - 1, _value_for(key, index)) for index in range(first, last)]
 
 
 def _modal(spacings: List[int]) -> int:
@@ -548,6 +566,8 @@ def _series(obj_id: str, key: str, begin: int, end: int):
         stamps, data, actual, gap = _summarize(hourly + five, INTERVAL_MS)
         # The modal spacing of the returned samples is what is reported: 5 minutes when both parts
         # are in the window, 1 hour when the window sits entirely before the boundary.
+        if actual >= 3600000:
+            return stamps, data, actual, gap, "HOURS", 3600
         return stamps, data, actual, gap, "MINUTES", 60
 
     if _HOLED.get(obj_id) and key in _HOLED[obj_id]:
@@ -555,7 +575,8 @@ def _series(obj_id: str, key: str, begin: int, end: int):
         pairs = [
             (stamp, value)
             for stamp, value in _pairs(SAMPLES_5M, INTERVAL_MS, key, begin, end)
-            if not hole_start < stamp < hole_start + HOLE_MS
+            # The hole is cut by bucket start, as the estate defines it; the stamps carry the offset.
+            if not hole_start < stamp - INTERVAL_MS + 1 < hole_start + HOLE_MS
         ]
         stamps, data, actual, gap = _summarize(pairs, INTERVAL_MS)
         return stamps, data, actual, gap, "MINUTES", 60
@@ -1317,6 +1338,7 @@ class FixtureServer:
             "GET /adapterkinds": self._adapter_kinds,
             "GET /adapters": self._adapters,
             "GET /resources": self._search,
+            "GET /resources/stats": self._stats_get,
             "POST /resources/query": self._search,
             "POST /resources/bulk/relationships": self._bulk_relationships,
             "POST /resources/stats/latest/query": self._stats_latest_many,
@@ -1433,7 +1455,8 @@ class FixtureServer:
         if tail == ["relationships"]:
             return self._relationships(identifier, query)
         if tail == ["statkeys"]:
-            return {key: [{"key": key}] for key in _stat_keys_for(self.world, obj)}
+            # The real answer: one wrapper key, entries carry the key alone, instanced keys in full.
+            return {"stat-key": [{"key": key} for key in _stat_keys_for(self.world, obj)]}
         if tail == ["properties"]:
             return self._properties_one(obj)
         if tail == ["stats", "latest"]:
@@ -1451,7 +1474,7 @@ class FixtureServer:
             found = _inventory_property(self.world, obj, key)
             if found is not None:
                 rows.append({"name": key, "value": "" if found[0] is None else found[0]})
-        return rows
+        return {"property": rows, "resourceId": obj["identifier"]}
 
     def _paged(self, rows: List[Any], query) -> Dict[str, Any]:
         page = int(query.get("page", 0) or 0)
@@ -1587,32 +1610,25 @@ class FixtureServer:
                     listed.append({"key": key, "values": [sample]})
                 values.append({"objectId": identifier, "property-list": listed})
                 continue
-            # The real answer: one plain string per sample, parallel timestamps.
-            # A value the estate holds as null or a number travels as its string.
-            values.append({
-                "resourceId": identifier,
-                "property-contents": {
-                    "property-content": [
-                        {"statKey": key, "timestamps": [EPOCH_MS],
-                         "values": ["" if value is None else str(value)]}
-                        for key, value, _kind in found
-                    ]
-                },
-            })
+            # The real answer: one entry per property with parallel timestamps. A
+            # numeric property carries flat "data" floats and no "values"; a string
+            # property carries "values" and no "data". A null value travels as "".
+            contents = []
+            for key, value, kind in found:
+                entry: Dict[str, Any] = {"statKey": key, "timestamps": [EPOCH_MS]}
+                if kind == "number":
+                    entry["data"] = [float(value)]
+                else:
+                    entry["values"] = ["" if value is None else str(value)]
+                contents.append(entry)
+            values.append({"resourceId": identifier,
+                           "property-contents": {"property-content": contents}})
         return {"values": values}
 
-    def _stats_query(self, query, body) -> Any:
-        self.history_calls += 1
-        if self.history_calls == THROTTLED_CALL_INDEX and not self.throttle_served:
-            self.throttle_served = True
-            raise FixtureError(429, "Too Many Requests", {"Retry-After": "1"})
-        end = int(body.get("end", EPOCH_MS) or EPOCH_MS)
-        begin = int(body.get("begin", end - 86400000) or end - 86400000)
-        rollup = body.get("rollUpType", "NONE")
-        interval_unit = body.get("intervalType", "MINUTES")
-        keys = body.get("statKey") or []
+    def _stats_rows(self, ids, keys, begin, end, rollup):
+        """The real history answer, shared by ``GET /resources/stats`` and the POST query."""
         values = []
-        for identifier in body.get("resourceId") or []:
+        for identifier in ids:
             obj = _object_by_id(self.world, identifier)
             if obj is None:
                 continue
@@ -1623,22 +1639,45 @@ class FixtureServer:
             for key in keys:
                 if key not in available:
                     continue
-                stamps, data, actual, _gap, unit, _unit_seconds = _series(identifier, key, begin, end)
+                stamps, data, actual, _gap, unit, unit_seconds = _series(identifier, key, begin, end)
                 if not stamps:
                     continue
-                entry: Dict[str, Any] = {
+                # The rolled stats report their cadence as an intervalUnit object: the
+                # collected spacing counted in the reported unit, never a bare number.
+                stats.append({
                     "statKey": {"key": key},
                     "timestamps": stamps,
                     "data": data,
                     "rollUpType": rollup,
-                    "intervalUnit": unit if rollup == "NONE" else interval_unit,
-                }
-                if rollup != "NONE":
-                    entry["intervalQuantifier"] = actual // 1000
-                stats.append(entry)
+                    "intervalUnit": {"intervalType": unit,
+                                     "quantifier": max(1, actual // (unit_seconds * 1000))},
+                })
             if stats:
                 values.append({"resourceId": identifier, "stat-list": {"stat": stats}})
         return {"values": values}
+
+    def _stats_get(self, query, body) -> Any:
+        ids = query.get("resourceId") or []
+        ids = [ids] if isinstance(ids, str) else list(ids)
+        keys = query.get("statKey") or []
+        keys = [keys] if isinstance(keys, str) else list(keys)
+        end = int(query.get("end", EPOCH_MS) or EPOCH_MS)
+        begin = int(query.get("begin", end - 86400000) or end - 86400000)
+        for identifier in ids:
+            if _object_by_id(self.world, identifier) is None:
+                # GET answers an unknown resource with 404; the POST query ignores it.
+                raise FixtureError(404, identifier)
+        return self._stats_rows(ids, keys, begin, end, str(query.get("rollUpType", "NONE")))
+
+    def _stats_query(self, query, body) -> Any:
+        self.history_calls += 1
+        if self.history_calls == THROTTLED_CALL_INDEX and not self.throttle_served:
+            self.throttle_served = True
+            raise FixtureError(429, "Too Many Requests", {"Retry-After": "1"})
+        end = int(body.get("end", EPOCH_MS) or EPOCH_MS)
+        begin = int(body.get("begin", end - 86400000) or end - 86400000)
+        return self._stats_rows(body.get("resourceId") or [], body.get("statKey") or [],
+                                begin, end, body.get("rollUpType", "NONE"))
 
     def _walk(self, root: str, upward: bool, depth: int) -> List[Dict[str, Any]]:
         rows: List[Dict[str, Any]] = []

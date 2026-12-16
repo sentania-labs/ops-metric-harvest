@@ -555,34 +555,46 @@ def test_a_property_key_the_kind_does_not_define_is_not_listed(server):
 # ---------------------------------------------------------------------------
 
 
+def _keys(server, identifier):
+    """The stat keys one object lists, out of the real ``{"stat-key": [{"key"}]}`` wrapper."""
+    return [entry["key"] for entry in server.handle("GET", f"/resources/{identifier}/statkeys")["stat-key"]]
+
+
 def test_object_statkeys_are_keys_only(server):
     payload = server.handle("GET", "/resources/vm-0001/statkeys")
-    assert payload["cpu|usage_average"] == [{"key": "cpu|usage_average"}]
-    assert all(set(entry) == {"key"} for entries in payload.values() for entry in entries)
+    assert set(payload) == {"stat-key"}
+    assert {"key": "cpu|usage_average"} in payload["stat-key"]
+    assert all(set(entry) == {"key"} for entry in payload["stat-key"])
+
+
+def test_an_instanced_key_is_listed_in_full_with_colon_and_spaces(server):
+    # The real server lists the virtual disk aggregate under its full name.
+    assert "virtualDisk:Aggregate of all instances|commandsAveraged_average" in _keys(server, "vm-0001")
+    assert "virtualDisk|commandsAveraged_average" not in _keys(server, "vm-0001")
 
 
 def test_instanced_keys_are_expanded_and_differ_per_object(server):
     def instanced(identifier):
-        return sorted(key for key in server.handle("GET", f"/resources/{identifier}/statkeys") if ":" in key)
+        return sorted(key for key in _keys(server, identifier) if ":" in key)
 
     vm1 = instanced("vm-0001")
     assert "cpu:1|usage_average" in vm1 and "cpu:4|usage_average" in vm1 and "cpu:5|usage_average" not in vm1
     assert "mem:nic0|usage_average" in vm1 and "mem:nic2|usage_average" in vm1
     assert "guestfilesystem:/var|usage" in vm1
-    assert len(vm1) == 10
+    assert len(vm1) == 11
     # The same keys with different instance counts on the next objects.
-    assert len(instanced("vm-0002")) == 8
-    assert len(instanced("vm-0003")) == 6
-    assert len(instanced("vm-0004")) == 13
-    host = server.handle("GET", "/resources/host-0001/statkeys")
+    assert len(instanced("vm-0002")) == 9
+    assert len(instanced("vm-0003")) == 7
+    assert len(instanced("vm-0004")) == 14
+    host = _keys(server, "host-0001")
     assert "cpu|usage_average" in host and "cpu:1|usage_average" not in host
     assert "cpu:3|usage_average" in instanced("ccr-a")
 
 
 def test_a_key_present_on_most_objects_but_not_all(server):
-    missing = [key for key in server.handle("GET", "/resources/vm-0001/statkeys") if key == "cpu|readyPct"]
+    missing = [key for key in _keys(server, "vm-0001") if key == "cpu|readyPct"]
     assert missing == []
-    assert "cpu|readyPct" in server.handle("GET", "/resources/vm-0007/statkeys")
+    assert "cpu|readyPct" in _keys(server, "vm-0007")
 
 
 @pytest.mark.parametrize("size", ["small", "large"])
@@ -598,11 +610,11 @@ def test_the_datastore_count_is_the_configured_count(size):
 def test_the_ordinal_rules_apply_to_vm_ids_only(server):
     absent = {f"vm-{n:04d}" for n in range(1, 7)}
     for identifier in ("vm-dup-01", "vm-dup-02", "vm-ledger-01", "vm-0007"):
-        assert "cpu|readyPct" in server.handle("GET", f"/resources/{identifier}/statkeys"), identifier
+        assert "cpu|readyPct" in _keys(server, identifier), identifier
     for identifier in absent:
-        assert "cpu|readyPct" not in server.handle("GET", f"/resources/{identifier}/statkeys"), identifier
-    vm1 = [key for key in server.handle("GET", "/resources/vm-0001/statkeys") if key.startswith("cpu:")]
-    dup = [key for key in server.handle("GET", "/resources/vm-dup-01/statkeys") if key.startswith("cpu:")]
+        assert "cpu|readyPct" not in _keys(server, identifier), identifier
+    vm1 = [key for key in _keys(server, "vm-0001") if key.startswith("cpu:")]
+    dup = [key for key in _keys(server, "vm-dup-01") if key.startswith("cpu:")]
     assert len(vm1) == 4 and len(dup) > len(vm1)
 
 
@@ -626,16 +638,16 @@ def test_cpu_and_memory_usage_samples_follow_the_usage_rule_for_instanced_keys_t
 def test_no_object_lists_a_stat_key_twice(size):
     server = fx.make_server(size, uuid_ids=False)
     for identifier in ("sap-0001", "pool-0001", "vm-0001", "vol-0001", "vol-ledger", "snap-0001"):
-        keys = list(server.handle("GET", f"/resources/{identifier}/statkeys"))
+        keys = _keys(server, identifier)
         assert len(keys) == len(set(keys)), identifier
-    volume = server.handle("GET", "/resources/vol-0001/statkeys")
+    volume = _keys(server, "vol-0001")
     assert {"volume:0|iops", "volume:1|iops", "volume:0|latency", "volume:2|latency"} <= set(volume)
     latest = server.handle("GET", "/resources/vol-0001/stats/latest")
     assert len(latest["values"]) == len(volume)
 
 
 def test_a_template_lists_no_keys_at_all(server):
-    assert server.handle("GET", "/resources/vm-tpl-0001/statkeys") == {}
+    assert server.handle("GET", "/resources/vm-tpl-0001/statkeys") == {"stat-key": []}
 
 
 # ---------------------------------------------------------------------------
@@ -664,10 +676,13 @@ def test_history_response_nests_as_the_client_parses_it(server):
     assert set(entry) == {"resourceId", "stat-list"}
     assert set(entry["stat-list"]) == {"stat"}
     stat = entry["stat-list"]["stat"][0]
+    assert set(stat) == {"statKey", "timestamps", "data", "rollUpType", "intervalUnit"}
     assert set(stat["statKey"]) == {"key"}
     assert len(stat["timestamps"]) == len(stat["data"])
     assert all(isinstance(stamp, int) for stamp in stat["timestamps"])
-    assert isinstance(stat["rollUpType"], str) and isinstance(stat["intervalUnit"], str)
+    assert isinstance(stat["rollUpType"], str)
+    # The interval is an object, never a bare unit string or a top-level quantifier.
+    assert stat["intervalUnit"] == {"intervalType": "MINUTES", "quantifier": 5}
 
 
 def test_history_trims_to_a_range_that_excludes_its_end(server):
@@ -686,10 +701,11 @@ def test_history_trims_to_a_range_that_excludes_its_end(server):
         },
     )
     stat = payload["values"][0]["stat-list"]["stat"][0]
-    # 24 hours of 5-minute samples is 288 rows, not 289.
+    # 24 hours of 5-minute samples is 288 rows, not 289, stamped at bucket end minus 1 ms.
     assert len(stat["timestamps"]) == 288
-    assert stat["timestamps"][0] == fx.EPOCH_MS - 86400000
-    assert stat["timestamps"][-1] == fx.EPOCH_MS - 300000
+    assert stat["timestamps"][0] == fx.EPOCH_MS - 86400000 + fx.INTERVAL_MS - 1
+    assert stat["timestamps"][-1] == fx.EPOCH_MS - 1
+    assert all(stamp % fx.INTERVAL_MS == fx.INTERVAL_MS - 1 for stamp in stat["timestamps"])
 
 
 def test_begin_defaults_to_24_hours_before_end(server):
@@ -725,21 +741,23 @@ def _history_range(server, resource, keys, unit, quantifier, begin, end, rollup=
 
 
 @pytest.mark.parametrize("unit, quantifier", [("MINUTES", 5), ("MINUTES", 1), ("HOURS", 1), ("DAYS", 1)])
-def test_the_interval_quantifier_is_the_collected_cadence_in_seconds_whatever_was_asked(server, unit, quantifier):
+def test_the_interval_unit_reports_the_collected_cadence_in_its_own_unit(server, unit, quantifier):
     stats = _history(server, "vm-0002", ["cpu|usage_average"], unit, quantifier)
     stat = stats["cpu|usage_average"]
     stamps = stat["timestamps"]
-    # The quantifier counts seconds and is the real spacing of the samples, not the requested one.
-    assert {stamps[i + 1] - stamps[i] for i in range(len(stamps) - 1)} == {stat["intervalQuantifier"] * 1000}
-    assert stat["intervalQuantifier"] == 300
-    assert stat["intervalUnit"] == unit
+    interval = stat["intervalUnit"]
+    # The reported cadence is the real spacing of the samples, counted in the reported unit.
+    unit_seconds = {"SECONDS": 1, "MINUTES": 60, "HOURS": 3600, "DAYS": 86400}[interval["intervalType"]]
+    assert {stamps[i + 1] - stamps[i] for i in range(len(stamps) - 1)} == {
+        interval["quantifier"] * unit_seconds * 1000}
+    assert interval == {"intervalType": "MINUTES", "quantifier": 5}
     assert stat["rollUpType"] == "AVG"
 
 
 def test_an_hourly_key_beside_5_minute_keys_is_labelled_hourly(server):
     stats = _history(server, "vm-0005", ["cpu|usage_average", "disk|requests"], "MINUTES", 5)
-    assert stats["disk|requests"]["intervalQuantifier"] == 3600
-    assert stats["cpu|usage_average"]["intervalQuantifier"] == 300
+    assert stats["disk|requests"]["intervalUnit"] == {"intervalType": "HOURS", "quantifier": 1}
+    assert stats["cpu|usage_average"]["intervalUnit"] == {"intervalType": "MINUTES", "quantifier": 5}
     hourly = stats["disk|requests"]["timestamps"]
     assert {hourly[i + 1] - hourly[i] for i in range(len(hourly) - 1)} == {3600000}
 
@@ -759,9 +777,11 @@ def test_instanced_catalogue_keys_say_so(server):
     assert instanced == {"volume:*|iops": "Other", "volume:*|latency": "Other"}
 
 
-def test_no_rollup_has_no_quantifier(server):
+def test_no_rollup_still_nests_the_interval_unit(server):
     stat = _history(server, "vm-0002", ["cpu|usage_average"], "MINUTES", 5, rollup="NONE")["cpu|usage_average"]
     assert stat["rollUpType"] == "NONE"
+    # The interval is an object; there is no bare top-level quantifier in any answer.
+    assert stat["intervalUnit"] == {"intervalType": "MINUTES", "quantifier": 5}
     assert "intervalQuantifier" not in stat
 
 
@@ -777,7 +797,7 @@ def test_14_days_at_5_minutes_hourly_before(server):
     assert len(older) == 16 * 24
     assert {recent[i + 1] - recent[i] for i in range(len(recent) - 1)} == {300000}
     assert {older[i + 1] - older[i] for i in range(len(older) - 1)} == {3600000}
-    assert stat["intervalQuantifier"] == 300
+    assert stat["intervalUnit"] == {"intervalType": "MINUTES", "quantifier": 5}
 
 
 def test_an_hourly_only_window_reports_the_hourly_cadence(server):
@@ -788,8 +808,7 @@ def test_an_hourly_only_window_reports_the_hourly_cadence(server):
     stat = stats["cpu|usage_average"]
     stamps = stat["timestamps"]
     assert {stamps[i + 1] - stamps[i] for i in range(len(stamps) - 1)} == {3600000}
-    assert stat["intervalQuantifier"] == 3600
-    assert stat["intervalUnit"] == "HOURS"
+    assert stat["intervalUnit"] == {"intervalType": "HOURS", "quantifier": 1}
 
 
 def test_a_sparse_key_has_one_3_hour_hole(server):
@@ -813,7 +832,7 @@ def test_a_sparse_key_has_one_3_hour_hole(server):
 
 
 def test_a_key_listed_with_no_samples_returns_nothing(server):
-    assert "disk|requests" in server.handle("GET", "/resources/vm-0004/statkeys")
+    assert "disk|requests" in _keys(server, "vm-0004")
     payload = server.handle(
         "POST",
         "/resources/stats/query",
@@ -829,7 +848,84 @@ def test_a_key_listed_with_no_samples_returns_nothing(server):
     )
     assert payload["values"] == []
     # The same call for a key the object does not have is indistinguishable.
-    assert "cpu|readyPct" not in server.handle("GET", "/resources/vm-0001/statkeys")
+    assert "cpu|readyPct" not in _keys(server, "vm-0001")
+
+
+def test_a_bad_key_beside_a_good_one_returns_only_the_good_one(server):
+    payload = server.handle(
+        "POST",
+        "/resources/stats/query",
+        None,
+        {
+            "resourceId": ["vm-0001"],
+            "statKey": ["made|up|key", "cpu|usage_average"],
+            "intervalType": "MINUTES",
+            "intervalQuantifier": 5,
+            "rollUpType": "AVG",
+            **_RANGE,
+        },
+    )
+    stats = payload["values"][0]["stat-list"]["stat"]
+    assert [stat["statKey"]["key"] for stat in stats] == ["cpu|usage_average"]
+
+
+def test_a_post_query_ignores_an_unknown_resource_with_200(server):
+    payload = server.handle(
+        "POST",
+        "/resources/stats/query",
+        None,
+        {
+            "resourceId": ["vm-0002", "vm-9999"],
+            "statKey": ["cpu|usage_average"],
+            "intervalType": "MINUTES",
+            "intervalQuantifier": 5,
+            "rollUpType": "AVG",
+            **_RANGE,
+        },
+    )
+    assert [row["resourceId"] for row in payload["values"]] == ["vm-0002"]
+
+
+def _get_history(server, resource, keys, begin=None, end=None):
+    return server.handle(
+        "GET",
+        "/resources/stats",
+        {
+            "resourceId": resource,
+            "statKey": keys,
+            "begin": str(fx.EPOCH_MS - 86400000 if begin is None else begin),
+            "end": str(fx.EPOCH_MS if end is None else end),
+            "intervalType": "MINUTES",
+            "intervalQuantifier": "5",
+            "rollUpType": "AVG",
+        },
+    )
+
+
+def test_the_get_history_route_answers_the_same_shape_as_the_post(server):
+    payload = _get_history(server, "vm-0002", ["cpu|usage_average", "mem|usage_average"])
+    assert set(payload) == {"values"}
+    entry = payload["values"][0]
+    assert entry["resourceId"] == "vm-0002"
+    stats = {stat["statKey"]["key"]: stat for stat in entry["stat-list"]["stat"]}
+    assert set(stats) == {"cpu|usage_average", "mem|usage_average"}
+    for stat in stats.values():
+        assert stat["intervalUnit"] == {"intervalType": "MINUTES", "quantifier": 5}
+        assert all(stamp % fx.INTERVAL_MS == fx.INTERVAL_MS - 1 for stamp in stat["timestamps"])
+
+
+def test_an_unknown_resource_on_the_get_history_route_is_404(server):
+    with pytest.raises(fx.FixtureError) as info:
+        _get_history(server, "vm-9999", ["cpu|usage_average"])
+    assert info.value.status == 404
+
+
+def test_an_instanced_key_round_trips_through_the_get_route_with_colon_and_spaces(server):
+    key = "virtualDisk:Aggregate of all instances|commandsAveraged_average"
+    assert key in _keys(server, "vm-0001")
+    payload = _get_history(server, "vm-0001", [key])
+    stat = payload["values"][0]["stat-list"]["stat"][0]
+    assert stat["statKey"]["key"] == key
 
 
 def test_samples_exactly_on_window_edges(server):
@@ -849,7 +945,8 @@ def test_samples_exactly_on_window_edges(server):
         },
     )
     stat = payload["values"][0]["stat-list"]["stat"][0]
-    assert stat["timestamps"] == [boundary]
+    # The bucket beginning on the boundary is stamped at its end minus 1 ms, inside the window.
+    assert stat["timestamps"] == [boundary + fx.INTERVAL_MS - 1]
 
 
 def _edge_value(resource, begin):
@@ -887,10 +984,11 @@ def test_one_sample_differs_between_two_fetches_of_the_same_object_and_time():
 
 def test_stats_latest_honours_max_samples_and_current_only(server):
     two = server.handle("GET", "/resources/vm-0002/stats/latest", {"statKey": "cpu|usage_average", "maxSamples": 2})
-    # One entry per sample, each with a scalar timestamp and a scalar value.
+    # One entry per sample, each with a scalar timestamp and a scalar value, stamped at
+    # bucket end minus 1 ms like every other sample.
     assert [row["timestamp"] for row in two["values"]] == [
-        fx.EPOCH_MS - 2 * fx.INTERVAL_MS,
-        fx.EPOCH_MS - fx.INTERVAL_MS,
+        fx.EPOCH_MS - fx.INTERVAL_MS - 1,
+        fx.EPOCH_MS - 1,
     ]
     assert all(isinstance(row["timestamp"], int) and isinstance(row["data"], float) for row in two["values"])
     empty = server.handle("GET", "/resources/vm-0004/stats/latest", {"statKey": "disk|requests", "maxSamples": 2})
@@ -901,7 +999,7 @@ def test_stats_latest_honours_max_samples_and_current_only(server):
         {"statKey": ["disk|requests", "cpu|usage_average"], "maxSamples": 1, "currentOnly": "true"},
     )
     assert len(trimmed["values"]) == 1
-    assert trimmed["values"][0]["timestamp"] == fx.EPOCH_MS - fx.INTERVAL_MS
+    assert trimmed["values"][0]["timestamp"] == fx.EPOCH_MS - 1
 
 
 def test_a_1000_id_latest_query_on_the_large_estate_returns_the_last_6_hours(large):
@@ -921,8 +1019,8 @@ def test_a_1000_id_latest_query_on_the_large_estate_returns_the_last_6_hours(lar
         for stat in entry["stat-list"]:
             stamps = [row["timestamp"] for row in stat["values"]]
             assert len(stamps) == 6 * 12
-            assert stamps[-1] == fx.EPOCH_MS - fx.INTERVAL_MS
-            assert stamps[0] == fx.EPOCH_MS - 6 * 3600000
+            assert stamps[-1] == fx.EPOCH_MS - 1
+            assert stamps[0] == fx.EPOCH_MS - 6 * 3600000 + fx.INTERVAL_MS - 1
 
 
 def test_stats_latest_query_carries_object_id_and_per_key_values(server):
@@ -939,15 +1037,18 @@ def test_stats_latest_query_carries_object_id_and_per_key_values(server):
             assert all(set(row) == {"timestamp", "data"} for row in item["values"])
 
 
-def test_properties_for_one_object_have_no_timestamp(server):
-    rows = server.handle("GET", "/resources/vm-0001/properties")
+def test_properties_for_one_object_arrive_in_the_envelope(server):
+    payload = server.handle("GET", "/resources/vm-0001/properties")
+    assert set(payload) == {"property", "resourceId"}
+    assert payload["resourceId"] == "vm-0001"
+    rows = payload["property"]
     assert all(set(row) == {"name", "value"} for row in rows)
     by_key = {row["name"]: row["value"] for row in rows}
     assert by_key["summary|guest|fullName"] == "Ubuntu 22.04.3 LTS"
     assert by_key["summary|nics"] == ""
 
 
-def test_properties_query_answers_plain_strings_under_the_real_envelope(server):
+def test_properties_query_answers_strings_and_numbers_the_real_way(server):
     payload = server.handle(
         "POST",
         "/resources/properties/latest/query",
@@ -963,17 +1064,19 @@ def test_properties_query_answers_plain_strings_under_the_real_envelope(server):
         },
     )
     # The real envelope: resourceId, then property-contents.property-content with
-    # one plain string per sample and parallel timestamps.
+    # parallel timestamps. A string property carries "values" and no "data"; a
+    # numeric property carries "data" floats and no "values".
     assert all(set(row) == {"resourceId", "property-contents"} for row in payload["values"])
-    assert all(set(content) == {"statKey", "timestamps", "values"}
-               for row in payload["values"]
-               for content in row["property-contents"]["property-content"])
     by_object = {row["resourceId"]: {entry["statKey"]: entry
                                      for entry in row["property-contents"]["property-content"]}
                  for row in payload["values"]}
-    # A number travels as its string; a null property travels as the empty string.
-    assert by_object["vm-0001"]["summary|guest|fullName"]["values"] == ["Ubuntu 22.04.3 LTS"]
-    assert by_object["vm-0001"]["config|hardware|numVirtualPhysDisk"]["values"] == ["2"]
+    guest = by_object["vm-0001"]["summary|guest|fullName"]
+    assert set(guest) == {"statKey", "timestamps", "values"}
+    assert guest["values"] == ["Ubuntu 22.04.3 LTS"]
+    numeric = by_object["vm-0001"]["config|hardware|numVirtualPhysDisk"]
+    assert set(numeric) == {"statKey", "timestamps", "data"}
+    assert numeric["data"] == [2.0]
+    # A null property travels as the empty string; an empty one too.
     assert by_object["vm-0001"]["summary|nics"]["values"] == [""]
     assert by_object["ccr-a"]["summary|haEnabled"]["values"] == [""]
     assert all(entry["timestamps"] == [fx.EPOCH_MS]
@@ -1031,6 +1134,25 @@ def test_the_legacy_server_answers_the_guessed_shapes():
     assert vm_rows, "vm-0001 is a descendant of ccr-a"
     assert all(row["relatedResources"] != ["ccr-a"] for row in vm_rows)
     assert any(row["relatedResources"] == ["host-0001"] for row in vm_rows)
+
+
+def test_the_recast_hooks_still_produce_the_old_guessed_stats_shapes():
+    from tests.fixtures.oie_http import _legacy_shape
+
+    server = fx.make_server("small", uuid_ids=False)
+    keys = _legacy_shape(server.handle("GET", "/resources/vm-0001/statkeys"),
+                         "/resources/vm-0001/statkeys", {"statkeys"}, server)
+    assert keys["cpu|usage_average"] == [{"key": "cpu|usage_average"}]
+    body = {"resourceId": ["vm-0002"], "statKey": ["cpu|usage_average"],
+            "begin": fx.EPOCH_MS - 3600000, "end": fx.EPOCH_MS,
+            "intervalType": "MINUTES", "intervalQuantifier": 5, "rollUpType": "AVG"}
+    stats = _legacy_shape(server.handle("POST", "/resources/stats/query", None, body),
+                          "/resources/stats/query", {"stats"}, server)
+    stat = stats["values"][0]["stat-list"]["stat"][0]
+    assert stat["intervalUnit"] == "MINUTES" and stat["intervalQuantifier"] == 300
+    properties = _legacy_shape(server.handle("GET", "/resources/vm-0001/properties"),
+                               "/resources/vm-0001/properties", {"getprops"}, server)
+    assert isinstance(properties, list) and {"name", "value"} <= set(properties[0])
 
 
 # ---------------------------------------------------------------------------

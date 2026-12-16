@@ -16,8 +16,13 @@ BULK_PATH = '/resources/bulk/relationships'
 #: 'properties' - objectId/property-list with dict samples; 'identifiers' - flat
 #: name/value identifier pairs; 'rows' - top-level name and adapterInstanceId with
 #: {dataState, inventoryState} status states; 'bulk' - DESCENDANT rows naming the
-#: immediate parent instead of the requested root.
+#: immediate parent instead of the requested root; 'statkeys' - a dictionary keyed
+#: by stat key instead of the "stat-key" wrapper; 'stats' - a flat intervalUnit
+#: string plus a top-level intervalQuantifier in seconds; 'getprops' - a bare
+#: property list instead of the {"property": ..., "resourceId": ...} envelope.
 _LEGACY_DATASTATE = {'DATA_RECEIVING': 'Data receiving', 'NO_DATA_RECEIVING': 'No data received'}
+#: The milliseconds one unit of each interval type holds, for the 'stats' recast.
+_UNIT_MS = {'SECONDS': 1000, 'MINUTES': 60000, 'HOURS': 3600000, 'DAYS': 86400000}
 
 
 def _legacy_shape(data, path, shapes, fixture):
@@ -26,19 +31,52 @@ def _legacy_shape(data, path, shapes, fixture):
         return _legacy_properties(data)
     if 'bulk' in shapes and path == BULK_PATH:
         _legacy_bulk(data, fixture)
+    if 'statkeys' in shapes and path.startswith('/resources/') and path.endswith('/statkeys'):
+        return _legacy_statkeys(data)
+    if 'stats' in shapes and path in {'/resources/stats', '/resources/stats/query'}:
+        _legacy_stats(data)
+    if 'getprops' in shapes and path.startswith('/resources/') and path.endswith('/properties'):
+        return _legacy_getprops(data)
     if shapes & {'identifiers', 'rows'}:
         _legacy_rows(data, full='rows' in shapes)
     return data
+
+
+def _legacy_statkeys(data):
+    """``{"stat-key": [{"key"}]}`` becomes a dictionary keyed by the stat key."""
+    return {entry['key']: [dict(entry)] for entry in data.get('stat-key') or []}
+
+
+def _legacy_stats(data):
+    """The nested intervalUnit becomes a flat unit string plus intervalQuantifier in seconds."""
+    for row in data.get('values') or []:
+        for stat in (row.get('stat-list') or {}).get('stat') or []:
+            unit = stat.get('intervalUnit')
+            if not isinstance(unit, dict):
+                continue
+            interval = unit.get('intervalType')
+            stat['intervalUnit'] = interval
+            if stat.get('rollUpType') != 'NONE':
+                stat['intervalQuantifier'] = int(unit.get('quantifier') or 1) * _UNIT_MS.get(interval, 1000) // 1000
+    return data
+
+
+def _legacy_getprops(data):
+    """``{"property": [...], "resourceId"}`` becomes the bare property list."""
+    return list(data.get('property') or [])
 
 
 def _legacy_properties(data):
     """``resourceId`` + ``property-contents`` becomes ``objectId`` + ``property-list``."""
     values = []
     for row in data.get('values') or []:
-        contents = [{'key': content.get('statKey'),
-                     'values': [{'timestamps': content.get('timestamps') or [],
-                                 'values': content.get('values')}]}
-                    for content in (row.get('property-contents') or {}).get('property-content') or []]
+        contents = []
+        for content in (row.get('property-contents') or {}).get('property-content') or []:
+            sample = {'timestamps': content.get('timestamps') or []}
+            for key in ('values', 'data'):
+                if content.get(key) is not None:
+                    sample[key] = content[key]
+            contents.append({'key': content.get('statKey'), 'values': [sample]})
         values.append({'objectId': row.get('resourceId'), 'property-list': contents})
     return {'values': values}
 
