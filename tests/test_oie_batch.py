@@ -2688,3 +2688,39 @@ def test_the_package_carries_one_object_row_per_kept_object(tmp_path):
     ids = [line.split(",")[0] for line in rows[1:]]
     assert ids == [VM_A, VM_B]
     assert any("web-01.harbor.example" in line for line in rows)
+
+
+def _coverage_row(object_id, key, outcome="returned", **extra):
+    row = {"pass": 1, "object_id": object_id, "field_type": "metric",
+           "field_key": key, "outcome": outcome,
+           "requested_rollup": "AVG"}
+    row.update(extra)
+    return row
+
+
+def test_the_package_coverage_equals_the_run_coverage(tmp_path):
+    """Rule 6: the coverage rows go through writer.coverage, and the ZIP's
+    coverage.csv holds the same rows the run wrote to STEM.run/coverage.csv."""
+    import zipfile
+    from ops_metric_harvest.oie_csv import TableWriter
+    from ops_metric_harvest.oie_batch import package_run
+    out, run_dir = _run_layout(tmp_path)
+    rows = [_coverage_row(VM_A, "cpu|usage_average", samples=3,
+                          first_timestamp="2025-11-29T00:00:00.000Z",
+                          last_timestamp="2025-11-29T23:59:00.000Z"),
+            _coverage_row(VM_B, "cpu|usage_average", outcome="unsupported")]
+    # The loose run coverage, written the way the run writes it.
+    loose = TableWriter("coverage.csv", os.path.join(str(run_dir), "coverage.csv"))
+    for row in rows:
+        loose.write(**row)
+    loose.close()
+    plan = {"units": [], "prop_units": [], "days": 1}
+    prepared = {"scope_status": "COMPLETE", "scope_details": [], "failed_clusters": [],
+                "object_details": [], "omitted_kinds": []}
+    result = package_run(str(out), "harvest", plan, prepared, [], rows)
+    with zipfile.ZipFile(result.path) as archive:
+        zipped = archive.read("coverage.csv").decode("utf-8").splitlines()
+    with open(os.path.join(str(run_dir), "coverage.csv"), encoding="utf-8") as handle:
+        written = handle.read().splitlines()
+    assert zipped == written
+    assert manifest_rows(result.path)["coverage.csv"] == 2

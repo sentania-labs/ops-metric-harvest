@@ -824,6 +824,12 @@ def _import_objects(writer: Any, prepared: Dict[str, Any]) -> None:
                       selected_as="found_under")
 
 
+def _import_coverage(writer: Any, rows: List[Dict[str, Any]]) -> None:
+    """One writer.coverage call per coverage row, in plan order."""
+    for row in rows or []:
+        writer.coverage(**row)
+
+
 def package_run(out: str, stem: str, plan: Dict[str, Any], prepared: Dict[str, Any],
                 selectors: List[str], coverage_rows: List[Dict[str, Any]],
                 expired: bool = False) -> Any:
@@ -854,4 +860,5 @@ def package_run(out: str, stem: str, plan: Dict[str, Any], prepared: Dict[str, A
                           plan.get("prop_units"))
         _import_scope_rows(writer, out)
         _import_objects(writer, prepared)
+        _import_coverage(writer, coverage_rows)
         return writer.finish("COMPLETE")
