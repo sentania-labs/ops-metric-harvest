@@ -476,12 +476,49 @@ def fetch_property_unit(client: Any, unit: Dict[str, Any], directory: str,
         raise
 
 
+class _UnitExpired(Exception):
+    """One unit's session expired and the run has no second chance for it:
+    the unit failed and the rest are not attempted."""
+
+
+def _fetch_with_one_relogin(relogin: Optional[Callable[[], Any]],
+                            attempt: Callable[[], Any]) -> Any:
+    """Run one unit's fetch, with at most one sign-in and one replay.
+
+    ``attempt`` is a zero-argument callable that fetches the unit. On a
+    ``SessionExpiredError`` the run signs in once through ``relogin`` and
+    replays the SAME unit. A sign-in that raises, or a replay that expires
+    again, raises ``_UnitExpired``: the unit failed and the run stops on it.
+    Any other error the replay raises is the unit's own failure and travels
+    on untouched. With ``relogin`` None the first expiry is final, exactly as
+    before.
+    """
+    try:
+        return attempt()
+    except SessionExpiredError:
+        pass
+    if relogin is None:
+        raise _UnitExpired()
+    try:
+        relogin()
+    except Exception:
+        raise _UnitExpired() from None
+    try:
+        return attempt()
+    except SessionExpiredError:
+        raise _UnitExpired() from None
+
+
 def run_metric_units(client: Any, plan: Dict[str, Any], directory: str,
-                     progress: Optional[Callable[[int, int], None]] = None) -> Dict[str, int]:
+                     progress: Optional[Callable[[int, int], None]] = None,
+                     relogin: Optional[Callable[[], Any]] = None) -> Dict[str, int]:
     """Fetch every unit of the plan, one at a time, in plan order.
 
     A unit that raises is counted failed and the run goes on; a session
-    expiry stops it and the remaining units are not attempted. ``progress``
+    expiry stops it and the remaining units are not attempted. ``relogin``,
+    when given, signs the run back in once on an expiry and the SAME unit is
+    replayed; if that sign-in fails or the replay expires again the unit is
+    exactly what an expiry was before. ``progress``
     is called with (number, total) after each unit that got its turn, the
     expired one included. Returns the run's tally, with the id of every
     failed unit mapped to "denied" (HTTP 403) or "failed".
@@ -492,10 +529,11 @@ def run_metric_units(client: Any, plan: Dict[str, Any], directory: str,
     stopped = False
     for number, unit in enumerate(units, start=1):
         try:
-            sidecar = fetch_metric_unit(client, unit, directory)
-        except SessionExpiredError:
-            # The token is gone: this unit failed and the rest are not
-            # attempted. All of them carry the cause, "expired".
+            sidecar = _fetch_with_one_relogin(
+                relogin, lambda: fetch_metric_unit(client, unit, directory))
+        except _UnitExpired:
+            # The token is gone and no second sign-in is left for this unit:
+            # it failed and the rest are not attempted. All carry "expired".
             failed += 1
             for later in units[number - 1:]:
                 errors[later["id"]] = "expired"
@@ -516,12 +554,14 @@ def run_metric_units(client: Any, plan: Dict[str, Any], directory: str,
 
 
 def run_property_units(client: Any, plan: Dict[str, Any], directory: str,
-                       secrets: Optional[List[str]] = None) -> Dict[str, int]:
+                       secrets: Optional[List[str]] = None,
+                       relogin: Optional[Callable[[], Any]] = None) -> Dict[str, int]:
     """Fetch the plan's property units, one at a time, in plan order.
 
-    The same discipline as ``run_metric_units``: a unit that raises is counted
-    failed and the run goes on; a session expiry stops it and the remaining
-    units are not attempted, all of them carrying "expired". There are no
+    The same discipline as ``run_metric_units``, ``relogin`` included: a unit
+    that raises is counted failed and the run goes on; a session expiry stops
+    it and the remaining units are not attempted, all of them carrying
+    "expired". There are no
     samples: the tally is done, failed, not_attempted and the errors map.
     ``secrets`` rides through to every unit for value redaction. Each unit's
     ``observed_at`` is taken when THAT unit's request is made.
@@ -532,9 +572,11 @@ def run_property_units(client: Any, plan: Dict[str, Any], directory: str,
     stopped = False
     for number, unit in enumerate(units, start=1):
         try:
-            fetch_property_unit(client, unit, directory, int(time.time() * 1000),
-                                secrets=secrets)
-        except SessionExpiredError:
+            _fetch_with_one_relogin(
+                relogin,
+                lambda: fetch_property_unit(client, unit, directory, int(time.time() * 1000),
+                                            secrets=secrets))
+        except _UnitExpired:
             failed += 1
             for later in units[number - 1:]:
                 errors[later["id"]] = "expired"
