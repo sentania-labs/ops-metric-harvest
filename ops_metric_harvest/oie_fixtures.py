@@ -695,6 +695,14 @@ class _World:
         self.stat_keys: Dict[str, List[str]] = {}
         #: Virtual machines with inventory facts beyond the shared catalog, by ID.
         self.vm_facts: Dict[str, Dict[str, str]] = {}
+        #: Per-instance (wildcard) property facts: the virtual disks the first
+        #: VM reports under "virtualDisk:<instance>|datastore" keys. Every
+        #: other VM simply has no disks, so a wildcard unit finds some and
+        #: misses others.
+        self.vm_disk_facts: Dict[str, Dict[str, str]] = {
+            "vm-0001": {"virtualDisk:scsi0:0|datastore": "ds-harbor-01",
+                        "virtualDisk:scsi0:1|datastore": "ds-harbor-02"},
+        }
         self._index = 0
 
         self.adapter_kinds = [
@@ -1502,6 +1510,10 @@ class FixtureServer:
             found = _inventory_property(self.world, obj, key)
             if found is not None:
                 rows.append({"name": key, "value": "" if found[0] is None else str(found[0])})
+        # The estate's per-instance (wildcard) keys: virtual disks under
+        # "virtualDisk:<instance>|datastore" for the VMs that hold any.
+        for key, value in getattr(self.world, "vm_disk_facts", {}).get(obj["identifier"], {}).items():
+            rows.append({"name": key, "value": "" if value is None else str(value)})
         return {"property": rows, "resourceId": obj["identifier"]}
 
     def _paged(self, rows: List[Any], query) -> Dict[str, Any]:

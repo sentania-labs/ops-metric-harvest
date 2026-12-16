@@ -223,6 +223,14 @@ def serve_fixture(size='small', delay=0, ssl_context=None, version="9.1.2"):
                         stat_key = entry.get('statKey')
                         if stat_key:
                             entry['statKey'] = control['case_mangle'](stat_key)
+            if (status == 200 and control['case_mangle'] and path.startswith('/resources/')
+                    and path.endswith('/properties')):
+                # The per-object properties answer can answer a name in a
+                # different letter case than the estate's own spelling.
+                for row in (data or {}).get('property') or []:
+                    name = row.get('name')
+                    if name:
+                        row['name'] = control['case_mangle'](name)
             if status == 200 and control['shapes']:
                 data = _legacy_shape(data, path, control['shapes'], fixture)
             data = json.dumps(data).encode()

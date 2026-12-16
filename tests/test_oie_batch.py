@@ -10,6 +10,7 @@ import csv
 import hashlib
 import json
 import os
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -2186,3 +2187,41 @@ def test_build_coverage_tells_wildcard_units_returned_and_empty(tmp_path):
             if row["field_type"] == "property"]
     assert {row["outcome"] for row in rows} == {"failed"}
     assert {row["detail"] for row in rows} == {"session expired"}
+
+
+def test_the_fake_answers_disk_properties_and_mangles_their_names():
+    """Rule 8: the fake's GET /resources/{id}/properties carries the virtual
+    disks of some VMs and none for others, and the opt-in case mangle reaches
+    the answered names too, so a wildcard unit still matches them."""
+    from ops_metric_harvest.oie_batch import fetch_property_unit
+    with serve_fixture() as (url, fixture, calls, control):
+        session = Session(url, retries=1)
+        session.login('invented-operator', 'invented-password', 'Local Users')
+        first = session.client._request("GET", "/resources/vm-0001/properties")
+        second = session.client._request("GET", "/resources/vm-0002/properties")
+        disks = [row["name"] for row in first["property"]
+                 if row["name"].startswith("virtualDisk:")]
+        assert disks == ["virtualDisk:scsi0:0|datastore", "virtualDisk:scsi0:1|datastore"]
+        # The envelope echoes the object's public UUID, as the real GET does.
+        assert first["resourceId"] == fixture._public_ids["vm-0001"]
+        assert not [row for row in second["property"] if row["name"].startswith("virtualDisk:")]
+        # A wildcard fetch through the fake: the two disks match, the rest not.
+        first_id, second_id = fixture._public_ids["vm-0001"], fixture._public_ids["vm-0002"]
+        unit = {"id": "propsw-VirtualMachine-001", "kind": "VirtualMachine",
+                "keys": ["virtualDisk:*|datastore"],
+                "objects": [first_id, second_id], "wildcard": True}
+        with tempfile.TemporaryDirectory() as directory:
+            sidecar = fetch_property_unit(session.client, unit, directory, EPOCH_MS)
+        assert sidecar["pairs"] == [{"object_id": first_id, "key": "virtualDisk:*|datastore",
+                                     "rows": 2},
+                                    {"object_id": second_id, "key": "virtualDisk:*|datastore",
+                                     "rows": 0}]
+        # The mangle reaches the GET names: cased-up spellings still match, and
+        # the rows carry the answered spelling.
+        control['case_mangle'] = lambda key: key[:1].upper() + key[1:]
+        with tempfile.TemporaryDirectory() as directory:
+            fetch_property_unit(session.client, unit, directory, EPOCH_MS)
+            rows = _csv_rows(directory, unit)
+        control['case_mangle'] = None
+        assert [row["property_key"] for row in rows] == [
+            "VirtualDisk:scsi0:0|datastore", "VirtualDisk:scsi0:1|datastore"]
