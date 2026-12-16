@@ -182,10 +182,11 @@ def test_a_malformed_statkeys_answer_fails_field_discovery(connected):
     session, _, _, control = connected
     inv = Inventory(session.client)
     obj = next(o for o in inv.search('web-04') if o['resourceKey']['resourceKindKey'] == 'VirtualMachine')
-    control['override'] = (lambda method, path, body: path.endswith('/statkeys') and path.startswith('/resources/'),
-                           {'not': 'a wrapper'})
-    metrics, props, error = inv.fields(obj)
-    assert error is not None and not metrics and not props
+    for malformed in ({'not': 'a wrapper'}, [None, {}], {'stat-key': [{'nope': 1}]}):
+        control['override'] = (lambda method, path, body: path.endswith('/statkeys') and path.startswith('/resources/'),
+                               malformed)
+        metrics, props, error = inv.fields(obj)
+        assert error is not None and not metrics and not props, malformed
 
 
 def test_property_fields_reads_the_real_envelope(connected):

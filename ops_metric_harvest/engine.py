@@ -45,7 +45,9 @@ def decode_stat_keys(answer):
     malformed answer raises ``ValueError``: failed discovery, never "unsupported".
     """
     if isinstance(answer, list):
-        return [str(key) for key in answer]
+        if not all(isinstance(key, str) for key in answer):
+            raise ValueError('A flat statkeys list carries an entry that is not a key string')
+        return list(answer)
     entries = answer.get('stat-key') if isinstance(answer, dict) else None
     if not isinstance(entries, list):
         raise ValueError('Statkeys answer is not a {"stat-key": [...]} wrapper')

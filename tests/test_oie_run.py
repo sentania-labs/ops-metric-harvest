@@ -255,6 +255,23 @@ def test_a_malformed_statkeys_answer_fails_discovery_not_unsupported(tmp_path):
         session.logout()
 
 
+def test_a_statkeys_list_with_entries_that_are_not_key_objects_fails(tmp_path):
+    with serve_fixture() as (url, fixture, calls, control):
+        session = Session(url, retries=1)
+        session.login('invented-operator', 'invented-password', 'Local Users')
+        inv = Inventory(session.client)
+        obj = next(o for o in inv.search('web-04') if o['resourceKey']['resourceKindKey'] == 'VirtualMachine')
+        control['override'] = (lambda method, path, body: path.endswith('/statkeys'), [None, {}])
+        p = replace(plan(tmp_path), obj=obj, begin=EPOCH_MS - 86400000, end=EPOCH_MS,
+                    metrics=({'keys': ['cpu|usage_average'], 'unit': '%'},))
+        run = ScaleRun.create(session.client, [p], RunSettings(1, 86400, 3, 0))
+        result = run.run(session.client)
+        assert [row['outcome'] for row in run.coverage(latest=True)] == ['failed']
+        assert result.status != 'COMPLETE'
+        run.close()
+        session.logout()
+
+
 def test_interrupt_keeps_every_pair_in_journal_then_resumes(tmp_path):
     client = Reads()
     run = ScaleRun.create(client, [plan(tmp_path, n) for n in (1, 2)], RunSettings(1, 2))
