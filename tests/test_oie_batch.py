@@ -1964,3 +1964,15 @@ def test_a_failed_unit_closes_its_handles_before_deleting(tmp_path, monkeypatch)
         monkeypatch.undo()
         assert refused == []  # no handle was open when a delete was asked
         assert os.listdir(tmp_path) == []
+
+
+def test_build_plan_deduplicates_repeated_keys():
+    """Finding 7: a repeated key passed directly to build_plan duplicated the
+    coverage row. The plan keeps the first spelling, in order, for metrics and
+    for properties alike."""
+    fields = {"VirtualMachine": ["cpu|usage_average", "mem|usage", "cpu|usage_average"]}
+    plan = build_plan(_objects("a"), fields, EPOCH_MS, days=1,
+                      property_fields={"VirtualMachine": ["summary|hostname",
+                                                          "summary|hostname", "config|x"]})
+    assert plan["units"][0]["keys"] == ["cpu|usage_average", "mem|usage"]
+    assert plan["prop_units"][0]["keys"] == ["summary|hostname", "config|x"]

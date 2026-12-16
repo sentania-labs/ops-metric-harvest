@@ -66,6 +66,16 @@ def load_metric_fields(path: str, keys_header: str = 'statKeys') -> Dict[str, Li
     return fields
 
 
+def _unique_keys(keys) -> List[str]:
+    """The keys with the repeats removed: the first spelling, in order."""
+    seen, unique = set(), []
+    for key in keys:
+        if key not in seen:
+            seen.add(key)
+            unique.append(key)
+    return unique
+
+
 def build_plan(objects: List[Dict[str, Any]], fields: Dict[str, List[str]], now_ms: int,
                days: int = 30, sample_budget: int = 200000,
                property_fields: Optional[Dict[str, List[str]]] = None) -> Dict[str, Any]:
@@ -88,7 +98,7 @@ def build_plan(objects: List[Dict[str, Any]], fields: Dict[str, List[str]], now_
     kinds: Dict[str, Dict[str, Any]] = {}
     units: List[Dict[str, Any]] = []
     for kind in sorted(by_kind):
-        keys = list(fields.get(kind) or [])
+        keys = _unique_keys(fields.get(kind) or [])
         ids = sorted(set(by_kind[kind]))
         if not keys or not ids:
             # A kind with no keys to ask or no objects to ask for plans nothing.
@@ -113,7 +123,7 @@ def build_plan(objects: List[Dict[str, Any]], fields: Dict[str, List[str]], now_
             "kinds": kinds, "units": units}
     prop_units: List[Dict[str, Any]] = []
     for kind in sorted(property_fields or {}):
-        keys = list(property_fields[kind] or [])
+        keys = _unique_keys(property_fields[kind] or [])
         ids = sorted(set(by_kind.get(kind) or []))
         if not keys or not ids:
             continue
