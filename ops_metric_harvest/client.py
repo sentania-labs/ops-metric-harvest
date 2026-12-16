@@ -119,6 +119,9 @@ class OpsClient:
         self.on_session_expired: Optional[Callable[[SessionExpiredError], None]] = None
         self._clock: Callable[[], float] = time.time
         self._secrets: List[str] = []
+        # Every token this client has held, retired ones included: a second
+        # sign-in must not stop the redaction from covering the first.
+        self._retired_tokens: List[str] = []
 
         # SSL context
         self.trust = "not verified" if not verify else ("system trust store and CA file" if ca_bundle else "system trust store")
@@ -137,17 +140,31 @@ class OpsClient:
             self.set_token(token)
 
     def set_token(self, token: str) -> None:
-        """Set or update the authorization token."""
-        self.token = token.strip()
+        """Set or update the authorization token.
+
+        The token being replaced is retired, not forgotten: the redaction
+        keeps covering every token this client has ever held, so exception
+        text from after a re-sign-in cannot echo the earlier one.
+        """
+        token = token.strip()
+        old = self.token
+        if old and old != token and old not in self._retired_tokens:
+            self._retired_tokens.append(old)
+        self.token = token
         self.headers["Authorization"] = f"{self.token_prefix} {self.token}"
 
     def _redact(self, text: str) -> str:
-        """Redact tokens, passwords, and sensitive headers from strings."""
+        """Redact tokens, passwords, and sensitive headers from strings.
+
+        Every token the client has ever held - the current one and every
+        retired one - is redacted, as are the secrets from the sign-in.
+        """
         if not text:
             return ""
         redacted = text
-        if self.token:
-            redacted = redacted.replace(self.token, "[REDACTED_TOKEN]")
+        for held in [self.token] + self._retired_tokens:
+            if held:
+                redacted = redacted.replace(held, "[REDACTED_TOKEN]")
         for secret in self._secrets:
             if secret:
                 redacted = redacted.replace(secret, "[REDACTED]")
