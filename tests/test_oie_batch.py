@@ -2929,6 +2929,26 @@ def test_publishing_the_package_keeps_the_scope_files_in_the_run_folder(tmp_path
     assert provenance["zip_status"] == "COMPLETE"
 
 
+def test_a_refused_stem_is_a_usage_error_before_sign_in(clustered, tmp_path, capsys,
+                                                        monkeypatch):
+    """Finding 10: the stem the writer's rule refuses never reaches sign-in;
+    the run dies with the writer's own one-line reason."""
+    from ops_metric_harvest import cli
+    url, fixture, calls, control = clustered
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    mark = len(calls)
+    code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
+                     'OMH_TEST_PASSWORD', '--out', str(tmp_path / 'harvest'), '--metrics',
+                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     '--days', '1', '--name', '../evil'])
+    captured = capsys.readouterr()
+    assert code == 1
+    assert "stem '../evil': use letters, digits, dot, dash, underscore and space only" \
+        in captured.err
+    assert calls[mark:] == []  # refused before sign-in
+    assert not (tmp_path / 'harvest').exists()
+
+
 def test_a_dangling_symlink_named_like_the_zip_refuses_the_run(clustered, tmp_path,
                                                                capsys, monkeypatch):
     """Finding 6: a dangling symlink named STEM.zip still names the path the

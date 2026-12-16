@@ -220,6 +220,13 @@ def _run(args):
     if not 1 <= args.days <= 366:
         print('--days must be between 1 and 366.', file=sys.stderr)
         return 1
+    # Finding 10: the writer's stem rule refuses some names; a refused stem
+    # is a usage error, caught before sign-in like every other one.
+    from ops_metric_harvest.oie_export import _STEM
+    if not _STEM.fullmatch(stem):
+        print(f'stem {stem!r}: use letters, digits, dot, dash, underscore and space only',
+              file=sys.stderr)
+        return 1
     # Step 3.1: the metrics file is read before signing in, and an existing
     # output - a previous ZIP of any status or a run folder - is refused.
     try:
