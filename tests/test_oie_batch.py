@@ -586,3 +586,38 @@ def test_days_outside_1_to_366_is_a_one_line_error_before_sign_in(days, clustere
     assert captured.err.strip() and '\n' not in captured.err.strip()
     assert len(calls) == mark  # refused before sign-in
     assert not out.exists()
+
+
+def test_an_early_failure_writes_failed_provenance_exactly_as_scope_does(clustered, tmp_path,
+                                                                         capsys, monkeypatch):
+    """Finding 9: when the scope walk fails early in `run`, provenance.json is
+    written with scope_status FAILED - on a failed inventory request and on a
+    failed sign-in, just as `scope` does."""
+    from ops_metric_harvest import cli
+    url, fixture, calls, control = clustered
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    # A 403 on the inventory request: the run fails early, the record says FAILED.
+    control['failure'] = (lambda method, path, body: method == 'GET'
+                          and path.startswith('/resources'), 403, 'Forbidden')
+    out = tmp_path / 'harvest'
+    code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
+                     'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
+                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     '--days', '1', '--name', 'harvest'])
+    control['failure'] = None
+    assert code == 1
+    provenance = json.loads((out / 'provenance.json').read_text(encoding='utf-8'))
+    assert provenance['scope_status'] == 'FAILED'
+    assert provenance['scope_details'] and all(line for line in provenance['scope_details'])
+    # And a failed sign-in records FAILED too, as in `scope`.
+    control['failure'] = ('/auth/token/acquire', 401, 'Unauthorized')
+    out2 = tmp_path / 'signin'
+    code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
+                     'OMH_TEST_PASSWORD', '--out', str(out2), '--metrics',
+                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     '--days', '1', '--name', 'harvest'])
+    control['failure'] = None
+    assert code == 1
+    provenance = json.loads((out2 / 'provenance.json').read_text(encoding='utf-8'))
+    assert provenance['scope_status'] == 'FAILED'
+    assert provenance['scope_details'] == ['sign-in failed']

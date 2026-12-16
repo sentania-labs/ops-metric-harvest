@@ -255,6 +255,8 @@ def _run(args):
     _clear_stale_scope_files(out)
     client = _connect(args)
     if client is None:
+        # Finding 9: as `scope` does, a sign-in failure still records FAILED.
+        _write_failed_provenance(args, selectors, 'sign-in failed')
         return 1
     try:
         # Finding 3: the server may reflect credentials back in its metadata.
@@ -300,9 +302,13 @@ def _run(args):
         return 0 if complete and not summary['failed'] and not summary['not_attempted'] else 1
     except ClusterSelectorError as exc:
         print(str(exc), file=sys.stderr)
+        # Finding 9: the record says FAILED, exactly as `scope` does.
+        _write_failed_provenance(args, selectors, str(exc))
         return 1
     except OpsClientError as exc:
-        print(failure_line(exc), file=sys.stderr)
+        note = failure_line(exc)
+        print(note, file=sys.stderr)
+        _write_failed_provenance(args, selectors, note)
         return 1
     finally:
         client.release_token()
