@@ -621,3 +621,151 @@ def test_an_early_failure_writes_failed_provenance_exactly_as_scope_does(cluster
     provenance = json.loads((out2 / 'provenance.json').read_text(encoding='utf-8'))
     assert provenance['scope_status'] == 'FAILED'
     assert provenance['scope_details'] == ['sign-in failed']
+
+
+# ---------------------------------------------------------------------------
+# Rules the review confirmed but no test proved (fix round, item 7).
+# ---------------------------------------------------------------------------
+
+VM_A = "00000000-0000-4000-8000-0000000000aa"
+VM_B = "00000000-0000-4000-8000-0000000000bb"
+
+
+def test_a_sample_at_the_unit_edges_lands_in_its_own_day(tmp_path):
+    """7a: a sample stamped exactly at the unit's begin is kept; one stamped
+    exactly at its end belongs to the next day and is dropped."""
+    from ops_metric_harvest.oie_csv import format_timestamp
+    with serve_fixture() as (url, fixture, calls, control):
+        session = Session(url, retries=1)
+        session.login('invented-operator', 'invented-password', 'Local Users')
+        obj = _vm_object(session)
+        unit = _day_unit(session, obj)
+        begin, end = unit["begin"], unit["end"]
+        control['override'] = (
+            lambda method, path, body: path == '/resources/stats/query',
+            {"values": [{"resourceId": obj["identifier"], "stat-list": {"stat": [
+                {"statKey": {"key": "cpu|usage_average"},
+                 "timestamps": [begin, end, end - 1], "data": [1.0, 2.0, 3.0],
+                 "rollUpType": "AVG", "intervalUnit": {"intervalType": "MINUTES",
+                                                       "quantifier": 5}}]}}]})
+        fetch_metric_unit(session.client, unit, str(tmp_path))
+        rows = _csv_rows(str(tmp_path), unit)
+        assert [r["timestamp"] for r in rows] == [format_timestamp(begin),
+                                                  format_timestamp(end - 1)]
+        session.logout()
+
+
+def test_the_csv_is_renamed_before_the_json(tmp_path, monkeypatch):
+    """7b: the CSV lands first and the JSON sidecar last, so the JSON is the
+    done marker; the order of the renames is the proof."""
+    with serve_fixture() as (url, fixture, calls, control):
+        session = Session(url, retries=1)
+        session.login('invented-operator', 'invented-password', 'Local Users')
+        obj = _vm_object(session)
+        unit = _day_unit(session, obj)
+        order = []
+        real_replace = os.replace
+
+        def spy(src, dst, *args, **kwargs):
+            order.append(dst)
+            return real_replace(src, dst, *args, **kwargs)
+
+        monkeypatch.setattr(os, 'replace', spy)
+        fetch_metric_unit(session.client, unit, str(tmp_path))
+        monkeypatch.undo()
+        assert order == [str(tmp_path / (unit["id"] + ".csv")),
+                         str(tmp_path / (unit["id"] + ".json"))]
+        session.logout()
+
+
+def test_units_are_requested_in_plan_order(tmp_path):
+    """7c: the units go out one at a time in plan order; each request body
+    names exactly its own unit's objects, keys and window."""
+    from ops_metric_harvest.oie_batch import run_metric_units
+    units = [{"id": f"u-{n}", "objects": [f"obj-{n}"], "keys": [f"k{n}|x"],
+              "begin": n * DAY_MS, "end": (n + 1) * DAY_MS} for n in range(3)]
+    bodies = []
+
+    class Client:
+        def _request(self, method, path, body=None):
+            bodies.append(dict(body))
+            return {"values": []}
+
+    summary = run_metric_units(Client(), {"units": units}, str(tmp_path))
+    assert summary == {"done": 3, "failed": 0, "not_attempted": 0, "samples": 0}
+    assert len(bodies) == 3
+    for unit, body in zip(units, bodies):
+        assert body["resourceId"] == unit["objects"]
+        assert body["statKey"] == unit["keys"]
+        assert (body["begin"], body["end"]) == (unit["begin"], unit["end"])
+
+
+def test_rows_are_sorted_by_object_key_and_time_whatever_the_answer_order(tmp_path):
+    """7d: the answer arrives scrambled - another object first, keys and
+    timestamps reversed - and the unit file still sorts by (object, key,
+    timestamp)."""
+    with serve_fixture() as (url, fixture, calls, control):
+        session = Session(url, retries=1)
+        session.login('invented-operator', 'invented-password', 'Local Users')
+        unit = {"id": "metrics-sort", "begin": EPOCH_MS, "end": EPOCH_MS + DAY_MS,
+                "kind": "VirtualMachine", "keys": ["cpu|usage_average", "mem|usage_average"],
+                "objects": [VM_B, VM_A]}
+        def stat(key, stamps, vals):
+            return {"statKey": {"key": key}, "timestamps": stamps, "data": vals,
+                    "rollUpType": "AVG", "intervalUnit": {"intervalType": "MINUTES",
+                                                          "quantifier": 5}}
+        t0, t1, t2 = EPOCH_MS, EPOCH_MS + 300000, EPOCH_MS + 600000
+        control['override'] = (
+            lambda method, path, body: path == '/resources/stats/query',
+            {"values": [
+                {"resourceId": VM_B, "stat-list": {"stat": [
+                    stat("mem|usage_average", [t1], [2.0]),
+                    stat("cpu|usage_average", [t1, t0], [4.0, 3.0])]}},
+                {"resourceId": VM_A, "stat-list": {"stat": [
+                    stat("cpu|usage_average", [t2], [1.0])]}},
+            ]})
+        fetch_metric_unit(session.client, unit, str(tmp_path))
+        rows = _csv_rows(str(tmp_path), unit)
+        keys = [(r["object_id"], r["stat_key"], r["timestamp"]) for r in rows]
+        assert keys == sorted(keys)
+        assert keys == [(VM_A, "cpu|usage_average", rows[0]["timestamp"]),
+                        (VM_B, "cpu|usage_average", rows[1]["timestamp"]),
+                        (VM_B, "cpu|usage_average", rows[2]["timestamp"]),
+                        (VM_B, "mem|usage_average", rows[3]["timestamp"])]
+        session.logout()
+
+
+def test_a_partial_scope_exits_one_even_when_every_unit_is_done(clustered, tmp_path, capsys,
+                                                                monkeypatch):
+    """7e: a failed cluster query makes the scope PARTIAL; the units all finish
+    anyway, and the run still exits 1."""
+    from ops_metric_harvest import cli
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    control['failure'] = (lambda method, path, body: path == '/resources/bulk/relationships',
+                          403, 'Forbidden')
+    out = tmp_path / 'harvest'
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
+                     'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
+                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     '--days', '1', '--name', 'harvest'])
+    captured = capsys.readouterr()
+    control['failure'] = None
+    assert code == 1
+    provenance = json.loads((out / 'provenance.json').read_text(encoding='utf-8'))
+    assert provenance['scope_status'] == 'PARTIAL'
+    with open(out / 'harvest.run' / 'plan.json', encoding='utf-8') as handle:
+        plan = json.load(handle)
+    sidecars = [name for name in os.listdir(out / 'harvest.run' / 'units')
+                if name.endswith('.json')]
+    assert len(sidecars) == len(plan['units'])  # every unit is done
+    assert '0 failed, 0 not attempted' in captured.out.splitlines()[-1]
+
+
+def test_a_budget_below_one_objects_samples_still_cuts_chunks_of_one():
+    """7f: with a budget too small for one object's samples, the chunk size is
+    still 1, never 0."""
+    plan = build_plan(_objects("a", "b", "c"), {"VirtualMachine": ["cpu|usage_average"]},
+                      DAY_MS, days=1, sample_budget=1)
+    assert plan["kinds"]["VirtualMachine"]["chunks"] == [["a"], ["b"], ["c"]]
