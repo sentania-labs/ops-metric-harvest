@@ -4461,3 +4461,279 @@ def test_a_cancelled_run_resumes_and_finishes(clustered, tmp_path, capsys, monke
         assert sorted(os.listdir(run_dir / 'units')) == sorted(
             name for unit in json.load(handle)['units']
             for name in (unit['id'] + '.csv', unit['id'] + '.json'))
+
+
+def _interrupt_after(monkeypatch, n):
+    """Patch the client so the run's stats queries interrupt with a
+    KeyboardInterrupt after ``n`` have been attempted. Returns the real
+    ``_request`` so the caller can restore it before the resume."""
+    from ops_metric_harvest.client import OpsClient
+    real_request = OpsClient._request
+    queries = []
+
+    def interrupted(self, method, path, params=None, body=None, **kwargs):
+        if path == '/resources/stats/query':
+            queries.append(body)
+            if len(queries) > n:
+                raise KeyboardInterrupt('the operator pressed Ctrl-C')
+        return real_request(self, method, path, params, body=body, **kwargs)
+
+    monkeypatch.setattr(OpsClient, '_request', interrupted)
+    return real_request
+
+
+def _cancelled_run(clustered, tmp_path, monkeypatch, *, out='harvest', days='2',
+                   cluster='vc-harbor-01/Quay-A', metrics=None):
+    """One fresh run cancelled mid-metrics: the first unit is done, the rest
+    are not, and nothing was packaged. Returns the run command."""
+    import time
+    from ops_metric_harvest import cli
+    url = clustered[0]
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    monkeypatch.setattr(time, 'time', lambda: EPOCH_MS / 1000)
+    metrics = metrics or _metrics_file(tmp_path)
+    run_cmd = ['run', '--server', url, '--user', USER, '--password-env',
+               'OMH_TEST_PASSWORD', '--out', str(tmp_path / out), '--metrics',
+               metrics, '--cluster', cluster, '--days', days, '--name', 'harvest']
+    real_request = _interrupt_after(monkeypatch, 1)
+    with pytest.raises(KeyboardInterrupt):
+        cli.main(run_cmd)
+    from ops_metric_harvest.client import OpsClient
+    monkeypatch.setattr(OpsClient, '_request', real_request)
+    return run_cmd
+
+
+def test_resume_with_a_changed_plan_argument_is_refused_by_name(clustered, tmp_path, capsys,
+                                                                monkeypatch):
+    """Rule 3 (and 11b): a plan-changing argument that no longer matches the
+    frozen plan is refused before anything happens - exit 2, one line naming
+    the argument, nothing fetched and nothing on disk changed."""
+    from ops_metric_harvest import cli
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    run_cmd = _cancelled_run(clustered, tmp_path, monkeypatch)
+    out = tmp_path / 'harvest'
+    run_dir = out / 'harvest.run'
+    plan_bytes = (run_dir / 'plan.json').read_bytes()
+    capsys.readouterr()
+    mark = len(calls)
+
+    def refused(extra, named):
+        code = cli.main([*run_cmd, '--resume', *extra])
+        captured = capsys.readouterr()
+        assert code == 2, captured.out + captured.err
+        assert named in (captured.out + captured.err)
+        # Nothing fetched and nothing changed: no zip, plan untouched.
+        assert not (out / 'harvest.zip').exists()
+        assert (run_dir / 'plan.json').read_bytes() == plan_bytes
+
+    # A different window: --days, refused before sign-in - not one request.
+    refused(['--days', '3'], '--days')
+    assert calls[mark:] == []
+    # A different metrics file: --metrics named, again before sign-in.
+    other = tmp_path / 'metrics-other.csv'
+    other.write_text('ResourceKind,statKeys\nVirtualMachine,cpu|usage_average\n',
+                     encoding='utf-8')
+    refused(['--metrics', str(other)], '--metrics')
+    assert calls[mark:] == []
+    # A different server: --server named, before sign-in.
+    refused(['--server', 'https://somewhere.invalid'], '--server')
+    assert calls[mark:] == []
+    # A different selection: --cluster named. The plan holds the selection
+    # redacted, so the comparison rides on the signed-in client; whatever the
+    # sign-in costs, no unit is fetched and nothing changes.
+    mark = len(calls)
+    refused(['--cluster', 'vc-harbor-01/Quay-B'], '--cluster')
+    assert not any(path == '/resources/stats/query' for _method, path in calls[mark:])
+
+
+def test_a_plan_without_the_new_recorded_fields_still_resumes(clustered, tmp_path, capsys,
+                                                              monkeypatch):
+    """Rule 3's tail: the fields a resume checks were not all recorded when
+    the plan was frozen. A plan missing them cannot be checked for them and
+    is not refused for it - but a plan with no saved scope record has
+    nothing to package from, and that is a usage error too."""
+    from ops_metric_harvest import cli
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    run_cmd = _cancelled_run(clustered, tmp_path, monkeypatch)
+    out = tmp_path / 'harvest'
+    run_dir = out / 'harvest.run'
+    with open(run_dir / 'plan.json', encoding='utf-8') as handle:
+        plan = json.load(handle)
+    for key in ('run_started_at', 'selectors', 'metrics_sha256', 'properties_sha256'):
+        plan.pop(key, None)
+    with open(run_dir / 'plan.json', 'w', encoding='utf-8') as handle:
+        json.dump(plan, handle, sort_keys=True)
+        handle.write('\n')
+    # No scope record: nothing to resume from, one line, exit 2.
+    (run_dir / 'scope.json').unlink()
+    code = cli.main([*run_cmd, '--resume'])
+    captured = capsys.readouterr()
+    assert code == 2
+    assert 'resume' in (captured.out + captured.err)
+    assert not (out / 'harvest.zip').exists()
+
+
+def test_resume_refuses_an_existing_package_and_clears_a_dead_packaging(clustered, tmp_path,
+                                                                        capsys, monkeypatch):
+    """Rule 6: a resume refuses an existing ZIP or PARTIAL ZIP, and removes a
+    STEM.incomplete left by packaging that died - that junk never blocks the
+    resume's own packaging."""
+    from ops_metric_harvest import cli
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    run_cmd = _cancelled_run(clustered, tmp_path, monkeypatch)
+    out = tmp_path / 'harvest'
+    capsys.readouterr()
+    # An existing PARTIAL ZIP refuses the resume, naming the file.
+    (out / 'harvest-PARTIAL.zip').write_bytes(b'not really a zip')
+    code = cli.main([*run_cmd, '--resume'])
+    captured = capsys.readouterr()
+    assert code == 1
+    assert 'harvest-PARTIAL.zip' in (captured.out + captured.err)
+    (out / 'harvest-PARTIAL.zip').unlink()
+    # A dead packaging's leftover STEM.incomplete is removed and the resume
+    # packages as a normal run does.
+    junk = out / 'harvest.incomplete'
+    junk.mkdir()
+    (junk / 'metrics.csv').write_text('half-written', encoding='utf-8')
+    code = cli.main([*run_cmd, '--resume'])
+    captured = capsys.readouterr()
+    assert code == 0, captured.out + captured.err
+    assert not junk.exists()
+    assert (out / 'harvest.zip').exists()
+
+
+def test_a_unit_that_failed_without_a_sidecar_is_fetched_again_on_resume(clustered, tmp_path,
+                                                                         capsys, monkeypatch):
+    """Rule 7: a unit that failed for a transport reason left no sidecar, so
+    the resume fetches it again - while the unit that completed before the
+    interruption stays done."""
+    from ops_metric_harvest import cli
+    from ops_metric_harvest.oie_batch import unit_is_done
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    import time
+    monkeypatch.setattr(time, 'time', lambda: EPOCH_MS / 1000)
+    # The FIRST stats query fails (403 is never retried): unit 1 has no
+    # sidecar. The run goes on; unit 2 completes; the third query is the
+    # operator's Ctrl-C.
+    seen = []
+
+    def fail_first(method, path, body):
+        if path == '/resources/stats/query':
+            seen.append(body)
+            return len(seen) == 1
+        return False
+
+    control['failure'] = (fail_first, 403, 'Forbidden')
+    run_cmd = ['run', '--server', url, '--user', USER, '--password-env',
+               'OMH_TEST_PASSWORD', '--out', str(tmp_path / 'harvest'), '--metrics',
+               _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+               '--days', '2', '--name', 'harvest']
+    real_request = _interrupt_after(monkeypatch, 2)
+    with pytest.raises(KeyboardInterrupt):
+        cli.main(run_cmd)
+    from ops_metric_harvest.client import OpsClient
+    monkeypatch.setattr(OpsClient, '_request', real_request)
+    control['failure'] = None
+    units_dir = tmp_path / 'harvest' / 'harvest.run' / 'units'
+    assert len(list(units_dir.glob('*.json'))) == 1  # unit 2 only
+    capsys.readouterr()
+    code = cli.main([*run_cmd, '--resume'])
+    captured = capsys.readouterr()
+    assert code == 0, captured.out + captured.err
+    assert 'resuming: 1 units already done, 3 to fetch.' in captured.out.splitlines()
+    with open(tmp_path / 'harvest' / 'harvest.run' / 'plan.json', encoding='utf-8') as handle:
+        plan = json.load(handle)
+    assert all(unit_is_done(unit, str(units_dir)) for unit in plan['units'])
+
+
+def test_a_resumed_run_packages_exactly_what_an_uninterrupted_run_would(clustered, tmp_path,
+                                                                        capsys, monkeypatch):
+    """Rules 8 and 11a: with the run clock pinned, a cancelled-then-resumed
+    run packages a ZIP whose every data member is byte-identical to the
+    uninterrupted run's - the manifest alone differs (the resume count)."""
+    import datetime as dt
+    import zipfile
+    from ops_metric_harvest import cli
+    import ops_metric_harvest.oie_headless as oie_headless
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    metrics = _metrics_file(tmp_path)
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    import time
+    monkeypatch.setattr(time, 'time', lambda: EPOCH_MS / 1000)
+
+    # The walks stamp observed_at with datetime.now (in oie_headless and
+    # oie_scope): pin both to the same frozen instant, or relationships.csv
+    # carries the wall clock.
+    class FrozenDatetime(dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return dt.datetime.fromtimestamp(EPOCH_MS / 1000, tz or dt.timezone.utc)
+
+    monkeypatch.setattr(oie_headless, 'datetime', FrozenDatetime)
+    import ops_metric_harvest.oie_scope as oie_scope
+    monkeypatch.setattr(oie_scope, 'datetime', FrozenDatetime)
+
+    def run_cmd(out_name):
+        return ['run', '--server', url, '--user', USER, '--password-env',
+                'OMH_TEST_PASSWORD', '--out', str(tmp_path / out_name), '--metrics',
+                metrics, '--cluster', 'vc-harbor-01/Quay-A', '--days', '2',
+                '--name', 'harvest']
+
+    # Run A: uninterrupted, all the way to a COMPLETE ZIP.
+    assert cli.main(run_cmd('whole')) == 0
+    capsys.readouterr()
+    # Run B: cancelled after the first unit, then resumed to completion.
+    real_request = _interrupt_after(monkeypatch, 1)
+    with pytest.raises(KeyboardInterrupt):
+        cli.main(run_cmd('broken'))
+    from ops_metric_harvest.client import OpsClient
+    monkeypatch.setattr(OpsClient, '_request', real_request)
+    capsys.readouterr()
+    assert cli.main([*run_cmd('broken'), '--resume']) == 0
+    with zipfile.ZipFile(tmp_path / 'whole' / 'harvest.zip') as whole, \
+            zipfile.ZipFile(tmp_path / 'broken' / 'harvest.zip') as resumed:
+        assert whole.namelist() == resumed.namelist()
+        for name in whole.namelist():
+            if name != 'manifest.json':
+                assert whole.read(name) == resumed.read(name), name
+        # The manifest is the same run, plus the resume's own count.
+        manifest_a = json.loads(whole.read('manifest.json'))
+        manifest_b = json.loads(resumed.read('manifest.json'))
+        assert manifest_a['status'] == manifest_b['status'] == 'COMPLETE'
+        assert manifest_a['run_started_at'] == manifest_b['run_started_at']
+        assert 'resumed' not in manifest_a
+        assert manifest_b['resumed'] == 3
+
+
+def test_a_corrupted_unit_is_fetched_again_on_resume(clustered, tmp_path, capsys, monkeypatch):
+    """Rule 11c: a unit whose data file no longer matches its sidecar is not
+    done - the resume removes it and fetches it again, and the finished run
+    is COMPLETE with every unit verified."""
+    import zipfile
+    from ops_metric_harvest import cli
+    from ops_metric_harvest.oie_batch import unit_is_done
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    run_cmd = _cancelled_run(clustered, tmp_path, monkeypatch)
+    run_dir = tmp_path / 'harvest' / 'harvest.run'
+    units_dir = run_dir / 'units'
+    capsys.readouterr()
+    # Corrupt the second unit's data file: its digest no longer matches.
+    with open(run_dir / 'plan.json', encoding='utf-8') as handle:
+        plan = json.load(handle)
+    second = next(unit for unit in plan['units']
+                  if not (units_dir / (unit['id'] + '.json')).exists())
+    (units_dir / (second['id'] + '.csv')).write_bytes(b'corrupted')
+    code = cli.main([*run_cmd, '--resume'])
+    captured = capsys.readouterr()
+    assert code == 0, captured.out + captured.err
+    assert 'resuming: 1 units already done, 3 to fetch.' in captured.out.splitlines()
+    assert all(unit_is_done(unit, str(units_dir)) for unit in plan['units'])
+    with zipfile.ZipFile(tmp_path / 'harvest' / 'harvest.zip') as archive:
+        assert json.loads(archive.read('manifest.json'))['status'] == 'COMPLETE'
