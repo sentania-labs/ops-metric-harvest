@@ -479,13 +479,30 @@ def walk_scope(client: OpsClient, clusters: List[ClusterRow],
     inferred_hosts: List[dict] = []
     for cluster in ordered:
         scope = scopes[cluster.resource_id]
-        templates = find_templates(client, scope, cluster, vm_rows, adapters,
-                                   exclude=observed_vms)
+        try:
+            templates = find_templates(client, scope, cluster, vm_rows, adapters,
+                                       exclude=observed_vms)
+        except SessionExpiredError:
+            raise
+        except OpsClientError as exc:
+            # A failed template query marks the cluster incomplete, like any
+            # failed relationship query; the walk still writes what it saw.
+            scope.failures.append(RelationshipFailure(cluster.resource_id,
+                                                      "TEMPLATE_PROPERTIES", str(exc)))
+            templates = {}
         inferred_hosts.extend(merge_templates(scope, cluster, templates))
         walk_template_datastores(client, cluster, scope, templates)
         # One row per virtual machine: an object belongs to the first cluster
         # in canonical order that holds it, never to two.
-        for row in crosswalk_rows(client, scope, cluster, vm_rows, templates):
+        try:
+            rows = crosswalk_rows(client, scope, cluster, vm_rows, templates)
+        except SessionExpiredError:
+            raise
+        except OpsClientError as exc:
+            scope.failures.append(RelationshipFailure(cluster.resource_id,
+                                                      "VM_PROPERTIES", str(exc)))
+            rows = []
+        for row in rows:
             if row["vm_resource_id"] in seen_vms:
                 continue
             seen_vms.add(row["vm_resource_id"])

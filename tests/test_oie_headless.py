@@ -518,3 +518,42 @@ def test_an_observed_host_beats_the_inferred_one_whatever_the_selection_order(es
     for key in records['ab']:
         if key != 'selectors':
             assert records['ab'][key] == records['ba'][key], key
+
+
+def test_cli_scope_marks_a_failed_scope_partial_and_exits_non_zero(estate, tmp_path, capsys,
+                                                                  monkeypatch):
+    """Rule 7: a 403 on one cluster's CHILD query - exit 1, the cluster named on
+    stderr, and scope_status PARTIAL in provenance.json."""
+    url, _, _, control = estate
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    made = OpsClient(url, retries=1)
+    made.login(USER, PASSWORD, 'Local Users')
+    try:
+        inventory, _payloads = cluster_inventory(made)
+        second = [c for c in inventory
+                  if (c.vcenter_name, c.cluster_name) == ('vc-harbor-02', 'Quay-A')][0]
+    finally:
+        made.release_token()
+    control['failure'] = (lambda command, path, body:
+                          path == '/resources/bulk/relationships'
+                          and second.resource_id in (body.get('resourceIds') or []),
+                          403, 'Forbidden')
+    out = tmp_path / 'partial'
+    try:
+        code = cli.main(['scope', '--server', url, '--user', USER,
+                         '--password-env', 'OMH_TEST_PASSWORD', '--out', str(out),
+                         '--cluster', 'vc-harbor-01/Quay-A',
+                         '--cluster', 'vc-harbor-02/Quay-A'])
+    finally:
+        control['failure'] = None
+    captured = capsys.readouterr()
+    assert code == 1, captured.out + captured.err
+    # The failed cluster is named, and nothing claims COMPLETE.
+    assert 'vc-harbor-02/Quay-A' in captured.out + captured.err
+    assert 'COMPLETE' not in captured.out.replace('PARTIAL', '')
+    record = json.loads((out / 'provenance.json').read_text(encoding='utf-8'))
+    assert record['scope_status'] == 'PARTIAL'
+    assert record['failed_clusters'] == ['vc-harbor-02/Quay-A']
+    # The healthy cluster's rows still ship.
+    rows = read_csv(str(out / 'vm-crosswalk.csv'))
+    assert {row['vcenter_name'] for row in rows} == {'vc-harbor-01'}
