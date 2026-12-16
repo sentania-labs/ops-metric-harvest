@@ -136,8 +136,30 @@ def test_an_empty_answer_is_a_finished_unit(tmp_path):
         unit = _day_unit(session, obj)
         control['override'] = (lambda method, path, body: path == '/resources/stats/query', {"values": []})
         sidecar = fetch_metric_unit(session.client, unit, str(tmp_path))
-        assert sidecar == {"rows": 0, "sha256": sidecar["sha256"], "pairs": []}
+        assert sidecar["rows"] == 0 and sidecar["pairs"] == [] and sidecar["sha256"]
         assert _csv_rows(str(tmp_path), unit) == []
+        session.logout()
+
+
+def test_the_sidecar_records_the_answer_size_and_the_request_time(tmp_path):
+    """Item 9: the sidecar also carries response_bytes - the size of the
+    answer body - and seconds, the time the request took. Neither is part of
+    the CSV and neither changes its sha256."""
+    with serve_fixture() as (url, fixture, calls, control):
+        session = Session(url, retries=1)
+        session.login('invented-operator', 'invented-password', 'Local Users')
+        obj = _vm_object(session)
+        unit = _day_unit(session, obj)
+        answer = {"values": []}
+        control['override'] = (lambda method, path, body: path == '/resources/stats/query', answer)
+        sidecar = fetch_metric_unit(session.client, unit, str(tmp_path))
+        assert isinstance(sidecar["response_bytes"], int)
+        assert sidecar["response_bytes"] == len(json.dumps(answer).encode("utf-8"))
+        assert isinstance(sidecar["seconds"], float) and sidecar["seconds"] >= 0.0
+        # The CSV hash covers the CSV alone: the two new keys change nothing.
+        digest = hashlib.sha256(open(os.path.join(str(tmp_path), unit["id"] + ".csv"),
+                                     "rb").read()).hexdigest()
+        assert sidecar["sha256"] == digest
         session.logout()
 
 

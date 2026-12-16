@@ -10,6 +10,7 @@ from __future__ import annotations
 import csv
 import json
 import os
+import time
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -116,7 +117,9 @@ def fetch_metric_unit(client: Any, unit: Dict[str, Any], directory: str) -> Dict
     stem = os.path.join(directory, unit["id"])
     csv_tmp, json_tmp, csv_path, json_path = stem + ".csv.tmp", stem + ".json.tmp", stem + ".csv", stem + ".json"
     try:
+        started = time.perf_counter()
         answer = client._request("POST", "/resources/stats/query", body=body)
+        seconds = time.perf_counter() - started
         # Only {"values": [...]} is a stats answer: a missing or wrong-shaped
         # envelope is a failed unit, never an empty one. {"values": []} is the
         # captured valid empty.
@@ -172,7 +175,12 @@ def fetch_metric_unit(client: Any, unit: Dict[str, Any], directory: str) -> Dict
                           "first_timestamp": stamps[0], "last_timestamp": stamps[-1],
                           "conflicts": conflicts, "gap_histogram": histogram})
         digest = writer.close()
-        sidecar = {"rows": writer.rows, "sha256": digest, "pairs": pairs}
+        # Item 9: the answer's size and the request's time ride in the sidecar,
+        # outside the CSV, so neither changes its sha256. The client hands back
+        # the parsed answer, so the size is its JSON encoding.
+        sidecar = {"rows": writer.rows, "sha256": digest, "pairs": pairs,
+                   "response_bytes": len(json.dumps(answer).encode("utf-8")),
+                   "seconds": seconds}
         with open(json_tmp, "w", encoding="utf-8") as handle:
             json.dump(sidecar, handle, sort_keys=True)
             handle.write("\n")
