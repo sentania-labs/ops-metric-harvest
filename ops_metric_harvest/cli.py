@@ -13,6 +13,7 @@ from ops_metric_harvest.version import __version__
 def _connect(args):
     """Log in from the command line: user, password from an env var or a prompt."""
     from ops_metric_harvest.client import OpsClient, OpsClientError
+    from ops_metric_harvest.oie_scope import failure_line
 
     password = None
     if args.password_env:
@@ -30,7 +31,15 @@ def _connect(args):
     try:
         client.login(user, password, args.auth_source)
     except OpsClientError as exc:
-        print(str(exc), file=sys.stderr)
+        status = getattr(exc, 'status', None)
+        if status in (401, 403):
+            # A rejected sign-in is one line: the status and the step, never
+            # the server's response body.
+            print(f"HTTP {status} on {getattr(exc, 'method', 'POST')} "
+                  f"{getattr(exc, 'path', '/auth/token/acquire')}: sign-in failed",
+                  file=sys.stderr)
+        else:
+            print(failure_line(exc), file=sys.stderr)
         return None
     return client
 

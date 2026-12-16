@@ -236,6 +236,13 @@ class OpsClient:
                         if self.on_session_expired:
                             self.on_session_expired(err)
                         raise err from None
+                    if path == "/auth/token/acquire":
+                        # A sign-in error never carries the response body: a
+                        # server echoing credentials must not have them spread.
+                        msg = "Unauthorized: Invalid credentials" if e.code == 401 else "Forbidden: Access denied"
+                        raise self._annotate_failure(
+                            OpsAuthError(f"HTTP {e.code} on {method} {path}: {msg}"),
+                            e.code, method, path) from None
                     msg = "Unauthorized: Invalid credentials" if e.code == 401 else "Forbidden: Access denied"
                     raise self._annotate_failure(
                         OpsAuthError(f"HTTP {e.code} on {method} {path}: {msg}. Details: {clean}"),

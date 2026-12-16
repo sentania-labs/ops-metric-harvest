@@ -23,6 +23,7 @@ from ops_metric_harvest.oie_headless import (
 from tests.fixtures.oie_http import serve_fixture
 
 PASSWORD = 'invented-password'
+QUOTED_PASSWORD = 'invented-"quoted-password'
 USER = 'invented-operator'
 
 
@@ -127,6 +128,31 @@ def test_interactive_pick_lists_and_accepts_numbers(client):
 # ---------------------------------------------------------------------------
 # The clusters command
 # ---------------------------------------------------------------------------
+
+
+def test_sign_in_errors_never_print_the_response_body(estate, tmp_path, capsys, monkeypatch):
+    """Finding 1: a 403 on the token request whose body echoes a password
+    containing a double quote - the console gets the HTTP status and 'sign-in
+    failed', never the body, the password or its escaped form."""
+    url, _, _, control = estate
+    monkeypatch.setenv('OMH_TEST_PASSWORD', QUOTED_PASSWORD)
+    control['failure'] = ('/auth/token/acquire', 403, QUOTED_PASSWORD + ' echoed by the server')
+    argvs = [['clusters', '--server', url, '--user', USER, '--password-env', 'OMH_TEST_PASSWORD'],
+             ['scope', '--server', url, '--user', USER, '--password-env', 'OMH_TEST_PASSWORD',
+              '--out', str(tmp_path / 'signin')]]
+    try:
+        for argv in argvs:
+            code = cli.main(argv)
+            captured = capsys.readouterr()
+            text = captured.out + captured.err
+            assert code == 1, text
+            assert QUOTED_PASSWORD not in text
+            assert '\\"' not in text and 'echoed by the server' not in text
+            assert 'HTTP 403' in text and 'sign-in failed' in text
+            lines = [line for line in text.splitlines() if line.strip()]
+            assert len(lines) == 1, text
+    finally:
+        control['failure'] = None
 
 
 def test_cli_clusters_prints_and_writes_without_the_password(estate, tmp_path, capsys,
