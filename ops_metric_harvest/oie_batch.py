@@ -356,18 +356,16 @@ def build_coverage(plan: Dict[str, Any], units_dir: str, statkeys_dir: str,
             row["first_timestamp"] = min(pair["first_timestamp"] for _unit, pair in entries)
             row["last_timestamp"] = max(pair["last_timestamp"] for _unit, pair in entries)
             row["conflicts"] = sum(int(pair.get("conflicts") or 0) for _unit, pair in entries)
-            # The cadence: every within-unit spacing, plus one spacing across each
-            # pair of consecutive days that both hold samples for this pair.
+            # The cadence: every within-unit spacing, plus one spacing between
+            # each unit that holds samples and the NEXT unit in time that holds
+            # samples for the pair, even when empty days lie between them.
             histogram: Dict[int, int] = {}
             for _unit, pair in entries:
                 for spacing, count in (pair.get("gap_histogram") or {}).items():
                     histogram[int(spacing)] = histogram.get(int(spacing), 0) + int(count)
-            for index in range(len(holding) - 1):
-                here = next((pair for unit, pair in entries if unit is holding[index][0]), None)
-                there = next((pair for unit, pair in entries if unit is holding[index + 1][0]), None)
-                if here is None or there is None:
-                    continue
-                spacing = (int(there["first_timestamp"]) - int(here["last_timestamp"])) // 1000
+            for here, there in zip(entries, entries[1:]):
+                spacing = (int(there[1]["first_timestamp"])
+                           - int(here[1]["last_timestamp"])) // 1000
                 histogram[spacing] = histogram.get(spacing, 0) + 1
             if histogram:
                 # The modal spacing wins; a tie goes to the smaller (as oie_run.py

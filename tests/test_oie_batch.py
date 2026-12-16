@@ -1217,3 +1217,27 @@ def test_coverage_a_failed_chunk_leaves_the_other_chunks_pairs(tmp_path):
         (VM_A, "returned"), (VM_B, "failed")]
     assert rows[0]["samples"] == 1
     _assert_contract_rows(rows)
+
+
+def test_coverage_bridge_crosses_an_empty_day(tmp_path):
+    """Fix 2: the bridge goes between each unit that has samples for the pair
+    and the NEXT unit in time that has samples for it, even when empty days
+    lie between them: one sample at 00:04:59.999 on days 1 and 3, day 2
+    empty, leaves actual interval and largest gap both 172800 seconds."""
+    from ops_metric_harvest.oie_batch import build_coverage
+    units_dir, statkeys_dir = tmp_path / 'units', tmp_path / 'run'
+    units_dir.mkdir()
+    plan = _plan_for([VM_A], ["cpu|usage_average"], days=3)
+    _write_statkeys(str(statkeys_dir), VM_A, ["cpu|usage_average"])
+    day1, day2, day3 = plan["units"]
+    _write_sidecar(str(units_dir), day1,
+                   [_pair(VM_A, "cpu|usage_average", [day1["begin"] + 299999])])
+    _write_sidecar(str(units_dir), day2, [])  # fetched fine, nothing in it
+    _write_sidecar(str(units_dir), day3,
+                   [_pair(VM_A, "cpu|usage_average", [day3["begin"] + 299999])])
+    rows = build_coverage(plan, str(units_dir), str(statkeys_dir), {})
+    row = rows[0]
+    assert row["outcome"] == "returned" and row["samples"] == 2
+    assert row["actual_interval_seconds"] == 172800
+    assert row["largest_gap_seconds"] == 172800
+    _assert_contract_rows(rows)
