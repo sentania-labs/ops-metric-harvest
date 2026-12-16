@@ -1087,6 +1087,37 @@ def test_properties_for_one_object_arrive_in_the_envelope(server):
     assert by_key["summary|nics"] == ""
 
 
+def test_an_unknown_resource_404_carries_the_captured_error_body():
+    import json
+    import urllib.error
+    import urllib.request
+    from tests.fixtures.oie_http import serve_fixture
+    with serve_fixture() as (url, fixture, calls, control):
+        request = urllib.request.Request(url + "/suite-api/api/resources/stats?resourceId=vm-9999")
+        with pytest.raises(urllib.error.HTTPError) as caught:
+            urllib.request.urlopen(request)
+        assert caught.value.code == 404
+        # The captured 404 names the missing resources and carries the status
+        # twice; every 9.1.2 error body also carries the type.
+        assert json.loads(caught.value.read()) == {
+            "message": "The Resources vm-9999 were not found.",
+            "httpStatusCode": 404, "apiErrorCode": 404, "type": "Error"}
+
+
+def test_the_older_server_error_body_carries_no_type():
+    import json
+    import urllib.error
+    import urllib.request
+    from tests.fixtures.oie_http import serve_fixture
+    with serve_fixture(version="8.18.7") as (url, fixture, calls, control):
+        request = urllib.request.Request(url + "/suite-api/api/resources/stats?resourceId=vm-9999")
+        with pytest.raises(urllib.error.HTTPError) as caught:
+            urllib.request.urlopen(request)
+        assert json.loads(caught.value.read()) == {
+            "message": "The Resources vm-9999 were not found.",
+            "httpStatusCode": 404, "apiErrorCode": 404}
+
+
 def test_the_default_host_and_datastore_carry_string_and_numeric_properties(server):
     for identifier in ("host-0001", "ds-0001"):
         envelope = server.handle("GET", f"/resources/{identifier}/properties")

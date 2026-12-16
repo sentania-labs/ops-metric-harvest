@@ -142,8 +142,8 @@ def _legacy_row(row):
 
 
 @contextmanager
-def serve_fixture(size='small', delay=0, ssl_context=None):
-    fixture = make_server(size)
+def serve_fixture(size='small', delay=0, ssl_context=None, version="9.1.2"):
+    fixture = make_server(size, version=version)
     calls = []
     control = {'delay': delay, 'failure': None, 'shapes': set(), 'override': None,
                'stall': None, 'bodies': None}
@@ -193,7 +193,13 @@ def serve_fixture(size='small', delay=0, ssl_context=None):
                     raise FixtureError(*failure[1:])
                 data = fixture.handle(self.command, path, query, body)
             except FixtureError as exc:
-                status, headers, data = exc.status, exc.headers, {'message': exc.reason}
+                status, headers = exc.status, exc.headers
+                # Both captured error bodies repeat the status, and every 9.1.2
+                # error body carries the type; the 8.18.7 one does not.
+                data = {'message': exc.reason, 'httpStatusCode': exc.status,
+                        'apiErrorCode': exc.status}
+                if fixture.version != '8.18.7':
+                    data['type'] = 'Error'
             override = control['override']
             if override and override[0](self.command, path, body):
                 data = override[1]

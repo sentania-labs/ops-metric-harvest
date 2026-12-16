@@ -1692,7 +1692,7 @@ class FixtureServer:
         for identifier in ids:
             if _object_by_id(self.world, identifier) is None:
                 # GET answers an unknown resource with 404; the POST query ignores it.
-                raise FixtureError(404, identifier)
+                raise FixtureError(404, f"The Resources {identifier} were not found.")
         return self._stats_rows(ids, keys, begin, end, str(query.get("rollUpType", "NONE")),
                                 str(query.get("intervalType", "MINUTES") or "MINUTES"),
                                 int(query.get("intervalQuantifier", 1) or 1))
