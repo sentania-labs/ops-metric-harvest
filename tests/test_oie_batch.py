@@ -1123,3 +1123,97 @@ def test_build_coverage_cadence_tie_goes_to_the_smaller_spacing(tmp_path):
     assert rows[0]["actual_interval_seconds"] == 300
     assert rows[0]["largest_gap_seconds"] == 600
     _assert_contract_rows(rows)
+
+
+# ---------------------------------------------------------------------------
+# Coverage fixes, round 2: a pair belongs only to its own units.
+# ---------------------------------------------------------------------------
+
+
+def test_coverage_host_denial_leaves_vm_pairs_returned(tmp_path):
+    """Fix 1(a): one host key and one VM key, a 403 on the host stats request
+    only: the host pairs are denied, the VM pairs are returned."""
+    from ops_metric_harvest.oie_batch import build_coverage, run_metric_units
+    with serve_fixture() as (url, fixture, calls, control):
+        session = Session(url, retries=1)
+        session.login('invented-operator', 'invented-password', 'Local Users')
+        inv = Inventory(session.client)
+        vm = next(o for o in inv.search('web-01')
+                  if o['resourceKey']['resourceKindKey'] == 'VirtualMachine')
+        host = next(o for o in inv.search('esx-harbor', kind='HostSystem'))
+        # A 403 on the host's stats request only; 403 is never retried.
+        control['failure'] = (lambda method, path, body: (
+            path == '/resources/stats/query'
+            and host['identifier'] in (body or {}).get('resourceId', [])),
+            403, 'Forbidden')
+        plan = build_plan(
+            [{"id": host['identifier'], "adapter_kind": host['resourceKey']['adapterKindKey'],
+              "kind": "HostSystem"},
+             {"id": vm['identifier'], "adapter_kind": vm['resourceKey']['adapterKindKey'],
+              "kind": "VirtualMachine"}],
+            {"HostSystem": ["sys|uptime"], "VirtualMachine": ["cpu|usage_average"]},
+            EPOCH_MS, days=1)
+        units_dir = str(tmp_path / 'units')
+        os.makedirs(units_dir)
+        summary = run_metric_units(session.client, plan, units_dir)
+        assert summary["errors"], "the host unit must have failed"
+        rows = build_coverage(plan, units_dir, str(tmp_path / 'run'), summary["errors"])
+        control['failure'] = None
+        session.logout()
+    outcomes = {(row["field_key"], row["outcome"]) for row in rows}
+    assert ("sys|uptime", "denied") in outcomes
+    assert ("cpu|usage_average", "returned") in outcomes
+    assert not any(outcome in ("denied", "failed") for _key, outcome in outcomes
+                   if _key == "cpu|usage_average")
+    _assert_contract_rows(rows)
+
+
+def test_coverage_two_chunks_keep_their_own_midnight_gap(tmp_path):
+    """Fix 1(b): two VM chunks and two days; an unrelated chunk sits between
+    each pair's own units in plan order. The 7500-second midnight hole is
+    measured for every pair, and only from the pair's own units."""
+    from ops_metric_harvest.oie_batch import build_coverage
+    units_dir, statkeys_dir = tmp_path / 'units', tmp_path / 'run'
+    units_dir.mkdir()
+    # One object per chunk: the budget fits a single object's day.
+    plan = build_plan(_objects(VM_A, VM_B), {"VirtualMachine": ["cpu|usage_average"]},
+                      EPOCH_MS, days=2, sample_budget=288)
+    assert len(plan['units']) == 4
+    for object_id in (VM_A, VM_B):
+        _write_statkeys(str(statkeys_dir), object_id, ["cpu|usage_average"])
+    day1, day2 = plan['units'][0], plan['units'][2]
+    day1_stamps = [day1['begin'] + k * 300000 + 299999 for k in range(1, 276)]
+    day2_stamps = [day2['begin'] + k * 300000 + 3899999 for k in range(0, 10)]
+    for number, unit in enumerate(plan['units']):
+        obj = VM_A if number % 2 == 0 else VM_B
+        stamps = day1_stamps if number < 2 else day2_stamps
+        _write_sidecar(str(units_dir), unit, [_pair(obj, "cpu|usage_average", stamps)])
+    rows = build_coverage(plan, str(units_dir), str(statkeys_dir), {})
+    assert len(rows) == 2
+    for row in rows:
+        assert row["outcome"] == "returned"
+        assert row["largest_gap_seconds"] == 7500
+        assert row["actual_interval_seconds"] == 300
+    _assert_contract_rows(rows)
+
+
+def test_coverage_a_failed_chunk_leaves_the_other_chunks_pairs(tmp_path):
+    """Fix 1(c): a 404 on one chunk does not change the pairs in another
+    chunk: those stay returned, whatever the failed chunk's state."""
+    from ops_metric_harvest.oie_batch import build_coverage
+    units_dir, statkeys_dir = tmp_path / 'units', tmp_path / 'run'
+    units_dir.mkdir()
+    plan = build_plan(_objects(VM_A, VM_B), {"VirtualMachine": ["cpu|usage_average"]},
+                      EPOCH_MS, days=1, sample_budget=288)
+    assert [unit['objects'] for unit in plan['units']] == [[VM_A], [VM_B]]
+    for object_id in (VM_A, VM_B):
+        _write_statkeys(str(statkeys_dir), object_id, ["cpu|usage_average"])
+    unit = plan['units'][0]
+    _write_sidecar(str(units_dir), unit,
+                   [_pair(VM_A, "cpu|usage_average", [unit['begin'] + 299999])])
+    rows = build_coverage(plan, str(units_dir), str(statkeys_dir),
+                          {plan['units'][1]['id']: 'failed'})
+    assert [(row["object_id"], row["outcome"]) for row in rows] == [
+        (VM_A, "returned"), (VM_B, "failed")]
+    assert rows[0]["samples"] == 1
+    _assert_contract_rows(rows)

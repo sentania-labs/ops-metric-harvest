@@ -327,7 +327,11 @@ def build_coverage(plan: Dict[str, Any], units_dir: str, statkeys_dir: str,
 
     rows: List[Dict[str, Any]] = []
     for object_id, key in pairs:
-        holding = [(unit, _unit_status(unit, sidecars, unit_errors)) for unit in plan["units"]]
+        # A pair belongs only to the units whose object list holds the object
+        # AND whose key list holds the key; units of other kinds or other
+        # chunks never affect it. Plan order is time order for a pair.
+        holding = [(unit, _unit_status(unit, sidecars, unit_errors)) for unit in plan["units"]
+                   if object_id in unit["objects"] and key in unit["keys"]]
         row: Dict[str, Any] = {"pass": 1, "object_id": object_id, "field_type": "metric",
                                "field_key": key, "requested_rollup": "AVG",
                                "requested_interval_seconds": INTERVAL_SECONDS}
