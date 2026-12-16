@@ -2305,3 +2305,28 @@ def test_a_wildcard_unit_redacts_a_held_secret_from_an_answered_name(tmp_path):
     assert "invented-password" not in open(os.path.join(str(tmp_path), unit["id"] + ".csv"),
                                            encoding="utf-8").read()
     assert sidecar["pairs"][0]["rows"] == 1
+
+
+def test_one_answered_property_writes_at_most_one_row(tmp_path):
+    """Finding 2: with two wildcard keys that differ only by case, one
+    answered property writes ONE row, however many keys it matches; each
+    matching key still counts it in the sidecar."""
+    from ops_metric_harvest.oie_batch import fetch_property_unit
+    answers = {
+        f"/resources/{VM_A}/properties": {"resourceId": VM_A, "property": [
+            {"name": "virtualDisk:scsi0:0|datastore", "value": "ds-one"},
+        ]},
+    }
+    client = _wildcard_client(answers)
+    unit = {"id": "propsw-VirtualMachine-001", "kind": "VirtualMachine",
+            "keys": ["virtualDisk:*|datastore", "VIRTUALDISK:*|DATASTORE"],
+            "objects": [VM_A], "wildcard": True}
+    sidecar = fetch_property_unit(client, unit, str(tmp_path), EPOCH_MS)
+    rows = _csv_rows(str(tmp_path), unit)
+    assert [(row["property_key"], row["value"]) for row in rows] == [
+        ("virtualDisk:scsi0:0|datastore", "ds-one")]
+    assert sidecar["rows"] == 1
+    assert sidecar["pairs"] == [
+        {"object_id": VM_A, "key": "virtualDisk:*|datastore", "rows": 1},
+        {"object_id": VM_A, "key": "VIRTUALDISK:*|DATASTORE", "rows": 1},
+    ]

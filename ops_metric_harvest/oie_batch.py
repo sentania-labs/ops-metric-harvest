@@ -309,14 +309,19 @@ def _fetch_wildcard_unit(client: Any, unit: Dict[str, Any], directory: str,
                     name = redact_secrets(name, secrets)
                     value = redact_secrets(value, secrets)
                 lowered = str(name).lower()
-                for key, (prefix, suffix) in zip(unit["keys"], patterns):
-                    if (lowered.startswith(prefix) and lowered.endswith(suffix)
-                            and len(lowered) > len(prefix) + len(suffix)):
-                        matched[key] += 1
-                        writer.write(**{"pass": 1, "object_id": object_id, "property_key": name,
-                                        "value": value, "source_type": "",
-                                        "observed_at": observed_at, "source_timestamp": None})
-                        rows += 1
+                hits = [(key, prefix, suffix) for key, (prefix, suffix) in zip(unit["keys"], patterns)
+                        if (lowered.startswith(prefix) and lowered.endswith(suffix)
+                            and len(lowered) > len(prefix) + len(suffix))]
+                for key, _prefix, _suffix in hits:
+                    matched[key] += 1
+                if hits:
+                    # One answered property writes at most ONE row, however
+                    # many of the unit's keys it matches; each matched key
+                    # still counts it.
+                    writer.write(**{"pass": 1, "object_id": object_id, "property_key": name,
+                                    "value": value, "source_type": "",
+                                    "observed_at": observed_at, "source_timestamp": None})
+                    rows += 1
             for key in unit["keys"]:
                 pairs.append({"object_id": object_id, "key": key, "rows": matched[key]})
         digest = writer.close()
