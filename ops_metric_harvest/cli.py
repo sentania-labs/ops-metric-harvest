@@ -10,11 +10,25 @@ from ops_metric_harvest.oie_contract import validate_recipe
 from ops_metric_harvest.version import __version__
 
 
+def _plain_http_allowed(server: str) -> bool:
+    """The GUI's rule: plain HTTP only for loopback, HTTPS everywhere else."""
+    from urllib.parse import urlsplit
+    parsed = urlsplit(server if '://' in server else 'https://' + server)
+    return parsed.scheme == 'https' or (parsed.scheme == 'http'
+                                        and parsed.hostname in ('127.0.0.1', 'localhost', '::1'))
+
+
 def _connect(args):
     """Log in from the command line: user, password from an env var or a prompt."""
     from ops_metric_harvest.client import OpsClient, OpsClientError
     from ops_metric_harvest.oie_scope import failure_line
 
+    if not _plain_http_allowed(args.server):
+        # Refused before any request is sent: sign-in credentials must never
+        # travel over plain HTTP to a non-loopback server.
+        print("HTTPS is required for VCF Operations; plain HTTP is allowed only "
+              "for loopback.", file=sys.stderr)
+        return None
     password = None
     if args.password_env:
         password = os.environ.get(args.password_env)

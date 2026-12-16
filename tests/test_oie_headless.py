@@ -130,6 +130,27 @@ def test_interactive_pick_lists_and_accepts_numbers(client):
 # ---------------------------------------------------------------------------
 
 
+def test_plain_http_is_refused_unless_the_host_is_loopback(estate, tmp_path, capsys,
+                                                           monkeypatch):
+    """Finding 2: an http:// server that is not loopback is refused before any
+    request is sent - the GUI's rule, reused by both headless commands."""
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    argvs = [['clusters', '--server', 'http://ops.example.test', '--user', USER,
+              '--password-env', 'OMH_TEST_PASSWORD'],
+             ['scope', '--server', 'http://ops.example.test', '--user', USER,
+              '--password-env', 'OMH_TEST_PASSWORD', '--out', str(tmp_path / 'plain')]]
+    for argv in argvs:
+        code = cli.main(argv)
+        captured = capsys.readouterr()
+        assert code == 1
+        assert 'HTTPS is required' in captured.err
+        # No request went out: a refused server never yields a network error.
+        assert 'Network error' not in captured.err
+    # Loopback plain HTTP remains allowed: the fixture estate itself runs on it.
+    url = estate[0]
+    assert url.startswith('http://127.0.0.1:')
+
+
 def test_sign_in_errors_never_print_the_response_body(estate, tmp_path, capsys, monkeypatch):
     """Finding 1: a 403 on the token request whose body echoes a password
     containing a double quote - the console gets the HTTP status and 'sign-in
