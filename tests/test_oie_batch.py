@@ -2541,3 +2541,27 @@ def test_package_run_makes_the_zip_and_needs_no_client(tmp_path):
     # The run folder and the scope files are untouched by packaging itself.
     assert (out / "harvest.run").is_dir()
     assert (out / "relationships.csv").exists()
+
+
+def test_the_manifest_carries_the_run_info(tmp_path):
+    """Rule 2: run_info carries the server, the tool version, the days, the
+    cluster selectors and the plan's unit counts, and passes the writer's
+    secret check (the manifest exists at all)."""
+    import zipfile
+    from ops_metric_harvest.oie_batch import package_run
+    from ops_metric_harvest.version import __version__
+    out, _run_dir = _run_layout(tmp_path)
+    plan = {"units": [{"id": "metrics-2025-11-29-VirtualMachine-001"}],
+            "prop_units": [{"id": "props-VirtualMachine-001"}, {"id": "propsw-VirtualMachine-001"}],
+            "days": 3, "server": "https://vc-harbor.example", "tool_version": __version__}
+    prepared = {"scope_status": "COMPLETE", "scope_details": [], "failed_clusters": [],
+                "object_details": [], "omitted_kinds": []}
+    result = package_run(str(out), "harvest", plan, prepared, ["vc-harbor-01/Quay-A"], [])
+    with zipfile.ZipFile(result.path) as archive:
+        manifest = json.loads(archive.read("manifest.json"))
+    assert manifest["server"] == "https://vc-harbor.example"
+    assert manifest["tool_version"] == __version__
+    assert manifest["days"] == 3
+    assert manifest["clusters"] == ["vc-harbor-01/Quay-A"]
+    assert manifest["metric_units"] == 1
+    assert manifest["property_units"] == 2

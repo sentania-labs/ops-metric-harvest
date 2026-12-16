@@ -784,6 +784,12 @@ def package_run(out: str, stem: str, plan: Dict[str, Any], prepared: Dict[str, A
     files = ["metrics.csv", "relationships.csv", "roots.csv", "objects.csv"]
     if plan.get("prop_units"):
         files.append("properties.csv")
+    run_info = {"server": plan.get("server", ""),
+                "tool_version": plan.get("tool_version", ""),
+                "days": plan.get("days"),
+                "clusters": list(selectors),
+                "metric_units": len(plan.get("units") or []),
+                "property_units": len(plan.get("prop_units") or [])}
     with ExportWriter(out, stem, files=files, expanded=True, manifest=True,
-                      run_info={}) as writer:
+                      run_info=run_info) as writer:
         return writer.finish("COMPLETE")
