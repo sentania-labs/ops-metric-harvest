@@ -261,14 +261,33 @@ def test_run_metric_units_goes_on_after_a_failure_and_stops_at_expiry(tmp_path):
                                progress=lambda number, total: progress.append(number))
     # Unit 2 fails and the run goes on; unit 4 expires and the last is not attempted.
     assert seen == ['/resources/stats/query'] * 4
-    assert summary == {"done": 2, "failed": 2, "not_attempted": 1, "samples": 0}
+    assert summary == {"done": 2, "failed": 2, "not_attempted": 1, "samples": 0,
+                       "errors": {"u-001": "failed", "u-003": "failed"}}
     assert progress == [1, 2, 3, 4]
+
+
+def test_run_metric_units_marks_a_403_denied(tmp_path):
+    """A unit refused with 403 is recorded "denied", not "failed"."""
+    from ops_metric_harvest.client import OpsClientError
+    from ops_metric_harvest.oie_batch import run_metric_units
+    units = [{"id": "u-000", "objects": ["x"], "keys": ["k"], "begin": 0, "end": DAY_MS}]
+
+    class Client:
+        def _request(self, method, path, body=None):
+            error = OpsClientError('forbidden')
+            error.status = 403  # what the client stamps on any HTTP failure
+            raise error
+
+    summary = run_metric_units(Client(), {"units": units}, str(tmp_path))
+    assert summary["errors"] == {"u-000": "denied"}
+    assert summary["failed"] == 1
 
 
 def test_run_metric_units_with_no_units_makes_no_requests(tmp_path):
     from ops_metric_harvest.oie_batch import run_metric_units
     summary = run_metric_units(None, {"units": []}, str(tmp_path))
-    assert summary == {"done": 0, "failed": 0, "not_attempted": 0, "samples": 0}
+    assert summary == {"done": 0, "failed": 0, "not_attempted": 0, "samples": 0,
+                       "errors": {}}
 
 
 @pytest.mark.parametrize("answer", [
@@ -423,6 +442,7 @@ def test_run_walks_scope_writes_one_plan_and_fetches_every_unit(clustered, tmp_p
     # Step 3.6: the last line is the tally; a short run shows no progress lines.
     # Batch part 3, step 2: it gains the discovery tail, and discovery makes
     # exactly one statkeys request per object appearing in a unit.
+    # Batch part 3, step 4: the coverage line follows the tally.
     lines = [line for line in captured.out.splitlines() if line.strip()]
     done = sum(1 for name in unit_files if name.endswith('.json'))
     rows = sum(json.load(open(run_dir / 'units' / name))['rows']
@@ -432,10 +452,29 @@ def test_run_walks_scope_writes_one_plan_and_fetches_every_unit(clustered, tmp_p
         for object_id in unit['objects']:
             if object_id not in planned:
                 planned.append(object_id)
-    assert lines[-1] == (f'units: {done} done, 0 failed, 0 not attempted; samples: {rows}'
+    assert lines[-2] == (f'units: {done} done, 0 failed, 0 not attempted; samples: {rows}'
                          f'; discovery: {len(planned)} ok, 0 failed')
     assert len(_statkeys_calls(calls[mark:])) == len(planned)
-    assert len(lines) == 1  # under ten units: the tally line is the only output line
+    # Step 4: coverage.csv holds exactly one row per planned (object, key) pair,
+    # and the last line counts its outcomes.
+    import csv as _csv
+    with open(run_dir / 'coverage.csv', newline='', encoding='utf-8') as handle:
+        coverage = list(_csv.DictReader(handle))
+    seen_pairs = set()
+    for unit in plan['units']:
+        for object_id in unit['objects']:
+            for key in unit['keys']:
+                seen_pairs.add((object_id, key))
+    assert len(coverage) == len(seen_pairs)  # one row per pair, days not repeated
+    outcomes = {}
+    for row in coverage:
+        outcomes[row['outcome']] = outcomes.get(row['outcome'], 0) + 1
+    assert lines[-1] == (f"coverage: {outcomes.get('returned', 0)} returned, "
+                         f"{outcomes.get('empty', 0)} empty, "
+                         f"{outcomes.get('unsupported', 0)} unsupported, "
+                         f"{outcomes.get('failed', 0)} failed, "
+                         f"{outcomes.get('denied', 0)} denied")
+    assert len(lines) == 2  # under ten units: the tally and coverage lines only
     # Step 3.7: neither the password nor the session token in any file under out.
     from ops_metric_harvest.oie_fixtures import FIXTURE_TOKEN
     for root, _dirs, files in os.walk(out):
@@ -513,6 +552,14 @@ def test_a_failed_unit_stops_nothing_but_expiry_stops_the_run(clustered, tmp_pat
     assert len(queries) == len(plan['units'])  # every unit got its turn despite failures
     assert 'failed' in captured.out.splitlines()[-1]
     assert not list((out / 'harvest.run' / 'units').iterdir())
+    # Step 4: every planned pair is denied, the coverage line says so, and the
+    # run exits 1 even though the scope was complete.
+    import csv as _csv
+    with open(out / 'harvest.run' / 'coverage.csv', newline='', encoding='utf-8') as handle:
+        coverage = list(_csv.DictReader(handle))
+    assert coverage and all(row['outcome'] == 'denied' for row in coverage)
+    assert captured.out.splitlines()[-1] == (f'coverage: 0 returned, 0 empty, 0 unsupported, '
+                                             f'0 failed, {len(coverage)} denied')
 
 
 def test_a_second_run_loses_its_place_before_it_touches_any_scope_file(clustered, tmp_path,
@@ -723,7 +770,8 @@ def test_units_are_requested_in_plan_order(tmp_path):
             return {"values": []}
 
     summary = run_metric_units(Client(), {"units": units}, str(tmp_path))
-    assert summary == {"done": 3, "failed": 0, "not_attempted": 0, "samples": 0}
+    assert summary == {"done": 3, "failed": 0, "not_attempted": 0, "samples": 0,
+                       "errors": {}}
     assert len(bodies) == 3
     for unit, body in zip(units, bodies):
         assert body["resourceId"] == unit["objects"]
@@ -791,7 +839,7 @@ def test_a_partial_scope_exits_one_even_when_every_unit_is_done(clustered, tmp_p
     sidecars = [name for name in os.listdir(out / 'harvest.run' / 'units')
                 if name.endswith('.json')]
     assert len(sidecars) == len(plan['units'])  # every unit is done
-    assert '0 failed, 0 not attempted' in captured.out.splitlines()[-1]
+    assert '0 failed, 0 not attempted' in captured.out.splitlines()[-2]
 
 
 def test_a_budget_below_one_objects_samples_still_cuts_chunks_of_one():

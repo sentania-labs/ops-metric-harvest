@@ -205,10 +205,12 @@ def run_metric_units(client: Any, plan: Dict[str, Any], directory: str,
     A unit that raises is counted failed and the run goes on; a session
     expiry stops it and the remaining units are not attempted. ``progress``
     is called with (number, total) after each unit that got its turn, the
-    expired one included. Returns the run's tally.
+    expired one included. Returns the run's tally, with the id of every
+    failed unit mapped to "denied" (HTTP 403) or "failed".
     """
     units = plan["units"]
     done = failed = not_attempted = samples = 0
+    errors: Dict[str, str] = {}
     stopped = False
     for number, unit in enumerate(units, start=1):
         try:
@@ -216,10 +218,12 @@ def run_metric_units(client: Any, plan: Dict[str, Any], directory: str,
         except SessionExpiredError:
             # The token is gone: this unit failed and the rest are not attempted.
             failed += 1
+            errors[unit["id"]] = "failed"
             not_attempted = len(units) - number
             stopped = True
-        except Exception:
+        except Exception as exc:
             failed += 1
+            errors[unit["id"]] = "denied" if getattr(exc, "status", None) == 403 else "failed"
         else:
             done += 1
             samples += sidecar["rows"]
@@ -228,7 +232,7 @@ def run_metric_units(client: Any, plan: Dict[str, Any], directory: str,
         if stopped:
             break
     return {"done": done, "failed": failed, "not_attempted": not_attempted,
-            "samples": samples}
+            "samples": samples, "errors": errors}
 
 
 def discover_stat_keys(client: Any, object_id: str, directory: str) -> Optional[List[str]]:

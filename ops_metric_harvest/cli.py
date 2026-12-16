@@ -208,8 +208,10 @@ def _run(args):
     import time
     from typing import List
     from ops_metric_harvest.client import OpsClientError
-    from ops_metric_harvest.oie_batch import (build_plan, discover_stat_keys,
-                                              load_metric_fields, run_metric_units)
+    from ops_metric_harvest.oie_batch import (build_coverage, build_plan,
+                                              discover_stat_keys, load_metric_fields,
+                                              run_metric_units)
+    from ops_metric_harvest.oie_csv import TableWriter
     from ops_metric_harvest.oie_headless import (ClusterSelectorError, choose_clusters,
                                                  cluster_inventory, resolve_from,
                                                  scope_provenance, walk_scope, write_provenance)
@@ -311,9 +313,23 @@ def _run(args):
         print(f"units: {summary['done']} done, {summary['failed']} failed, "
               f"{summary['not_attempted']} not attempted; samples: {summary['samples']}"
               f"; discovery: {discovered} ok, {len(planned_objects) - discovered} failed")
-        # Step 3.6: exit 0 only on a complete scope and every unit done.
+        # Batch part 3, step 4: one coverage row per planned (object, key) pair,
+        # written through the contract's writer, then its tally.
+        rows = build_coverage(plan, os.path.join(run_dir, 'units'), run_dir, summary['errors'])
+        writer = TableWriter("coverage.csv", os.path.join(run_dir, 'coverage.csv'))
+        for row in rows:
+            writer.write(**row)
+        writer.close()
+        outcomes = {"returned": 0, "empty": 0, "unsupported": 0, "failed": 0, "denied": 0}
+        for row in rows:
+            outcomes[row["outcome"]] += 1
+        print(f"coverage: {outcomes['returned']} returned, {outcomes['empty']} empty, "
+              f"{outcomes['unsupported']} unsupported, {outcomes['failed']} failed, "
+              f"{outcomes['denied']} denied")
+        # Step 3.6, step 4: exit 0 only on a complete scope with no failed or
+        # denied row; empty and unsupported rows are findings, not failures.
         complete = prepared['scope_status'] == 'COMPLETE'
-        return 0 if complete and not summary['failed'] and not summary['not_attempted'] else 1
+        return 0 if complete and outcomes["failed"] == 0 and outcomes["denied"] == 0 else 1
     except ClusterSelectorError as exc:
         print(str(exc), file=sys.stderr)
         # Finding 9: the record says FAILED, exactly as `scope` does.
