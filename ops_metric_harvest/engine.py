@@ -269,7 +269,9 @@ class Inventory:
             return metrics, self.property_fields(obj, stop), None
         except SessionExpiredError:
             raise
-        except OpsClientError as error:
+        except (OpsClientError, ValueError) as error:
+            # The metric fields stay available for retry; the property table is
+            # the part that failed.
             return metrics, [], error
 
     def property_fields(self, obj, stop=lambda: False):
@@ -280,7 +282,16 @@ class Inventory:
         check_cancel(stop)
         actual = self.client._request('GET', '/resources/' + quote(obj['identifier'], safe='') + '/properties')
         # The real answer is an envelope: {"property": [{"name", "value"}], "resourceId"}.
-        rows = actual.get('property', []) if isinstance(actual, dict) else actual
+        # A reply that is neither the envelope nor the older bare list is a
+        # field-load error, never a silently emptied table.
+        if isinstance(actual, dict):
+            rows = actual.get('property')
+            if not isinstance(rows, list):
+                raise ValueError('Properties answer carries no "property" list')
+        elif isinstance(actual, list):
+            rows = actual
+        else:
+            raise ValueError('Properties answer is neither an envelope nor a list')
         available = {p['name'] for p in rows}
         values = properties(self.client, obj, sorted(available)) if available else {}
         catalogue = {p['key']: p for p in props}

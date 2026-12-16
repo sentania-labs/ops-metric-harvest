@@ -303,6 +303,19 @@ def test_flat_rollup_metadata_writes_the_unit_times_the_quantifier(connected, tm
     assert metrics and {r['interval_seconds'] for r in metrics} == {'300'}
 
 
+def test_a_get_properties_reply_without_the_envelope_fails_field_load(connected):
+    session, _, _, control = connected
+    inv = Inventory(session.client)
+    obj = next(o for o in inv.search('web-01') if o['resourceKey']['resourceKindKey'] == 'VirtualMachine')
+    control['override'] = (lambda method, path, body: path.endswith('/properties') and not path.startswith('/adapterkinds'),
+                           {'unexpected': []})
+    metrics, props, error = inv.fields(obj)
+    # A reply that is neither the envelope nor a bare list is a field-load
+    # error, never a silently emptied table.
+    assert error is not None and not props
+    control['override'] = None
+
+
 def test_samples_deduplicate_trim_and_keep_conflicts():
     stats = [{'timestamps': [0, 1, 1, 2, 3], 'data': [9, 10, 10, 12, 13]},
              {'timestamps': [1, 2], 'data': [11, 12]}]
