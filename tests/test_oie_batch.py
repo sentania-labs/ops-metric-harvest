@@ -426,9 +426,11 @@ def test_run_walks_scope_writes_one_plan_and_fetches_every_unit(clustered, tmp_p
     # Step 3.8: a key with no data, powered-off VMs and a kind with no objects
     # are all normal - the run still exits 0.
     assert code == 0, captured.out + captured.err
-    # Step 3.2: the same four scope files `scope` writes.
-    assert {name for name in os.listdir(out)} >= {'relationships.csv', 'roots.csv',
-                                                   'vm-crosswalk.csv', 'provenance.json'}
+    # Step 3.2: the same scope files `scope` writes, less the two the package
+    # retires once the ZIP is out, plus the ZIP itself.
+    assert {name for name in os.listdir(out)} >= {'vm-crosswalk.csv', 'provenance.json',
+                                                   'harvest.zip'}
+    assert not (out / 'relationships.csv').exists() and not (out / 'roots.csv').exists()
     # Step 3.3: the plan, written once, with the server and the tool version.
     run_dir = out / 'harvest.run'
     with open(run_dir / 'plan.json', encoding='utf-8') as handle:
@@ -453,7 +455,7 @@ def test_run_walks_scope_writes_one_plan_and_fetches_every_unit(clustered, tmp_p
         for object_id in unit['objects']:
             if object_id not in planned:
                 planned.append(object_id)
-    assert lines[-2] == (f'units: {done} done, 0 failed, 0 not attempted; samples: {rows}'
+    assert lines[-3] == (f'units: {done} done, 0 failed, 0 not attempted; samples: {rows}'
                          f'; discovery: {len(planned)} ok, 0 failed')
     assert len(_statkeys_calls(calls[mark:])) == len(planned)
     # Step 4: coverage.csv holds exactly one row per planned (object, key) pair,
@@ -470,12 +472,14 @@ def test_run_walks_scope_writes_one_plan_and_fetches_every_unit(clustered, tmp_p
     outcomes = {}
     for row in coverage:
         outcomes[row['outcome']] = outcomes.get(row['outcome'], 0) + 1
-    assert lines[-1] == (f"coverage: {outcomes.get('returned', 0)} returned, "
+    assert lines[-2] == (f"coverage: {outcomes.get('returned', 0)} returned, "
                          f"{outcomes.get('empty', 0)} empty, "
                          f"{outcomes.get('unsupported', 0)} unsupported, "
                          f"{outcomes.get('failed', 0)} failed, "
                          f"{outcomes.get('denied', 0)} denied")
-    assert len(lines) == 2  # under ten units: the tally and coverage lines only
+    # The last line is the package: the ZIP path and its status.
+    assert lines[-1] == f'packaged: {out / "harvest.zip"} (COMPLETE)'
+    assert len(lines) == 3  # under ten units: tally, coverage and package lines
     # Step 3.7: neither the password nor the session token in any file under out.
     from ops_metric_harvest.oie_fixtures import FIXTURE_TOKEN
     for root, _dirs, files in os.walk(out):
@@ -551,7 +555,7 @@ def test_a_failed_unit_stops_nothing_but_expiry_stops_the_run(clustered, tmp_pat
         plan = json.load(handle)
     queries = [call for call in calls[mark:] if call[1] == '/resources/stats/query']
     assert len(queries) == len(plan['units'])  # every unit got its turn despite failures
-    assert 'failed' in captured.out.splitlines()[-1]
+    assert 'failed' in captured.out.splitlines()[-2]
     assert not list((out / 'harvest.run' / 'units').iterdir())
     # Step 4: every planned pair is denied, the coverage line says so, and the
     # run exits 1 even though the scope was complete.
@@ -559,8 +563,12 @@ def test_a_failed_unit_stops_nothing_but_expiry_stops_the_run(clustered, tmp_pat
     with open(out / 'harvest.run' / 'coverage.csv', newline='', encoding='utf-8') as handle:
         coverage = list(_csv.DictReader(handle))
     assert coverage and all(row['outcome'] == 'denied' for row in coverage)
-    assert captured.out.splitlines()[-1] == (f'coverage: 0 returned, 0 empty, 0 unsupported, '
-                                             f'0 failed, {len(coverage)} denied')
+    lines = [line for line in captured.out.splitlines() if line.strip()]
+    assert lines[-2] == (f'coverage: 0 returned, 0 empty, 0 unsupported, '
+                         f'0 failed, {len(coverage)} denied')
+    # Every pair denied makes the package PARTIAL.
+    assert lines[-1] == f'packaged: {out / "harvest-PARTIAL.zip"} (PARTIAL)'
+    assert (out / 'harvest-PARTIAL.zip').exists()
 
 
 def test_a_second_run_loses_its_place_before_it_touches_any_scope_file(clustered, tmp_path,
@@ -840,7 +848,7 @@ def test_a_partial_scope_exits_one_even_when_every_unit_is_done(clustered, tmp_p
     sidecars = [name for name in os.listdir(out / 'harvest.run' / 'units')
                 if name.endswith('.json')]
     assert len(sidecars) == len(plan['units'])  # every unit is done
-    assert '0 failed, 0 not attempted' in captured.out.splitlines()[-2]
+    assert '0 failed, 0 not attempted' in captured.out.splitlines()[-3]
 
 
 def test_a_budget_below_one_objects_samples_still_cuts_chunks_of_one():
@@ -1716,7 +1724,7 @@ def test_run_with_properties_fetches_their_units_and_covers_them(clustered, tmp_
     assert len(prop_calls) >= len(prop_units)
     lines = [line for line in captured.out.splitlines() if line.strip()]
     total = len(plan['units']) + len(prop_units)
-    assert lines[-2].startswith(f'units: {total} done')  # both kinds counted
+    assert lines[-3].startswith(f'units: {total} done')  # both kinds counted
     with open(out / 'harvest.run' / 'coverage.csv', newline='', encoding='utf-8') as handle:
         coverage = list(csv.DictReader(handle))
     prop_rows = [row for row in coverage if row['field_type'] == 'property']

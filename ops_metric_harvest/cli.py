@@ -203,8 +203,8 @@ def _run(args):
     from ops_metric_harvest.client import OpsClientError
     from ops_metric_harvest.oie_batch import (build_coverage, build_plan,
                                               check_wildcard_key, discover_stat_keys,
-                                              load_metric_fields, run_metric_units,
-                                              run_property_units)
+                                              load_metric_fields, package_run,
+                                              run_metric_units, run_property_units)
     from ops_metric_harvest.oie_csv import TableWriter
     from ops_metric_harvest.oie_headless import (ClusterSelectorError, choose_clusters,
                                                  cluster_inventory, resolve_from,
@@ -377,6 +377,18 @@ def _run(args):
         print(f"coverage: {outcomes['returned']} returned, {outcomes['empty']} empty, "
               f"{outcomes['unsupported']} unsupported, {outcomes['failed']} failed, "
               f"{outcomes['denied']} denied")
+        # The finished run is packaged into the deliverable ZIP through the
+        # existing ExportWriter - pure disk work, no further server contact.
+        # A packaging raise is a one-line cause and exit 1; the run folder
+        # stays exactly as it was.
+        expired = any(cause == 'expired' for cause in summary['errors'].values())
+        try:
+            result = package_run(out, stem, plan, prepared, selectors, rows,
+                                 expired=expired)
+        except Exception as exc:
+            print(str(exc).splitlines()[0] or exc.__class__.__name__, file=sys.stderr)
+            return 1
+        print(f'packaged: {result.path} ({result.status})')
         # Step 3.6, step 4: exit 0 only on a complete scope with no failed or
         # denied row; empty and unsupported rows are findings, not failures.
         complete = prepared['scope_status'] == 'COMPLETE'
