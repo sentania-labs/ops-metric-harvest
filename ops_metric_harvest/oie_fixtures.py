@@ -1327,6 +1327,9 @@ class FixtureServer:
         self._internal_ids = {value: key for key, value in self._public_ids.items()}
         self.history_calls = 0
         self.throttle_served = False
+        # A live quirk: for a midnight-to-midnight window the server sometimes
+        # answers ONE extra sample stamped end + 59999 ms, off the grid.
+        self.extra_end_sample = False
 
     def handle(self, method: str, path: str, query: Any = None, body: Any = None) -> Any:
         """Public IDs are stable UUIDs, matching the frozen CSV schema. Named aliases
@@ -1682,6 +1685,12 @@ class FixtureServer:
                     "intervalUnit": {"intervalType": unit,
                                      "quantifier": max(1, actual // (unit_seconds * 1000))},
                 })
+                if (self.extra_end_sample and end - begin == 86400000
+                        and begin % 86400000 == 0):
+                    # The captured quirk: one stray sample past the window end,
+                    # 59999 ms into the next day and off the 5-minute grid.
+                    stats[-1]["timestamps"].append(end + 59999)
+                    stats[-1]["data"].append(_value_for(key, end + 59999))
             if stats:
                 values.append({"resourceId": identifier, "stat-list": {"stat": stats}})
         return {"values": values}

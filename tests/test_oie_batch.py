@@ -769,3 +769,34 @@ def test_a_budget_below_one_objects_samples_still_cuts_chunks_of_one():
     plan = build_plan(_objects("a", "b", "c"), {"VirtualMachine": ["cpu|usage_average"]},
                       DAY_MS, days=1, sample_budget=1)
     assert plan["kinds"]["VirtualMachine"]["chunks"] == [["a"], ["b"], ["c"]]
+
+
+def test_the_stray_end_sample_belongs_to_no_unit_and_the_next_day_starts_at_its_own_bucket(
+        tmp_path):
+    """Item 8: for a midnight-to-midnight window the real server sometimes
+    answers ONE extra sample stamped end + 59999 ms, off the 5-minute grid.
+    With the fake's option on, the stray sample lands in no unit file, and the
+    next day's unit still starts at its own first bucket."""
+    from ops_metric_harvest.oie_csv import format_timestamp
+    with serve_fixture() as (url, fixture, calls, control):
+        session = Session(url, retries=1)
+        session.login('invented-operator', 'invented-password', 'Local Users')
+        obj = _vm_object(session)
+        plan = build_plan([{"id": obj["identifier"], "adapter_kind": "VMWARE",
+                            "kind": "VirtualMachine"}],
+                          {"VirtualMachine": ["cpu|usage_average"]}, EPOCH_MS, days=2)
+        first, second = plan["units"]
+        fixture.extra_end_sample = True
+        fetch_metric_unit(session.client, first, str(tmp_path))
+        fetch_metric_unit(session.client, second, str(tmp_path))
+        rows_a = _csv_rows(str(tmp_path), first)
+        rows_b = _csv_rows(str(tmp_path), second)
+        # Each day keeps exactly its own 288 five-minute samples.
+        assert len(rows_a) == 288 and len(rows_b) == 288
+        stray = format_timestamp(first["end"] + 59999)
+        written = {r["timestamp"] for r in rows_a} | {r["timestamp"] for r in rows_b}
+        assert stray not in written
+        # The next day's unit starts at its own first bucket - the fake stamps
+        # five-minute buckets at bucket end minus 1 ms - not at the stray.
+        assert rows_b[0]["timestamp"] == format_timestamp(second["begin"] + 299999)
+        session.logout()
