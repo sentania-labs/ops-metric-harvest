@@ -652,6 +652,31 @@ def test_a_failed_rerun_never_leaves_a_complete_provenance(estate, tmp_path, cap
     assert sorted(os.listdir(out)) == ['provenance.json']
 
 
+def test_a_401_during_a_cluster_query_is_handled_like_a_403(estate, tmp_path, capsys,
+                                                            monkeypatch):
+    """Finding 6: a rejected token on the selected cluster's queries does not
+    drop partial reporting - the cluster is named on stderr, the record says
+    PARTIAL, and the exit is non-zero."""
+    url, _, _, control = estate
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    control['failure'] = (lambda command, path, body:
+                          path == '/resources/bulk/relationships', 401, 'Unauthorized')
+    out = tmp_path / 'expired'
+    try:
+        code = cli.main(['scope', '--server', url, '--user', USER,
+                         '--password-env', 'OMH_TEST_PASSWORD', '--out', str(out),
+                         '--cluster', 'vc-harbor-01/Quay-A'])
+    finally:
+        control['failure'] = None
+    captured = capsys.readouterr()
+    assert code == 1, captured.out + captured.err
+    assert 'vc-harbor-01/Quay-A' in captured.out + captured.err
+    assert 'Traceback' not in captured.out + captured.err
+    record = json.loads((out / 'provenance.json').read_text(encoding='utf-8'))
+    assert record['scope_status'] == 'PARTIAL'
+    assert record['failed_clusters'] == ['vc-harbor-01/Quay-A']
+
+
 def test_an_unrecognized_bulk_response_is_an_error_not_an_empty_walk(estate, tmp_path, capsys,
                                                                      monkeypatch):
     """Finding 5: a relationships response without the expected list is an

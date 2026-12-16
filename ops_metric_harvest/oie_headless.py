@@ -338,8 +338,6 @@ def walk_template_datastores(client: OpsClient, cluster: ClusterRow, scope: Scop
                 if not data["has_next"]:
                     break
                 page += 1
-        except SessionExpiredError:
-            raise
         except OpsClientError as exc:
             scope.failures.append(RelationshipFailure(resource_id, "CHILD", failure_line(exc)))
             continue
@@ -470,9 +468,18 @@ def walk_scope(client: OpsClient, clusters: List[ClusterRow],
                search_rows(client, {"adapterKind": VMWARE, "resourceKind": VM_KIND})}
     scopes: Dict[str, ScopeResult] = {}
     for cluster in clusters:
-        scopes[cluster.resource_id] = expand_cluster(
-            client, cluster, cluster_payloads.get(cluster.resource_id),
-            max_depth=max_depth, should_stop=should_stop)
+        try:
+            scopes[cluster.resource_id] = expand_cluster(
+                client, cluster, cluster_payloads.get(cluster.resource_id),
+                max_depth=max_depth, should_stop=should_stop)
+        except SessionExpiredError as exc:
+            # A rejected token on a cluster's queries is handled like any
+            # failed cluster query: the cluster is named, the record says
+            # PARTIAL, and the walk continues with the next cluster.
+            failed = ScopeResult()
+            failed.failures.append(
+                RelationshipFailure(cluster.resource_id, "CHILD", failure_line(exc)))
+            scopes[cluster.resource_id] = failed
     observed_vms = {resource_id for scope in scopes.values()
                     for resource_id, obj in scope.objects.items()
                     if obj["resourceKind"] == VM_KIND}
@@ -488,8 +495,6 @@ def walk_scope(client: OpsClient, clusters: List[ClusterRow],
         try:
             templates = find_templates(client, scope, cluster, vm_rows, adapters,
                                        exclude=observed_vms)
-        except SessionExpiredError:
-            raise
         except OpsClientError as exc:
             # A failed template query marks the cluster incomplete, like any
             # failed relationship query; the walk still writes what it saw.
@@ -502,8 +507,6 @@ def walk_scope(client: OpsClient, clusters: List[ClusterRow],
         # in canonical order that holds it, never to two.
         try:
             rows = crosswalk_rows(client, scope, cluster, vm_rows, templates)
-        except SessionExpiredError:
-            raise
         except OpsClientError as exc:
             scope.failures.append(RelationshipFailure(cluster.resource_id,
                                                       "VM_PROPERTIES", failure_line(exc)))
