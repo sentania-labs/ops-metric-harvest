@@ -13,10 +13,16 @@ from __future__ import annotations
 
 import csv
 from dataclasses import dataclass
+from datetime import datetime, timezone
+import json
+import os
 import re
-from typing import Callable, Dict, List, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
-from .client import OpsClient
+from .client import OpsClient, OpsClientError, SessionExpiredError
+from .oie_csv import TableWriter, format_timestamp
+from .oie_scope import Membership, RelationshipFailure, ScopeResult, resolve_scope
+from .version import __version__
 
 VMWARE = "VMWARE"
 CLUSTER_KIND = "ClusterComputeResource"
@@ -192,3 +198,361 @@ def choose_clusters(clusters: List[ClusterRow], input_fn: Callable[[str], str] =
                 chosen.append(cluster)
         break
     return chosen
+
+
+def properties_latest(client: OpsClient, resource_ids: List[str], keys,
+                      batch_size: int = 100) -> Dict[str, dict]:
+    """Latest values of ``keys`` for each ID, as ``id -> {key: value}``.
+
+    Both response shapes are accepted: the API's ``objectId`` with
+    ``property-list`` entries of ``key`` and ``values``, and the reference
+    script's ``resourceId`` with ``property-contents.property-content`` entries
+    of ``statKey`` and ``values``. IDs the response does not mention, and keys
+    it omits, are simply absent.
+    """
+    values: Dict[str, dict] = {}
+    keys = list(keys)
+    for start in range(0, len(resource_ids), batch_size):
+        chunk = resource_ids[start:start + batch_size]
+        data = client._request("POST", "/resources/properties/latest/query",
+                               body={"resourceIds": chunk, "propertyKeys": keys})
+        for row in data.get("values", []) or []:
+            resource_id = row.get("objectId", row.get("resourceId"))
+            if resource_id is None:
+                continue
+            found = values.setdefault(resource_id, {})
+            entries = [(prop.get("key"), prop.get("values"))
+                       for prop in row.get("property-list", []) or []]
+            entries += [(prop.get("statKey"), prop.get("values"))
+                        for prop in ((row.get("property-contents") or {})
+                                     .get("property-content", []) or [])]
+            for key, samples in entries:
+                if key is None:
+                    continue
+                samples = samples or []
+                if not samples:
+                    found[key] = None
+                    continue
+                sample = samples[-1]
+                carried = sample.get("data", sample.get("values", [None]))
+                found[key] = carried[-1] if carried else None
+    return values
+
+
+def expand_cluster(client: OpsClient, cluster: ClusterRow, raw_root: Optional[dict] = None,
+                   *, max_depth: int = CLUSTER_MAX_DEPTH,
+                   should_stop: Optional[Callable[[], bool]] = None) -> ScopeResult:
+    """The relationship walk below one cluster, through the shared resolver.
+
+    Datastores are end points: they join the scope, but nothing under a datastore
+    is ever walked, so a datastore shared with another cluster brings in no VM
+    that does not belong to this one.
+    """
+    root = {"resourceId": cluster.resource_id, "name": cluster.cluster_name,
+            "adapterKind": VMWARE, "resourceKind": CLUSTER_KIND}
+    return resolve_scope(client, [root], direction="down", max_depth=max_depth,
+                         end_kinds={(VMWARE, DATASTORE_KIND)},
+                         should_stop=should_stop,
+                         root_payloads={cluster.resource_id: raw_root} if raw_root else None)
+
+
+def find_templates(client: OpsClient, scope: ScopeResult, cluster: ClusterRow,
+                   vm_rows: Dict[str, dict], adapters: Dict[str, str],
+                   exclude=()) -> Dict[str, dict]:
+    """The templates Operations relates to no host, by the parent-host property.
+
+    Only templates of the cluster's vCenter count, and only when the host the
+    property names is a host already in the scope; a property naming a host
+    outside the estate never enters it. IDs in ``exclude`` - templates another
+    selected cluster holds through an observed relationship - are left to their
+    observed host. Host names come back in whatever case the vCenter keeps, so
+    the match ignores case and the record holds the estate's own spelling.
+    Returns ``id -> {row, parent_host}``.
+    """
+    hosts = {obj["name"].lower(): obj["name"] for obj in scope.objects.values()
+             if obj["resourceKind"] == HOST_KIND}
+    excluded = set(exclude)
+    candidates = [resource_id for resource_id, row in vm_rows.items()
+                  if resource_id not in scope.objects
+                  and resource_id not in excluded
+                  and adapters.get(row.get("adapterInstanceId"), "") == cluster.vcenter_name]
+    found: Dict[str, dict] = {}
+    if not candidates:
+        return found
+    props = properties_latest(client, candidates, (TEMPLATE_FLAG_KEY, PARENT_HOST_KEY))
+    for resource_id in candidates:
+        entry = props.get(resource_id) or {}
+        if str(entry.get(TEMPLATE_FLAG_KEY, "")).lower() != "true":
+            continue
+        parent = entry.get(PARENT_HOST_KEY)
+        canonical = hosts.get(str(parent).lower()) if parent is not None else None
+        if canonical is not None:
+            found[resource_id] = {"row": vm_rows[resource_id], "parent_host": canonical}
+    return found
+
+
+def merge_templates(scope: ScopeResult, cluster: ClusterRow, templates: Dict[str, dict]) -> List[dict]:
+    """Add discovered templates to a scope result as VMs under the cluster.
+
+    The host a template's property names is an inference, not an observed
+    relationship: nothing about it is written to the scope's relationships.
+    Returns the inferred links as ``[{resource_id, host}]`` for the record.
+    """
+    inferred: List[dict] = []
+    for resource_id, entry in sorted(templates.items()):
+        row = entry["row"]
+        scope.objects[resource_id] = {
+            "resourceId": resource_id,
+            "name": (row.get("resourceKey") or {}).get("name") or resource_id,
+            "adapterKind": VMWARE, "resourceKind": VM_KIND}
+        scope.raw.setdefault(resource_id, row)
+        scope.memberships.append(Membership(cluster.resource_id, resource_id, 2, False))
+        inferred.append({"resource_id": resource_id, "host": str(entry["parent_host"])})
+        scope.traversed_count += 1
+    return inferred
+
+
+def walk_template_datastores(client: OpsClient, cluster: ClusterRow, scope: ScopeResult,
+                             templates: Dict[str, dict]) -> None:
+    """Fetch the datastore links the fallback templates never got walked.
+
+    A template found by the parent-host property entered the scope without its
+    relationships. Its children - datastores, and nothing else - are queried
+    once per template here, as observed edges; a datastore is still an end
+    point, so nothing under it is followed. A failed query marks the scope
+    incomplete, exactly like any other failed relationship query.
+    """
+    for resource_id in sorted(templates):
+        try:
+            rows, page = [], 0
+            while True:
+                data = client.bulk_relationship_page([resource_id], "CHILD",
+                                                     page=page, page_size=100)
+                rows.extend(data["relations"])
+                if not data["has_next"]:
+                    break
+                page += 1
+        except SessionExpiredError:
+            raise
+        except OpsClientError as exc:
+            scope.failures.append(RelationshipFailure(resource_id, "CHILD", str(exc)))
+            continue
+        observed_at = format_timestamp(datetime.now(timezone.utc))
+        for row in rows:
+            resource = row.get("resource") or {}
+            key = resource.get("resourceKey") or {}
+            if key.get("resourceKindKey") != DATASTORE_KIND:
+                continue
+            datastore_id = resource.get("identifier")
+            if not datastore_id:
+                continue
+            scope.relationships.setdefault((resource_id, datastore_id), observed_at)
+            if datastore_id not in scope.objects:
+                scope.objects[datastore_id] = {
+                    "resourceId": datastore_id,
+                    "name": key.get("name") or datastore_id,
+                    "adapterKind": key.get("adapterKindKey", VMWARE),
+                    "resourceKind": DATASTORE_KIND}
+                scope.raw.setdefault(datastore_id, resource)
+                scope.memberships.append(
+                    Membership(cluster.resource_id, datastore_id, 3, False))
+                scope.traversed_count += 1
+
+
+def crosswalk_rows(client: OpsClient, scope: ScopeResult, cluster: ClusterRow,
+                   vm_rows: Dict[str, dict], templates: Dict[str, dict]) -> List[dict]:
+    """One row per virtual machine in the scope, in resource ID order.
+
+    Host and datastore names come from the observed relationships; a template
+    takes its host from the parent-host property instead.
+    """
+    vm_ids = sorted(resource_id for resource_id, obj in scope.objects.items()
+                    if obj["resourceKind"] == VM_KIND)
+    props = properties_latest(client, vm_ids, (POWER_KEY, TEMPLATE_FLAG_KEY, PARENT_HOST_KEY)) if vm_ids else {}
+    parents: Dict[str, List[str]] = {}
+    children: Dict[str, List[str]] = {}
+    for parent, child in scope.relationships:
+        children.setdefault(child, []).append(parent)
+        parents.setdefault(parent, []).append(child)
+    rows = []
+    for resource_id in vm_ids:
+        connected = parents.get(resource_id, []) + children.get(resource_id, [])
+        host_names = sorted({scope.objects[item]["name"] for item in connected
+                             if scope.objects.get(item, {}).get("resourceKind") == HOST_KIND})
+        datastore_names = sorted({scope.objects[item]["name"] for item in connected
+                                  if scope.objects.get(item, {}).get("resourceKind") == DATASTORE_KIND})
+        entry = props.get(resource_id) or {}
+        if not host_names and resource_id in templates:
+            # The estate's own host name, matched case-insensitively against
+            # the parent-host property when the template was found.
+            host_names = [templates[resource_id]["parent_host"]]
+        rows.append({
+            "vcenter_name": cluster.vcenter_name,
+            "cluster_name": cluster.cluster_name,
+            "host_name": ";".join(host_names),
+            "vm_name": scope.objects[resource_id]["name"],
+            "vm_resource_id": resource_id,
+            "vm_object_id": _identifier(vm_rows.get(resource_id) or {}, "VMEntityObjectID"),
+            "power_state": "" if entry.get(POWER_KEY) is None else str(entry[POWER_KEY]),
+            "is_template": int(str(entry.get(TEMPLATE_FLAG_KEY, "")).lower() == "true"),
+            "datastores": json.dumps(datastore_names),
+        })
+    return rows
+
+
+class ScopeTables:
+    """Plain CSV files for one scope, matching the ``ScopeResult.write_csv`` writer.
+
+    The headless scope keeps relationships.csv and roots.csv beside the crosswalk
+    in the output folder; the scope status and details go to the provenance
+    record.
+    """
+
+    def __init__(self, directory: str):
+        os.makedirs(directory, exist_ok=True)
+        self.relationships = TableWriter("relationships.csv", os.path.join(directory, "relationships.csv"))
+        self.roots = TableWriter("roots.csv", os.path.join(directory, "roots.csv"))
+        self.scope_status = "COMPLETE"
+        self.scope_details: List[str] = []
+        self.omitted: List[str] = []
+        self._seen_relationships = set()
+        self._seen_roots = set()
+
+    def scope(self, status: str, details, omitted_kinds=()):
+        self.scope_status = status
+        self.scope_details = list(details)
+        self.omitted = list(omitted_kinds)
+
+    def relationship(self, **row):
+        # Overlapping scopes (two selected clusters, one shared object) never
+        # produce the same edge or membership twice.
+        key = (row.get("parent_id"), row.get("child_id"))
+        if key in self._seen_relationships:
+            return
+        self._seen_relationships.add(key)
+        self.relationships.write(**row)
+
+    def root(self, **row):
+        key = (row.get("root_id"), row.get("object_id"))
+        if key in self._seen_roots:
+            return
+        self._seen_roots.add(key)
+        self.roots.write(**row)
+
+    def close(self) -> Dict[str, int]:
+        counts = {}
+        for name, table in (("relationships.csv", self.relationships), ("roots.csv", self.roots)):
+            table.close()
+            counts[name] = table.rows
+        return counts
+
+
+def walk_scope(client: OpsClient, clusters: List[ClusterRow],
+               cluster_payloads: Dict[str, dict], directory: str, *,
+               max_depth: int = CLUSTER_MAX_DEPTH,
+               should_stop: Optional[Callable[[], bool]] = None) -> dict:
+    """Walk every selected cluster, write the scope files and the crosswalk.
+
+    Two phases keep the output independent of the order the clusters were
+    selected in: every cluster is walked first, and only then are templates
+    searched for by property - and only those no observed walk already holds.
+    An observed host therefore always beats an inferred one, whatever the
+    selection order. Datastores end the walk; nothing here fetches metrics.
+    """
+    adapters = client.list_adapter_instances()
+    vm_rows = {row["identifier"]: row for row in
+               search_rows(client, {"adapterKind": VMWARE, "resourceKind": VM_KIND})}
+    scopes: Dict[str, ScopeResult] = {}
+    for cluster in clusters:
+        scopes[cluster.resource_id] = expand_cluster(
+            client, cluster, cluster_payloads.get(cluster.resource_id),
+            max_depth=max_depth, should_stop=should_stop)
+    observed_vms = {resource_id for scope in scopes.values()
+                    for resource_id, obj in scope.objects.items()
+                    if obj["resourceKind"] == VM_KIND}
+    # A canonical order: the files depend only on the selection set.
+    ordered = sorted(clusters, key=lambda c: (c.vcenter_name.lower(), c.cluster_name.lower(),
+                                              c.resource_id))
+    tables = ScopeTables(directory)
+    crosswalk: List[dict] = []
+    seen_vms: set = set()
+    inferred_hosts: List[dict] = []
+    for cluster in ordered:
+        scope = scopes[cluster.resource_id]
+        templates = find_templates(client, scope, cluster, vm_rows, adapters,
+                                   exclude=observed_vms)
+        inferred_hosts.extend(merge_templates(scope, cluster, templates))
+        walk_template_datastores(client, cluster, scope, templates)
+        # One row per virtual machine: an object belongs to the first cluster
+        # in canonical order that holds it, never to two.
+        for row in crosswalk_rows(client, scope, cluster, vm_rows, templates):
+            if row["vm_resource_id"] in seen_vms:
+                continue
+            seen_vms.add(row["vm_resource_id"])
+            crosswalk.append(row)
+    for cluster in ordered:
+        scopes[cluster.resource_id].write_csv(tables)
+    counts = tables.close()
+    crosswalk_path = write_crosswalk(directory, crosswalk)
+    status = "CANCELLED" if any(s.cancelled for s in scopes.values()) else (
+        "COMPLETE" if all(s.complete for s in scopes.values()) else "PARTIAL")
+    details = [f"Relationship query failed: {f.object_id} ({f.relationship}, {f.detail})"
+               for s in scopes.values() for f in s.failures]
+    failed_clusters = [cluster.label for cluster in ordered
+                       if not scopes[cluster.resource_id].complete]
+    return {"scope_status": status, "scope_details": details,
+            "failed_clusters": failed_clusters, "scope_files": counts,
+            "crosswalk": crosswalk_path, "inferred_hosts": inferred_hosts,
+            "objects": sorted({resource_id for scope in scopes.values()
+                               for resource_id in scope.objects}),
+            "crosswalk_rows": len(crosswalk)}
+
+
+def write_crosswalk(directory: str, rows: List[dict]) -> str:
+    """Write vm-crosswalk.csv beside the scope files; returns its path."""
+    path = os.path.join(directory, "vm-crosswalk.csv")
+    writer = TableWriter("vm-crosswalk.csv", path)
+    for row in rows:
+        writer.write(**row)
+    writer.close()
+    return path
+
+
+def write_provenance(directory: str, provenance: dict) -> str:
+    """Write the scope's provenance record; returns its path."""
+    path = os.path.join(directory, "provenance.json")
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(provenance, handle, indent=2, sort_keys=True)
+        handle.write("\n")
+    return path
+
+
+def scope_provenance(client: OpsClient, clusters: List[ClusterRow], selectors: List[str],
+                     prepared: dict) -> dict:
+    """Tool and server versions, selectors and scope status; nothing secret.
+
+    The object list names every ID the walked scopes hold, so every ID the
+    scope files name resolves to an object here or in the crosswalk itself.
+    """
+    return {
+        "tool_version": __version__,
+        "server": client.server,
+        "operations": client.server_version(),
+        "selectors": list(selectors),
+        "clusters": [{"resource_id": c.resource_id, "vcenter": c.vcenter_name,
+                      "cluster": c.cluster_name, "mo_id": c.mo_id} for c in clusters],
+        "scope_status": prepared["scope_status"],
+        "scope_details": prepared["scope_details"],
+        "failed_clusters": prepared["failed_clusters"],
+        "inferred_hosts": prepared["inferred_hosts"],
+        "objects": prepared["objects"],
+    }
+
+
+__all__ = ["CLUSTER_CSV_COLUMNS", "CLUSTER_MAX_DEPTH", "PARENT_HOST_KEY", "POWER_KEY",
+           "TEMPLATE_FLAG_KEY", "ClusterRow", "ClusterSelectorError", "ScopeTables",
+           "choose_clusters", "cluster_inventory", "clusters_csv_rows", "crosswalk_rows",
+           "expand_cluster", "find_templates", "list_clusters", "match_selector",
+           "merge_templates", "properties_latest", "resolve_clusters", "resolve_from",
+           "search_rows", "scope_provenance", "walk_scope", "walk_template_datastores",
+           "write_clusters_csv", "write_crosswalk", "write_provenance"]

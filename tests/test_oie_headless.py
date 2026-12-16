@@ -4,15 +4,22 @@ The clustered fixture holds two vCenters with a duplicate cluster name, a powere
 VM, a shared datastore, a vSAN cluster object and templates reachable only through the
 parent-host property. Everything here runs over the loopback HTTP bridge; no live access.
 """
+from collections import Counter
 import csv
+import json
+import os
 
 import pytest
 
 from ops_metric_harvest import cli
 from ops_metric_harvest.client import OpsClient
+from ops_metric_harvest.oie_csv import validate_csv_file
 from ops_metric_harvest.oie_headless import (
-    CLUSTER_CSV_COLUMNS, ClusterSelectorError, choose_clusters, list_clusters,
-    match_selector, resolve_from, write_clusters_csv)
+    CLUSTER_CSV_COLUMNS, PARENT_HOST_KEY, POWER_KEY, TEMPLATE_FLAG_KEY, ClusterSelectorError,
+    ScopeTables, _identifier, choose_clusters, cluster_inventory, crosswalk_rows,
+    expand_cluster, find_templates, list_clusters, match_selector, merge_templates,
+    properties_latest, resolve_from, search_rows, scope_provenance, walk_scope,
+    write_clusters_csv, write_provenance)
 from tests.fixtures.oie_http import serve_fixture
 
 PASSWORD = 'invented-password'
@@ -137,3 +144,298 @@ def test_cli_clusters_prints_and_writes_without_the_password(estate, tmp_path, c
     assert len(read_csv(str(csv_path))) == 3
     for path in tmp_path.iterdir():
         assert PASSWORD not in path.read_text(encoding='utf-8', errors='ignore')
+
+
+# ---------------------------------------------------------------------------
+# Scope expansion, the templates and the crosswalk
+# ---------------------------------------------------------------------------
+
+
+def cluster_named(client, vcenter, name):
+    return [c for c in list_clusters(client)
+            if (c.vcenter_name, c.cluster_name) == (vcenter, name)][0]
+
+
+def vm_payloads(client):
+    return {row['identifier']: row for row in
+            search_rows(client, {'adapterKind': 'VMWARE', 'resourceKind': 'VirtualMachine'})}
+
+
+def test_expansion_reaches_hosts_datastores_and_the_vsan_object(client):
+    cluster = cluster_named(client, 'vc-harbor-01', 'Quay-A')
+    scope = expand_cluster(client, cluster)
+    kinds = Counter(obj['resourceKind'] for obj in scope.objects.values())
+    assert kinds['HostSystem'] == 2
+    assert kinds['VirtualMachine'] == 3
+    assert kinds['Datastore'] >= 1
+    # The vSAN cluster object hangs under the cluster under a second adapter kind.
+    vsan = [obj for obj in scope.objects.values()
+            if obj['resourceKind'] == 'VirtualSANDCCluster']
+    assert len(vsan) == 1 and vsan[0]['adapterKind'] == 'VirtualAndPhysicalSANAdapter'
+    # The shared datastore belongs to both clusters.
+    shared = scope.raw and [obj for obj in scope.objects.values() if obj['name'] == 'ds-harbor-31']
+    assert len(shared) == 1
+
+
+def test_templates_enter_only_through_the_parent_host_property(client):
+    cluster = cluster_named(client, 'vc-harbor-01', 'Quay-A')
+    scope = expand_cluster(client, cluster)
+    inventory, _payloads = cluster_inventory(client)
+    adapters = client.list_adapter_instances()
+    vm_rows = vm_payloads(client)
+    found = find_templates(client, scope, cluster, vm_rows, adapters)
+    parents = {entry['row']['resourceKey']['name']: entry['parent_host'] for entry in found.values()}
+    # The template on an estate host is found; the one naming an outside host is not.
+    assert parents == {'tpl-harbor-31': 'esx-harbor-12'}
+    merge_templates(scope, cluster, found)
+    names = {obj['name'] for obj in scope.objects.values()}
+    assert 'tpl-harbor-31' in names and 'tpl-harbor-32' not in names
+    # The other vCenter's template belongs to the other cluster, not this one.
+    second = cluster_named(client, 'vc-harbor-02', 'Quay-A')
+    scope2 = expand_cluster(client, second)
+    found2 = find_templates(client, scope2, second, vm_rows, adapters)
+    assert {e['row']['resourceKey']['name'] for e in found2.values()} == {'tpl-harbor-33'}
+
+
+def test_crosswalk_rows_cover_power_state_templates_and_datastores(client, tmp_path):
+    out = tmp_path / 'out'
+    inventory, payloads = cluster_inventory(client)
+    resolved = resolve_from(inventory, ['vc-harbor-01/Quay-A', 'vc-harbor-02/Quay-A'])
+    prepared = walk_scope(client, resolved, payloads, str(out))
+    rows = read_csv(str(out / 'vm-crosswalk.csv'))
+    by_vm = {row['vm_name']: row for row in rows}
+    assert len(rows) == 6
+    # A powered-off VM is in the crosswalk with its state.
+    assert by_vm['web-32']['power_state'] == 'POWERED_OFF'
+    assert by_vm['web-31']['power_state'] == 'POWERED_ON'
+    # Templates carry the flag and take their host from the parent-host property.
+    tpl = by_vm['tpl-harbor-31']
+    assert tpl['is_template'] == '1' and tpl['host_name'] == 'esx-harbor-12'
+    assert by_vm['tpl-harbor-33']['cluster_name'] == 'Quay-A'
+    assert by_vm['tpl-harbor-33']['vcenter_name'] == 'vc-harbor-02'
+    # The shared datastore appears for every VM that uses it.
+    assert 'ds-harbor-31' in json.loads(by_vm['web-32']['datastores'])
+    assert json.loads(by_vm['web-35']['datastores']) == ['ds-harbor-33']
+    # Every VM row carries the identifiers the selectors and joins use.
+    assert all(row['vm_resource_id'] and row['cluster_name'] for row in rows)
+    # The scope files validate against the schema, and so does the crosswalk.
+    for name in ('relationships.csv', 'roots.csv', 'vm-crosswalk.csv'):
+        validate_csv_file(str(out / name))
+    assert prepared['scope_status'] == 'COMPLETE'
+    assert prepared['crosswalk_rows'] == 6
+
+
+def test_crosswalk_rows_accept_a_prebuilt_scope(client):
+    cluster = cluster_named(client, 'vc-harbor-01', 'Quay-B')
+    scope = expand_cluster(client, cluster)
+    vm_rows = {obj_id: {'identifier': obj_id,
+                        'resourceKey': {'resourceIdentifiers': [
+                            {'name': 'VMEntityObjectID', 'value': 'vm-' + obj_id[-4:]}]}}
+               for obj_id in scope.objects if scope.objects[obj_id]['resourceKind'] == 'VirtualMachine'}
+    rows = crosswalk_rows(client, scope, cluster, vm_rows, {})
+    # Datastores are end points of the walk: the shared datastore enters through
+    # Quay-B's own host, and no VM of the sibling cluster follows it.
+    assert {row['vm_name'] for row in rows} == {'web-34'}
+    assert rows[0]['is_template'] == 0 and rows[0]['cluster_name'] == 'Quay-B'
+
+
+def test_datastores_are_end_points_of_the_walk(client):
+    """Rule 1: a datastore ends the walk; a shared one never pulls another cluster's VMs."""
+    cluster = cluster_named(client, 'vc-harbor-01', 'Quay-B')
+    scope = expand_cluster(client, cluster)
+    names = {obj['name'] for obj in scope.objects.values()}
+    assert 'web-34' in names and 'ds-harbor-31' in names
+    assert not {'web-31', 'web-32', 'web-33'} & names
+    # The walk never asked a datastore for children: only the cluster, its hosts
+    # and its VMs were queried.
+    kinds = Counter(obj['resourceKind'] for obj in scope.objects.values())
+    assert kinds == Counter({'HostSystem': 1, 'VirtualMachine': 1, 'Datastore': 2,
+                             'ClusterComputeResource': 1})
+
+
+def test_parent_host_matches_case_insensitively_and_the_csv_keeps_the_estate_spelling(client,
+                                                                                      tmp_path):
+    """Rule 6: a property naming the estate host in another case still finds it.
+
+    The fixture names esx-harbor-12 as 'ESX-HARBOR-12': Operations answers the
+    property in whatever case the vCenter holds, so the match ignores case and
+    the written CSV carries the estate's own spelling.
+    """
+    out = tmp_path / 'case'
+    inventory, payloads = cluster_inventory(client)
+    cluster = resolve_from(inventory, ['vc-harbor-01/Quay-A'])[0]
+    walk_scope(client, [cluster], payloads, str(out))
+    rows = read_csv(str(out / 'vm-crosswalk.csv'))
+    tpl = next(row for row in rows if row['vm_name'] == 'tpl-harbor-31')
+    assert tpl['host_name'] == 'esx-harbor-12'
+
+
+def test_fallback_templates_keep_their_datastores_but_no_observed_host_edge(client, tmp_path):
+    """Rule 4: a property-found template keeps its datastores, and its host link
+    is recorded as inferred in provenance.json, never as a relationships.csv row."""
+    out = tmp_path / 'tpl'
+    inventory, payloads = cluster_inventory(client)
+    cluster = resolve_from(inventory, ['vc-harbor-01/Quay-A'])[0]
+    prepared = walk_scope(client, [cluster], payloads, str(out))
+    assert prepared['scope_status'] == 'COMPLETE'
+    write_provenance(str(out), scope_provenance(client, [cluster], ['vc-harbor-01/Quay-A'],
+                                                prepared))
+    rows = read_csv(str(out / 'vm-crosswalk.csv'))
+    tpl = next(r for r in rows if r['vm_name'] == 'tpl-harbor-31')
+    # The template's own datastore links are walked, like every other VM's.
+    assert json.loads(tpl['datastores']) == ['ds-harbor-31']
+    # The host comes from the parent-host property, and that inference is never
+    # written as an observed relationship: relationships.csv holds no edge to
+    # the template, only its datastore edge.
+    rel = read_csv(str(out / 'relationships.csv'))
+    assert all(r['child_id'] != tpl['vm_resource_id'] for r in rel)
+    assert [r for r in rel if r['parent_id'] == tpl['vm_resource_id']]
+    # The inference is recorded as inferred, in the provenance record.
+    record = json.loads((out / 'provenance.json').read_text(encoding='utf-8'))
+    assert record['inferred_hosts'] == [{'resource_id': tpl['vm_resource_id'],
+                                         'host': 'esx-harbor-12'}]
+    # The template still roots under its cluster.
+    roots = read_csv(str(out / 'roots.csv'))
+    assert any(r['object_id'] == tpl['vm_resource_id'] for r in roots)
+
+
+# ---------------------------------------------------------------------------
+# Both wire shapes
+# ---------------------------------------------------------------------------
+
+
+def test_the_reference_property_shape_answers_the_same_latest_values(tmp_path):
+    """Both response shapes for latest properties give one answer.
+
+    The fake API answers with ``objectId`` and ``property-list``; the reference
+    script reads ``resourceId`` and ``property-contents.property-content`` with
+    ``statKey``. A scope walk over either shape writes the same values.
+    """
+    answers = {}
+    for shape in ('fake', 'reference'):
+        with serve_fixture('clustered') as (url, fixture, calls, control):
+            control['shapes'] = set() if shape == 'fake' else {'properties'}
+            made = OpsClient(url, retries=1)
+            made.login(USER, PASSWORD, 'Local Users')
+            try:
+                vm_ids = sorted(row['identifier'] for row in
+                                search_rows(made, {'adapterKind': 'VMWARE',
+                                                   'resourceKind': 'VirtualMachine'}))
+                answers[shape] = properties_latest(
+                    made, vm_ids, (POWER_KEY, TEMPLATE_FLAG_KEY, PARENT_HOST_KEY))
+            finally:
+                made.release_token()
+    assert answers['fake'] == answers['reference']
+    assert answers['reference']
+    assert {entry[POWER_KEY] for entry in answers['reference'].values()} >= {'POWERED_ON',
+                                                                             'POWERED_OFF'}
+    # And a whole scope walk over the reference shape collects the same crosswalk.
+    with serve_fixture('clustered') as (url, fixture, calls, control):
+        control['shapes'] = {'properties'}
+        made = OpsClient(url, retries=1)
+        made.login(USER, PASSWORD, 'Local Users')
+        try:
+            inventory, payloads = cluster_inventory(made)
+            cluster = resolve_from(inventory, ['vc-harbor-01/Quay-A'])[0]
+            prepared = walk_scope(made, [cluster], payloads, str(tmp_path / 'refshape'))
+            assert prepared['scope_status'] == 'COMPLETE'
+            by_vm = {row['vm_name']: row
+                     for row in read_csv(str(tmp_path / 'refshape' / 'vm-crosswalk.csv'))}
+            assert by_vm['web-32']['power_state'] == 'POWERED_OFF'
+            assert by_vm['tpl-harbor-31']['is_template'] == '1'
+            assert 'ds-harbor-31' in json.loads(by_vm['web-31']['datastores'])
+        finally:
+            made.release_token()
+
+
+def test_the_reference_identifier_envelope_still_names_every_cluster(tmp_path):
+    """The identifier shape the reference script reads: identifierType.name."""
+    row = {'resourceKey': {'resourceIdentifiers': [
+        {'name': 'VMEntityObjectID', 'value': 'domain-c101'},
+        {'identifierType': {'name': 'VMEntityVCID'}, 'value': 'domain-c9'}]}}
+    assert _identifier(row, 'VMEntityObjectID') == 'domain-c101'
+    assert _identifier(row, 'VMEntityVCID') == 'domain-c9'
+    assert _identifier(row, 'no-such') == ''
+    with serve_fixture('clustered') as (url, fixture, calls, control):
+        control['shapes'] = {'identifiers'}
+        made = OpsClient(url, retries=1)
+        made.login(USER, PASSWORD, 'Local Users')
+        try:
+            clusters = list_clusters(made)
+            assert {(c.vcenter_name, c.cluster_name): c.mo_id for c in clusters} == {
+                ('vc-harbor-01', 'Quay-A'): 'domain-c101',
+                ('vc-harbor-01', 'Quay-B'): 'domain-c102',
+                ('vc-harbor-02', 'Quay-A'): 'domain-c201'}
+            assert all(c.vcenter_id for c in clusters)
+            # The managed-object-ID selector form resolves.
+            assert resolve_from(clusters, ['vc-harbor-01/domain-c101'])[0].cluster_name == 'Quay-A'
+            inventory, payloads = cluster_inventory(made)
+            cluster = resolve_from(inventory, ['vc-harbor-02/domain-c201'])[0]
+            walk_scope(made, [cluster], payloads, str(tmp_path / 'ids'))
+            rows = read_csv(str(tmp_path / 'ids' / 'vm-crosswalk.csv'))
+            # Every VM carries a managed object ID: the template's literal one,
+            # and a resolved one for web-35 (the fixture recasts IDs that name
+            # estate objects, as the live API's UUID identifiers do).
+            assert {r['vm_name']: r['vm_object_id'] for r in rows}['tpl-harbor-33'] == 'vm-533'
+            assert all(r['vm_object_id'] for r in rows)
+        finally:
+            made.release_token()
+
+
+# ---------------------------------------------------------------------------
+# The scope command
+# ---------------------------------------------------------------------------
+
+
+def test_scope_tables_write_plain_csv_files(tmp_path):
+    from datetime import datetime, timezone
+    directory = tmp_path / 'tables'
+    tables = ScopeTables(str(directory))
+    tables.scope('COMPLETE', [])
+    tables.relationship(parent_id='00000000-0000-4000-8000-000000000001',
+                        child_id='00000000-0000-4000-8000-000000000002',
+                        observed_at=datetime.now(timezone.utc))
+    tables.root(root_id='00000000-0000-4000-8000-000000000001',
+                object_id='00000000-0000-4000-8000-000000000002', depth=1, via_unexported=False)
+    counts = tables.close()
+    assert counts == {'relationships.csv': 1, 'roots.csv': 1}
+    assert tables.scope_status == 'COMPLETE'
+    validate_csv_file(str(directory / 'relationships.csv'))
+    validate_csv_file(str(directory / 'roots.csv'))
+
+
+def test_cli_scope_writes_the_four_files_and_exits_zero(estate, tmp_path, capsys, monkeypatch):
+    url, _, _, _ = estate
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    out = tmp_path / 'scope'
+    code = cli.main(['scope', '--server', url, '--user', USER,
+                     '--password-env', 'OMH_TEST_PASSWORD', '--out', str(out),
+                     '--cluster', 'vc-harbor-01/Quay-A'])
+    captured = capsys.readouterr()
+    assert code == 0, captured.out + captured.err
+    assert 'COMPLETE' in captured.out
+    # Exactly the scope walk's four files: no metrics, no journal, no ZIP.
+    assert sorted(os.listdir(out)) == ['provenance.json', 'relationships.csv',
+                                       'roots.csv', 'vm-crosswalk.csv']
+    record = json.loads((out / 'provenance.json').read_text(encoding='utf-8'))
+    assert record['scope_status'] == 'COMPLETE'
+    assert record['selectors'] == ['vc-harbor-01/Quay-A']
+    assert PASSWORD not in captured.out + captured.err
+    for path in out.iterdir():
+        assert PASSWORD not in path.read_text(encoding='utf-8', errors='ignore')
+
+
+def test_cli_scope_walks_two_overlapping_clusters_once(estate, tmp_path, capsys, monkeypatch):
+    """Two clusters sharing objects: the files hold every VM once, never twice."""
+    url, _, _, _ = estate
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    out = tmp_path / 'two'
+    code = cli.main(['scope', '--server', url, '--user', USER,
+                     '--password-env', 'OMH_TEST_PASSWORD', '--out', str(out),
+                     '--cluster', 'vc-harbor-01/Quay-A', '--cluster', 'vc-harbor-01/Quay-B'])
+    captured = capsys.readouterr()
+    assert code == 0, captured.out + captured.err
+    rows = read_csv(str(out / 'vm-crosswalk.csv'))
+    assert len({row['vm_resource_id'] for row in rows}) == len(rows)
+    rel = read_csv(str(out / 'relationships.csv'))
+    assert len({(row['parent_id'], row['child_id']) for row in rel}) == len(rel)

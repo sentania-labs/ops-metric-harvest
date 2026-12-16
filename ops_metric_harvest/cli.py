@@ -73,6 +73,50 @@ def _clusters(args):
         client.release_token()
 
 
+def _scope(args):
+    from ops_metric_harvest.client import OpsClientError
+    from ops_metric_harvest.oie_headless import (ClusterSelectorError, choose_clusters,
+                                                 cluster_inventory, resolve_from,
+                                                 scope_provenance, walk_scope, write_provenance)
+
+    client = _connect(args)
+    if client is None:
+        return 1
+    try:
+        inventory, payloads = cluster_inventory(client)
+        selectors = list(args.cluster or [])
+        if selectors:
+            clusters = resolve_from(inventory, selectors)
+        else:
+            if not sys.stdin.isatty():
+                print("No --cluster given and no terminal to pick from.", file=sys.stderr)
+                return 1
+            clusters = choose_clusters(inventory)
+            if not clusters:
+                print("No clusters selected.", file=sys.stderr)
+                return 1
+        prepared = walk_scope(client, clusters, payloads, args.out)
+        write_provenance(args.out, scope_provenance(client, clusters, selectors, prepared))
+        if prepared["scope_status"] != "COMPLETE":
+            # A failed scope query never lets the run claim COMPLETE.
+            for label in prepared["failed_clusters"]:
+                print(f"Scope incomplete for {label}", file=sys.stderr)
+            for detail in prepared["scope_details"]:
+                print(detail, file=sys.stderr)
+        print(f"{prepared['scope_status']} · {args.out}")
+        return 0 if prepared["scope_status"] == "COMPLETE" else 1
+    except ClusterSelectorError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    except OpsClientError as exc:
+        # A failed request - at sign-in, inventory or scope - is a one-line
+        # CLI error, never a Python traceback.
+        print(str(exc), file=sys.stderr)
+        return 1
+    finally:
+        client.release_token()
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Operations Inventory Explorer')
     parser.add_argument('--version', action='version', version=__version__)
@@ -89,6 +133,15 @@ def main(argv=None):
     clusters.add_argument('--user', help='User name; prompted when missing')
     clusters.add_argument('--password-env', help='Read the password from this environment variable')
     clusters.add_argument('--csv', help='Also write the listing to this CSV file')
+    scope = sub.add_parser('scope', help='Walk cluster scope into an output folder',
+                           allow_abbrev=False)
+    scope.add_argument('--server', required=True, help='VCF Operations server address')
+    scope.add_argument('--auth-source', help='Authentication source name')
+    scope.add_argument('--user', help='User name; prompted when missing')
+    scope.add_argument('--password-env', help='Read the password from this environment variable')
+    scope.add_argument('--out', required=True, help='Output folder')
+    scope.add_argument('--cluster', action='append',
+                       help='Resource ID, vcenter/cluster or vcenter/object ID; repeatable')
     args = parser.parse_args(argv)
     if args.command == 'recipe-check':
         try:
@@ -102,6 +155,8 @@ def main(argv=None):
         return 0
     if args.command == 'clusters':
         return _clusters(args)
+    if args.command == 'scope':
+        return _scope(args)
     from ops_metric_harvest.gui.app import run_gui
     return run_gui(theme=getattr(args, 'theme', 'light'), screenshot=getattr(args, 'screenshot', None))
 
