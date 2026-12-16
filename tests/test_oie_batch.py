@@ -2005,3 +2005,63 @@ def test_each_property_unit_observes_its_own_time(tmp_path):
     first = _csv_rows(str(tmp_path), units[0])[0]["observed_at"]
     second = _csv_rows(str(tmp_path), units[1])[0]["observed_at"]
     assert first < second  # the second unit was observed after the first returned
+
+
+# ---------------------------------------------------------------------------
+# Per-instance properties: wildcard keys (":*|").
+# ---------------------------------------------------------------------------
+
+
+def test_build_plan_gives_wildcard_keys_their_own_units():
+    """Rule 1: wildcard keys leave the ordinary property units for their own
+    propsw-<kind>-<NNN> units, after that kind's ordinary units, each marked
+    "wildcard". A kind with only wildcard keys has no ordinary unit."""
+    plan = build_plan(_objects("a", "b") + _objects("h1", kind="HostSystem"),
+                      {"VirtualMachine": ["cpu|usage_average"]},
+                      EPOCH_MS, days=1,
+                      property_fields={"VirtualMachine": ["summary|hostname",
+                                                          "virtualDisk:*|datastore"],
+                                       "HostSystem": ["virtualDisk:*|datastore"]})
+    units = plan["prop_units"]
+    by_id = {unit["id"]: unit for unit in units}
+    assert set(by_id) == {"props-VirtualMachine-001", "propsw-VirtualMachine-001",
+                          "propsw-HostSystem-001"}
+    # The ordinary unit keeps only the ordinary key.
+    assert by_id["props-VirtualMachine-001"]["keys"] == ["summary|hostname"]
+    assert "wildcard" not in by_id["props-VirtualMachine-001"]
+    # The wildcard units follow their kind's ordinary units and carry the mark.
+    ordinary_at = units.index(by_id["props-VirtualMachine-001"])
+    wildcard_at = units.index(by_id["propsw-VirtualMachine-001"])
+    assert wildcard_at > ordinary_at
+    assert by_id["propsw-VirtualMachine-001"]["wildcard"] is True
+    assert by_id["propsw-VirtualMachine-001"]["keys"] == ["virtualDisk:*|datastore"]
+    assert by_id["propsw-HostSystem-001"]["wildcard"] is True
+    assert by_id["propsw-HostSystem-001"]["keys"] == ["virtualDisk:*|datastore"]
+    # A kind with only wildcard keys has no ordinary unit - and none appeared.
+    assert not any(unit["id"].startswith("props-HostSystem") for unit in units)
+
+
+def test_build_plan_cuts_wildcard_units_into_chunks_of_at_most_100():
+    """Rule 1.1: wildcard units chunk like the ordinary ones: sorted ids, at
+    most 100 each, numbered propsw-<kind>-NNN."""
+    ids = [f"obj-{n:03d}" for n in range(150)]
+    plan = build_plan(_objects(*ids), {"VirtualMachine": ["cpu|usage_average"]},
+                      EPOCH_MS, days=1,
+                      property_fields={"VirtualMachine": ["virtualDisk:*|datastore"]})
+    units = plan["prop_units"]
+    assert [unit["id"] for unit in units] == ["propsw-VirtualMachine-001",
+                                              "propsw-VirtualMachine-002"]
+    assert [len(unit["objects"]) for unit in units] == [100, 50]
+    assert units[0]["objects"] == sorted(ids)[:100]
+    assert units[0]["wildcard"] is True
+
+
+def test_a_plan_without_wildcard_keys_is_untouched():
+    """Rule 1.2: no wildcard key anywhere plans exactly what it plans today."""
+    plain = build_plan(_objects("a", "b"), {"VirtualMachine": ["cpu|usage_average"]},
+                       EPOCH_MS, days=1,
+                       property_fields={"VirtualMachine": ["summary|hostname"]})
+    assert plain["prop_units"] == [
+        {"id": "props-VirtualMachine-001", "kind": "VirtualMachine",
+         "keys": ["summary|hostname"], "objects": ["a", "b"]}]
+    assert all("wildcard" not in unit for unit in plain["prop_units"])

@@ -31,6 +31,9 @@ INTERVAL_SECONDS = 300
 #: The chunk size of a property unit: one latest-property POST per chunk.
 PROP_CAP = 100
 
+#: The marker a property key carries to stand for any instance: "group:*|leaf".
+WILDCARD_MARK = ":*|"
+
 
 def load_metric_fields(path: str, keys_header: str = 'statKeys') -> Dict[str, List[str]]:
     """``{kind: [keys]}`` from a CSV headed ``ResourceKind,<keys_header>``.
@@ -127,13 +130,28 @@ def build_plan(objects: List[Dict[str, Any]], fields: Dict[str, List[str]], now_
         ids = sorted(set(by_kind.get(kind) or []))
         if not keys or not ids:
             continue
+        # A key carrying ":*|" is a per-instance (wildcard) key: the latest-
+        # property POST has no wildcard, so these leave the ordinary units for
+        # their own, one GET per object, after that kind's ordinary units.
+        ordinary = [key for key in keys if WILDCARD_MARK not in key]
+        wild = [key for key in keys if WILDCARD_MARK in key]
         for number, index in enumerate(range(0, len(ids), PROP_CAP), start=1):
-            prop_units.append({
-                "id": f"props-{kind}-{number:03d}",
-                "kind": kind,
-                "keys": keys,
-                "objects": ids[index:index + PROP_CAP],
-            })
+            if ordinary:
+                prop_units.append({
+                    "id": f"props-{kind}-{number:03d}",
+                    "kind": kind,
+                    "keys": list(ordinary),
+                    "objects": ids[index:index + PROP_CAP],
+                })
+        for number, index in enumerate(range(0, len(ids), PROP_CAP), start=1):
+            if wild:
+                prop_units.append({
+                    "id": f"propsw-{kind}-{number:03d}",
+                    "kind": kind,
+                    "keys": list(wild),
+                    "objects": ids[index:index + PROP_CAP],
+                    "wildcard": True,
+                })
     if prop_units:
         plan["prop_units"] = prop_units
     return plan
