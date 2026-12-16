@@ -94,19 +94,32 @@ def vmware_instances(client: OpsClient) -> set:
             if kind == VMWARE}
 
 
+def vmware_state(row: dict, vmware: set) -> Optional[dict]:
+    """The ``resourceStatusStates`` entry of the VMWARE adapter reporting a row.
+
+    A row carries no top-level adapter instance: ``resourceStatusStates`` holds
+    one entry per reporting adapter, and the VMWARE one is the entry whose
+    ``adapterInstanceId`` belongs to a VMWARE adapter. The other entries - a
+    SAN adapter reporting on a vSAN datastore, say - are ignored. On an object
+    deleted in vCenter this is the only entry left: it reads ``resourceState``
+    ``NOT_EXISTING`` with the ``resourceStatus`` and ``statusMessage`` keys
+    ABSENT.
+    """
+    for state in (row.get("resourceStatusStates") or []):
+        instance = state.get("adapterInstanceId")
+        if instance and instance in vmware:
+            return state
+    return None
+
+
 def vcenter_reporter(row: dict, vmware: set) -> str:
     """The adapter instance that reports on a row, per the vCenter rule.
 
-    A row carries no top-level adapter instance: ``resourceStatusStates`` holds
-    one entry per reporting adapter, and the vCenter is the entry whose
-    ``adapterInstanceId`` belongs to a VMWARE adapter. The other entries - a
-    SAN adapter reporting on a vSAN datastore, say - are ignored.
+    The VMWARE entry's instance; the empty string when no VMWARE adapter
+    reports on the row.
     """
-    for state in row.get("resourceStatusStates") or []:
-        instance = state.get("adapterInstanceId")
-        if instance and instance in vmware:
-            return instance
-    return ""
+    state = vmware_state(row, vmware)
+    return state.get("adapterInstanceId", "") if state else ""
 
 
 def search_rows(client: OpsClient, params: dict, page_size: int = 1000) -> List[dict]:
@@ -526,6 +539,27 @@ def walk_scope(client: OpsClient, clusters: List[ClusterRow],
             failed.failures.append(
                 RelationshipFailure(cluster.resource_id, "CHILD", failure_line(exc)))
             scopes[cluster.resource_id] = failed
+    # A VM deleted in vCenter stays in Operations for a while: its VMWARE
+    # status entry reads NOT_EXISTING and the properties query answers no row
+    # for it. Such an object leaves every file of the run, counted per cluster
+    # in the provenance record; a NO_DATA_RECEIVING entry is a live object and
+    # stays. Only the VMWARE entry decides - other adapters may still read it.
+    not_existing: Dict[str, int] = {}
+    for cluster in clusters:
+        scope = scopes[cluster.resource_id]
+        dropped = 0
+        for object_id in sorted(scope.objects):
+            state = vmware_state(scope.raw.get(object_id) or {}, vmware)
+            if state is None or state.get("resourceState") != "NOT_EXISTING":
+                continue
+            del scope.objects[object_id]
+            scope.memberships = [m for m in scope.memberships if m.object_id != object_id]
+            for edge in [e for e in scope.relationships if object_id in e]:
+                del scope.relationships[edge]
+            scope.traversed_count -= 1
+            dropped += 1
+        if dropped:
+            not_existing[cluster.label] = dropped
     observed_vms = {resource_id for scope in scopes.values()
                     for resource_id, obj in scope.objects.items()
                     if obj["resourceKind"] == VM_KIND}
@@ -581,15 +615,8 @@ def walk_scope(client: OpsClient, clusters: List[ClusterRow],
             if hosts:
                 row["host_name"] = ";".join(sorted(hosts))
             crosswalk.append(row)
-    # A cross-check difference the run has explained - an object that hangs
-    # under a datastore end point and entered the scope by inference, or that
-    # another selected cluster's scope holds - is no longer a gap. What still
-    # differs is named in the details, never left as a silent PARTIAL.
-    held = {object_id for scope in scopes.values() for object_id in scope.objects}
     for cluster in ordered:
-        scope = scopes[cluster.resource_id]
-        scope.reconcile_cross_checks(held)
-        scope.write_csv(tables)
+        scopes[cluster.resource_id].write_csv(tables)
     counts = tables.close()
     crosswalk_path = write_crosswalk(directory, crosswalk)
     status = "CANCELLED" if any(s.cancelled for s in scopes.values()) else (
@@ -602,6 +629,7 @@ def walk_scope(client: OpsClient, clusters: List[ClusterRow],
     return {"scope_status": status, "scope_details": details,
             "failed_clusters": failed_clusters, "scope_files": counts,
             "crosswalk": crosswalk_path, "inferred_hosts": inferred_hosts,
+            "not_existing": not_existing,
             "objects": sorted({resource_id for scope in scopes.values()
                                for resource_id in scope.objects}),
             "crosswalk_rows": len(crosswalk)}
@@ -644,6 +672,7 @@ def scope_provenance(client: OpsClient, clusters: List[ClusterRow], selectors: L
         "scope_status": prepared["scope_status"],
         "scope_details": prepared["scope_details"],
         "failed_clusters": prepared["failed_clusters"],
+        "not_existing": prepared["not_existing"],
         "inferred_hosts": prepared["inferred_hosts"],
         "objects": prepared["objects"],
     }
@@ -656,5 +685,5 @@ __all__ = ["CLUSTER_CSV_COLUMNS", "CLUSTER_MAX_DEPTH", "PARENT_HOST_KEY", "POWER
            "expand_cluster", "find_templates", "list_clusters", "match_selector",
            "merge_templates", "properties_latest", "resolve_clusters", "resolve_from",
            "search_rows", "scope_provenance", "vcenter_reporter", "vmware_instances",
-           "walk_scope", "walk_template_datastores", "write_clusters_csv", "write_crosswalk",
+           "vmware_state", "walk_scope", "walk_template_datastores", "write_clusters_csv", "write_crosswalk",
            "write_provenance"]

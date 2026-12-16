@@ -109,8 +109,9 @@ the second adapter kind. It writes `relationships.csv`, `roots.csv` and
 `vm-crosswalk.csv` (one row per virtual machine, with vCenter, cluster, host, power
 state, template flag and datastores; see the CSV schema guide) and `provenance.json`
 naming the tool and Operations versions, the selectors used, the scope status, the
-inferred template-host links and the object list every file ID resolves against. It
-fetches no metrics. A failed cluster query names the cluster on stderr, records
+inferred template-host links, the objects a VM deleted in vCenter left out of the
+files (`not_existing`, counted per cluster) and the object list every file ID resolves
+against. It fetches no metrics. A failed cluster query names the cluster on stderr, records
 `scope_status: PARTIAL` and exits non-zero. Passwords come from `--password-env NAME`
 or an interactive prompt; there is no `--password` argument. Both commands take
 `--ca-bundle FILE` to trust a private CA and `--insecure` to skip certificate checks

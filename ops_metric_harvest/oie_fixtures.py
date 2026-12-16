@@ -94,6 +94,8 @@ QUIRKS: Dict[str, str] = {
     "host-0003": "children call answers 403",
     "host-0004": "property call answers 403",
     "vm-tpl-0001": "template with no data at all",
+    "vm-3007": "deleted in vCenter: one NOT_EXISTING status entry, no properties row",
+    "vm-3008": "the VMWARE status entry reads NO_DATA_RECEIVING: a live object",
 }
 
 _KINDEX: Dict[str, Tuple[str, str]] = {
@@ -1111,6 +1113,17 @@ class _ClusteredWorld:
         self._add("VsanDisk", "vsandisk-harbor-01", "vsandisk-9001",
                   "VirtualAndPhysicalSANAdapter", parents=(ds1["identifier"],),
                   instance="ai-0004")
+        # A VM deleted in vCenter stays in Operations for a while: one status
+        # entry, its VMWARE adapter reading NOT_EXISTING, and the properties
+        # query answers no row for it. Beside it, a live VM whose VMWARE entry
+        # reads NO_DATA_RECEIVING.
+        gone = self._add("VirtualMachine", "web-37", "vm-3007", "VMWARE",
+                         parents=(hosts[2]["identifier"],), mo_id="vm-3007", vc_id=vc1)
+        gone["not_existing"] = True
+        stalled = self._add("VirtualMachine", "web-38", "vm-3008", "VMWARE",
+                            parents=(hosts[2]["identifier"],), mo_id="vm-3008", vc_id=vc1)
+        stalled["dataStatus"] = "No data received"
+        self.vm_facts["vm-3008"] = {"summary|runtime|powerState": "Powered On"}
 
 
 _SMALL: Optional[_World] = None
@@ -1520,7 +1533,8 @@ class FixtureServer:
         values = []
         for identifier in ids:
             obj = _object_by_id(self.world, identifier)
-            if obj is None:
+            if obj is None or obj.get("not_existing"):
+                # A VM deleted in vCenter gets no properties row at all.
                 continue
             if identifier == "host-0004":
                 raise FixtureError(403, "Forbidden")
@@ -1689,6 +1703,17 @@ def _resource_payload(obj: Dict[str, Any], *, legacy: bool = False) -> Dict[str,
             "adapterInstanceId": obj["adapterInstanceId"],
             "creationTime": EPOCH_MS,
         }
+    reporters = obj.get("reporters") or (obj["adapterInstanceId"],)
+    if obj.get("not_existing"):
+        # Deleted in vCenter: one entry per reporting adapter, its resourceState
+        # NOT_EXISTING, the resourceStatus and statusMessage keys ABSENT.
+        states = [{"adapterInstanceId": instance, "resourceState": "NOT_EXISTING"}
+                  for instance in reporters]
+    else:
+        states = [{"adapterInstanceId": instance, "resourceState": "STARTED",
+                   "resourceStatus": _RESOURCE_STATUS.get(obj["dataStatus"], "NO_DATA_RECEIVING"),
+                   "statusMessage": ""}
+                  for instance in reporters]
     return {
         "badges": [],
         "creationTime": EPOCH_MS,
@@ -1707,13 +1732,7 @@ def _resource_payload(obj: Dict[str, Any], *, legacy: bool = False) -> Dict[str,
             ],
             "resourceKindKey": obj["resourceKindKey"],
         },
-        "resourceStatusStates": [
-            {"adapterInstanceId": instance,
-             "resourceState": "STARTED",
-             "resourceStatus": _RESOURCE_STATUS.get(obj["dataStatus"], "NO_DATA_RECEIVING"),
-             "statusMessage": ""}
-            for instance in obj.get("reporters") or (obj["adapterInstanceId"],)
-        ],
+        "resourceStatusStates": states,
     }
 
 

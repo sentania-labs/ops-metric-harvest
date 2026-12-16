@@ -6,7 +6,7 @@ observed graph separately for each root. Output filters never prune the walk.
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Callable, Optional
 
@@ -49,10 +49,18 @@ class CrossCheck:
     independent_count: Optional[int]
     only_walked: frozenset[str] = frozenset()
     only_independent: frozenset[str] = frozenset()
+    #: False when the deep answer named no structure - every row related to the
+    #: requested root alone. Then an object under an end point cannot be told
+    #: from one the walk missed, and only a walked ghost fails the check.
+    structured: bool = True
 
     @property
     def matches(self):
-        return self.independent_count is not None and not (self.only_walked or self.only_independent)
+        if self.independent_count is None or self.only_walked:
+            return False
+        # A root-only answer carries no structure: an object under an end point
+        # cannot be told from one the walk missed, so only a ghost fails it.
+        return not (self.only_independent and self.structured)
 
 
 @dataclass(frozen=True)
@@ -80,21 +88,6 @@ class ScopeResult:
     @property
     def complete(self):
         return not self.cancelled and not self.failures and all(c.matches for c in self.cross_checks)
-
-    def reconcile_cross_checks(self, held=()):
-        """Explain cross-check differences the run has already settled.
-
-        An object the walk never reached because it hangs under an end point can
-        still belong to the run: a template under a datastore, found by its
-        parent-host property, or held by another selected cluster's scope. Once
-        ``held`` - the run's object IDs - or this scope's own objects name such
-        an ID, the difference is no longer a gap; only what remains is reported.
-        """
-        known = set(held) | set(self.objects)
-        self.cross_checks = [check if check.matches else replace(
-            check, only_independent=frozenset(object_id for object_id in check.only_independent
-                                              if object_id not in known))
-            for check in self.cross_checks]
 
     @property
     def shared_ids(self):
@@ -142,17 +135,21 @@ def _pruned_descendants(root, rows, endpoints, kept=None):
     ``rows`` are the response rows of one deep relationship query; each names the
     child and its immediate related resource. An end point is a member, but the
     walk never follows what sits under it, so the comparison set must not either.
-    A root-only ``relatedResources`` carries no structure to prune with; then
-    ``kept`` - the (adapter, kind) pairs the caller's walk exports - narrows the
-    comparison to the kinds that matter, and objects under an end point that the
-    run explains later are settled by :meth:`ScopeResult.reconcile_cross_checks`.
+    Returns ``(ids, structured)``: ``structured`` is False when no row names a
+    related resource other than the requested root - a root-only answer carries
+    no structure to prune with, so ``kept`` (the (adapter, kind) pairs the
+    caller's walk exports) narrows the comparison to the kinds that matter.
     """
     children: dict[str, set] = {}
     kinds: dict[str, tuple] = {}
+    structured = not rows
     for row in rows:
         obj = _resource(row['resource'])
         kinds[obj['resourceId']] = (obj['adapterKind'], obj['resourceKind'])
-        for parent in row['relatedResources']:
+        related = row['relatedResources']
+        if any(parent != root for parent in related):
+            structured = True
+        for parent in related:
             children.setdefault(parent, set()).add(obj['resourceId'])
     seen: set = set()
     queue = deque([root])
@@ -165,7 +162,7 @@ def _pruned_descendants(root, rows, endpoints, kept=None):
                     queue.append(child)
     if kept is not None:
         seen = {obj for obj in seen if kinds.get(obj) in kept}
-    return seen - {root}
+    return seen - {root}, structured
 
 
 def cross_check_lines(checks):
@@ -308,9 +305,9 @@ def resolve_scope(client, roots, *, direction: str, max_depth: int,
             walked = set(_distances(root, graph, max_depth)) - {root}
             try:
                 deep_rows = read([root], deep_relation) if max_depth else []
-                independent = _pruned_descendants(root, deep_rows, endpoints, crosscheck)
+                independent, structured = _pruned_descendants(root, deep_rows, endpoints, crosscheck)
                 result.cross_checks.append(CrossCheck(root, len(walked), len(independent),
-                    frozenset(walked - independent), frozenset(independent - walked)))
+                    frozenset(walked - independent), frozenset(independent - walked), structured))
             except SessionExpiredError:
                 raise
             except OpsClientError as exc:

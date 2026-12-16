@@ -452,6 +452,32 @@ def test_crosswalk_rows_cover_power_state_templates_and_datastores(client, tmp_p
     assert prepared['crosswalk_rows'] == 9
 
 
+def test_a_deleted_vm_leaves_the_files_and_a_stalled_vm_stays(estate, tmp_path, capsys,
+                                                              monkeypatch):
+    """Step 5: a VM deleted in vCenter keeps exactly one status entry - its
+    VMWARE adapter reading resourceState NOT_EXISTING, with no resourceStatus
+    or statusMessage - and the properties query answers no row for it. It
+    leaves all three files and is counted per cluster in the provenance record.
+    A VM whose VMWARE entry reads NO_DATA_RECEIVING is live and stays."""
+    url, fixture, _, _ = estate
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    out = tmp_path / 'gone'
+    code = cli.main(['scope', '--server', url, '--user', USER,
+                     '--password-env', 'OMH_TEST_PASSWORD', '--out', str(out),
+                     '--cluster', 'vc-harbor-01/Quay-B'])
+    captured = capsys.readouterr()
+    assert code == 0, captured.out + captured.err
+    deleted, stalled = fixture._public_ids['vm-3007'], fixture._public_ids['vm-3008']
+    for name in ('relationships.csv', 'roots.csv', 'vm-crosswalk.csv'):
+        assert deleted not in (out / name).read_text(encoding='utf-8')
+    record = json.loads((out / 'provenance.json').read_text(encoding='utf-8'))
+    assert record['not_existing'] == {'vc-harbor-01/Quay-B': 1}
+    assert deleted not in record['objects']
+    rows = {row['vm_name']: row for row in read_csv(str(out / 'vm-crosswalk.csv'))}
+    assert 'web-38' in rows and rows['web-38']['power_state'] == 'Powered On'
+    assert stalled in (out / 'vm-crosswalk.csv').read_text(encoding='utf-8')
+
+
 def test_crosswalk_rows_accept_a_prebuilt_scope(client):
     cluster = cluster_named(client, 'vc-harbor-01', 'Quay-B')
     scope = expand_cluster(client, cluster)
@@ -463,9 +489,11 @@ def test_crosswalk_rows_accept_a_prebuilt_scope(client):
     # Datastores are end points of the walk: the shared datastore enters through
     # Quay-B's own hosts, and no VM of the sibling cluster follows it. Quay-B
     # does reach web-36, the VM on the host both clusters hold, and
-    # tpl-harbor-34, the template related to its own host.
+    # tpl-harbor-34, the template related to its own host. web-37 (deleted in
+    # vCenter) and web-38 (NO_DATA_RECEIVING) hang under esx-harbor-13; the
+    # drop of the deleted one happens when the run writes its files.
     by_name = {row['vm_name']: row for row in rows}
-    assert set(by_name) == {'web-34', 'web-36', 'tpl-harbor-34'}
+    assert set(by_name) == {'web-34', 'web-36', 'tpl-harbor-34', 'web-37', 'web-38'}
     assert by_name['web-34']['is_template'] == 0
     assert by_name['web-34']['cluster_name'] == 'Quay-B'
 
@@ -482,9 +510,10 @@ def test_datastores_are_end_points_of_the_walk(client):
     assert 'web-36' in names and 'tpl-harbor-34' in names
     assert not {'web-31', 'web-32', 'web-33'} & names
     # The walk never asked a datastore for children: only the cluster, its hosts
-    # and its VMs were queried.
+    # and its VMs were queried. web-37 (deleted) and web-38 (stalled) hang
+    # under esx-harbor-13; the run's files drop the deleted one later.
     kinds = Counter(obj['resourceKind'] for obj in scope.objects.values())
-    assert kinds == Counter({'HostSystem': 2, 'VirtualMachine': 3, 'Datastore': 2,
+    assert kinds == Counter({'HostSystem': 2, 'VirtualMachine': 5, 'Datastore': 2,
                              'ClusterComputeResource': 1})
 
 
