@@ -953,6 +953,12 @@ class _ClusteredWorld:
     def __init__(self) -> None:
         self.objects: List[Dict[str, Any]] = []
         self.by_id: Dict[str, Dict[str, Any]] = {}
+        self.vm_disk_facts: Dict[str, Dict[str, str]] = {
+            # One VM with two virtual disks under per-instance (wildcard) keys;
+            # every other VM of the estate holds none.
+            "vm-3001": {"virtualDisk:scsi0:0|datastore": "ds-harbor-31",
+                        "virtualDisk:scsi0:1|datastore": "ds-harbor-32"},
+        }
         self.children: Dict[str, List[str]] = {}
         self.parents: Dict[str, List[str]] = {}
         self.stat_keys: Dict[str, List[str]] = {}

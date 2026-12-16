@@ -2225,3 +2225,60 @@ def test_the_fake_answers_disk_properties_and_mangles_their_names():
         control['case_mangle'] = None
         assert [row["property_key"] for row in rows] == [
             "VirtualDisk:scsi0:0|datastore", "VirtualDisk:scsi0:1|datastore"]
+
+
+def test_run_with_a_wildcard_key_fetches_disks_and_covers_them(clustered, tmp_path, capsys,
+                                                               monkeypatch):
+    """Rule 9: no new CLI flag - a properties file mixing one ordinary key and
+    virtualDisk:*|datastore plans both a props- and a propsw- unit; the
+    wildcard unit's rows are exactly the disks the estate holds, and coverage
+    returns the wildcard pair for the VM with disks and finds the others
+    empty."""
+    from ops_metric_harvest import cli
+    from ops_metric_harvest.oie_csv import validate_csv_file
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    out = tmp_path / 'harvest'
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    props = os.path.join(str(tmp_path), 'properties.csv')
+    with open(props, 'w', encoding='utf-8') as handle:
+        handle.write('ResourceKind,propertyKeys\n'
+                     'VirtualMachine,summary|hostname,virtualDisk:*|datastore\n')
+    code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
+                     'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
+                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     '--days', '1', '--name', 'harvest', '--properties', props])
+    captured = capsys.readouterr()
+    assert code == 0, captured.out + captured.err
+    run = out / 'harvest.run'
+    with open(run / 'plan.json', encoding='utf-8') as handle:
+        plan = json.load(handle)
+    by_id = {unit['id']: unit for unit in plan['prop_units']}
+    assert by_id['props-VirtualMachine-001']['keys'] == ['summary|hostname']
+    assert 'wildcard' not in by_id['props-VirtualMachine-001']
+    wild = by_id['propsw-VirtualMachine-001']
+    assert wild['wildcard'] is True and wild['keys'] == ['virtualDisk:*|datastore']
+    # The wildcard unit's rows: exactly the disks the estate holds for one VM.
+    disk_rows = _csv_rows(str(run / 'units'), wild)
+    disk_vm = fixture._public_ids['vm-3001']
+    assert [(row['object_id'], row['property_key'], row['value'], row['source_timestamp'])
+            for row in disk_rows] == [
+        (disk_vm, 'virtualDisk:scsi0:0|datastore', 'ds-harbor-31', ''),
+        (disk_vm, 'virtualDisk:scsi0:1|datastore', 'ds-harbor-32', ''),
+    ]
+    # Coverage: the wildcard pair returns for the VM with disks and is empty
+    # for every other VM in scope; the ordinary key returns everywhere.
+    with open(run / 'coverage.csv', newline='', encoding='utf-8') as handle:
+        coverage = list(csv.DictReader(handle))
+    wild_rows = [row for row in coverage
+                 if row['field_type'] == 'property' and row['field_key'] == 'virtualDisk:*|datastore']
+    outcomes = {row['object_id']: row['outcome'] for row in wild_rows}
+    assert outcomes[disk_vm] == 'returned'
+    assert set(outcomes.values()) == {'returned', 'empty'} and len(outcomes) > 2
+    assert {row['outcome'] for row in coverage
+            if row['field_type'] == 'property' and row['field_key'] == 'summary|hostname'} == {
+        'returned'}
+    # Every unit file validates.
+    for unit in plan['prop_units']:
+        assert validate_csv_file(os.path.join(str(run / 'units'), unit['id'] + '.csv'),
+                                 file_name='properties.csv') >= 0
