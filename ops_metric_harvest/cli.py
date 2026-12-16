@@ -42,8 +42,10 @@ def _connect(args):
     if password is None:
         password = getpass("Password: ")
     # Kept in memory only, never in a file: the run redacts it - and the token
-    # the server issues - out of anything it writes.
+    # the server issues - out of anything it writes. The user name rides along
+    # so a re-sign-in needs no prompt and no file either.
     args._sign_in_password = password
+    args._sign_in_user = user
     client = OpsClient(args.server,
                        verify=not getattr(args, 'insecure', False),
                        ca_bundle=getattr(args, 'ca_bundle', None))
@@ -206,6 +208,24 @@ def _redact(value, secrets):
     return redact_secrets(value, secrets)
 
 
+def _build_relogin(client, args, secrets, sign_ins):
+    """The run's re-sign-in callback, from the client and the credentials the
+    first sign-in already held: no prompt and no file.
+
+    A refusal by the server raises and the caller treats it as the expiry it
+    was meant to heal. The new token joins the run's secrets - the old one
+    stays, so anything written before the re-sign-in redacts it too - and the
+    counter counts every sign-in, the first one included.
+    """
+    def re_sign_in():
+        client.login(args._sign_in_user, args._sign_in_password, args.auth_source)
+        token = getattr(client, 'token', None)
+        if token and token not in secrets:
+            secrets.append(token)
+        sign_ins[0] += 1
+    return re_sign_in
+
+
 def _run(args):
     """Walk the scope, plan the batch, and fetch every unit: the headless run."""
     import time
@@ -312,6 +332,10 @@ def _run(args):
         # Neither the password nor the held token survives into any file.
         secrets = [s for s in (getattr(client, 'token', None),
                                getattr(args, '_sign_in_password', None)) if s]
+        # The run's one sign-in per expiry: held credentials, no prompt, and
+        # the count that the provenance and the manifest record.
+        sign_ins = [1]
+        re_sign_in = _build_relogin(client, args, secrets, sign_ins)
         inventory, payloads = cluster_inventory(client)
         if selectors:
             clusters = resolve_from(inventory, selectors)
@@ -371,7 +395,7 @@ def _run(args):
             if discover_stat_keys(client, object_id, run_dir, secrets=secrets) is not None:
                 discovered += 1
         summary = run_metric_units(client, plan, os.path.join(run_dir, 'units'),
-                                   progress=on_progress)
+                                   progress=on_progress, relogin=re_sign_in)
         # Batch part 4: the property units are fetched after every metric
         # unit, into the same units folder; their errors join the tally's.
         # Finding 5: when the metric phase stopped on a session expiry the
@@ -382,7 +406,7 @@ def _run(args):
                             "errors": {unit["id"]: "expired" for unit in prop_units}}
         else:
             prop_summary = run_property_units(client, plan, os.path.join(run_dir, 'units'),
-                                              secrets=secrets)
+                                              secrets=secrets, relogin=re_sign_in)
         summary['done'] += prop_summary['done']
         summary['failed'] += prop_summary['failed']
         summary['not_attempted'] += prop_summary['not_attempted']

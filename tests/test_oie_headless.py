@@ -160,6 +160,60 @@ def test_tls_flags_reach_the_client(estate, tmp_path, capsys, monkeypatch):
     assert len(warnings) == 1 and 'insecure' in warnings[0]
 
 
+def test_connect_holds_the_user_and_password_for_a_later_sign_in(estate, monkeypatch):
+    """Rule 6: the credentials a re-sign-in needs are held in memory by
+    _connect - the user name beside the password - and never in a file."""
+    import argparse
+    import ops_metric_harvest.client as client_module
+    url, _, _, _ = estate
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    seen = []
+
+    class _Client:
+        def __init__(self, server, **kwargs):
+            pass
+
+        def login(self, *args):
+            seen.append(args)
+
+    monkeypatch.setattr(client_module, 'OpsClient', _Client)
+    args = argparse.Namespace(server=url, ca_bundle=None, insecure=False,
+                              auth_source='Harbor LDAP', user=USER,
+                              password_env='OMH_TEST_PASSWORD')
+    assert cli._connect(args) is not None
+    assert args._sign_in_user == USER and args._sign_in_password == PASSWORD
+    assert seen == [(USER, PASSWORD, 'Harbor LDAP')]
+
+
+def test_the_re_sign_in_signs_in_with_the_held_credentials_and_shares_the_token():
+    """Rule 6: the run's re-sign-in signs back in through the client with the
+    held credentials - no prompt, no file - the new token joins the run's
+    secrets while the old one stays, and the sign-in count grows."""
+    import argparse
+
+    class _Client:
+        def __init__(self):
+            self.token = 'first-invented-token'
+            self.logins = []
+
+        def login(self, user, password, auth_source=None):
+            self.logins.append((user, password, auth_source))
+            self.token = 'second-invented-token'
+            return self.token
+
+    client = _Client()
+    args = argparse.Namespace(_sign_in_user=USER, _sign_in_password=PASSWORD,
+                              auth_source='Harbor LDAP')
+    secrets = ['first-invented-token', PASSWORD]
+    sign_ins = [1]
+    cli._build_relogin(client, args, secrets, sign_ins)()
+    # One sign-in with exactly the held credentials, and nothing else.
+    assert client.logins == [(USER, PASSWORD, 'Harbor LDAP')]
+    # The new token joins the list; the old token and the password stay.
+    assert secrets == ['first-invented-token', PASSWORD, 'second-invented-token']
+    assert sign_ins == [2]
+
+
 def test_interactive_pick_lists_and_accepts_numbers(client):
     clusters = list_clusters(client)
     printed, answers = [], iter(['9', 'oops', '1, 3'])
