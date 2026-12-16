@@ -5,6 +5,7 @@ VM, a shared datastore, a vSAN cluster object and templates reachable only throu
 parent-host property. Everything here runs over the loopback HTTP bridge; no live access.
 """
 from collections import Counter
+import copy
 import csv
 import json
 import os
@@ -244,6 +245,54 @@ def test_templates_enter_only_through_the_parent_host_property(client):
     scope2 = expand_cluster(client, second)
     found2 = find_templates(client, scope2, second, vm_rows, adapters)
     assert {e['row']['resourceKey']['name'] for e in found2.values()} == {'tpl-harbor-33'}
+
+
+def test_a_template_of_another_vcenter_stays_out_when_the_adapter_names_match(estate, tmp_path,
+                                                                              capsys, monkeypatch):
+    """Finding 3: fallback template candidates match on the vCenter's identity,
+    not its display name. Two VMWARE adapters sharing a display name, and the
+    second vCenter's template naming the first vCenter's host, must not let the
+    template into the first vCenter's scope."""
+    url, fixture, calls, control = estate
+    world = fixture.world
+    saved_instances = dict(world.adapter_instances)
+    saved_info = copy.deepcopy(world._adapter_info_rows)
+    saved_facts = dict(world.vm_facts['vm-3102'])
+    try:
+        # The names lie; the identifiers do not.
+        world.adapter_instances['ai-0003'] = ('vc-harbor-01', 'VMWARE')
+        for row in world._adapter_info_rows:
+            if row['id'] == 'ai-0003':
+                row['resourceKey']['name'] = 'vc-harbor-01'
+        world.vm_facts['vm-3102']['summary|parentHost'] = 'esx-harbor-12'
+        monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+        made = OpsClient(url, retries=1)
+        made.login(USER, PASSWORD, 'Local Users')
+        try:
+            inventory, _payloads = cluster_inventory(made)
+            first = [c for c in inventory if c.mo_id == 'domain-c101'][0]
+        finally:
+            made.release_token()
+        out = tmp_path / 'shared-name'
+        code = cli.main(['scope', '--server', url, '--user', USER,
+                         '--password-env', 'OMH_TEST_PASSWORD', '--out', str(out),
+                         '--cluster', first.resource_id])
+        captured = capsys.readouterr()
+        assert code == 0, captured.out + captured.err
+        rows = read_csv(str(out / 'vm-crosswalk.csv'))
+        names = {row['vm_name'] for row in rows}
+        # tpl-harbor-33 belongs to the second vCenter: its property now names a
+        # first-vCenter host, but its vCenter identity keeps it out.
+        assert 'tpl-harbor-33' not in names
+        assert 'tpl-harbor-31' in names
+    finally:
+        world.adapter_instances.clear()
+        world.adapter_instances.update(saved_instances)
+        for row, original in zip(world._adapter_info_rows, saved_info):
+            row.clear()
+            row.update(original)
+        world.vm_facts['vm-3102'].clear()
+        world.vm_facts['vm-3102'].update(saved_facts)
 
 
 def test_crosswalk_rows_cover_power_state_templates_and_datastores(client, tmp_path):

@@ -262,13 +262,14 @@ def find_templates(client: OpsClient, scope: ScopeResult, cluster: ClusterRow,
                    exclude=()) -> Dict[str, dict]:
     """The templates Operations relates to no host, by the parent-host property.
 
-    Only templates of the cluster's vCenter count, and only when the host the
-    property names is a host already in the scope; a property naming a host
-    outside the estate never enters it. IDs in ``exclude`` - templates another
-    selected cluster holds through an observed relationship - are left to their
-    observed host. Host names come back in whatever case the vCenter keeps, so
-    the match ignores case and the record holds the estate's own spelling.
-    Returns ``id -> {row, parent_host}``.
+    Only templates of the cluster's vCenter count - matched on the vCenter's
+    identity, never on a display name two adapters can share - and only when
+    the host the property names is a host already in the scope; a property
+    naming a host outside the estate never enters it. IDs in ``exclude`` -
+    templates another selected cluster holds through an observed relationship -
+    are left to their observed host. Host names come back in whatever case the
+    vCenter keeps, so the match ignores case and the record holds the estate's
+    own spelling. Returns ``id -> {row, parent_host}``.
     """
     hosts = {obj["name"].lower(): obj["name"] for obj in scope.objects.values()
              if obj["resourceKind"] == HOST_KIND}
@@ -276,7 +277,11 @@ def find_templates(client: OpsClient, scope: ScopeResult, cluster: ClusterRow,
     candidates = [resource_id for resource_id, row in vm_rows.items()
                   if resource_id not in scope.objects
                   and resource_id not in excluded
-                  and adapters.get(row.get("adapterInstanceId"), "") == cluster.vcenter_name]
+                  and (cluster.vcenter_id
+                       == _identifier(row, "VMEntityVCID")
+                       or (not cluster.vcenter_id
+                            and adapters.get(row.get("adapterInstanceId"), "")
+                            == cluster.vcenter_name))]
     found: Dict[str, dict] = {}
     if not candidates:
         return found
