@@ -347,7 +347,7 @@ def _run(args):
                             "errors": {unit["id"]: "expired" for unit in prop_units}}
         else:
             prop_summary = run_property_units(client, plan, os.path.join(run_dir, 'units'),
-                                              int(time.time() * 1000), secrets=secrets)
+                                              secrets=secrets)
         summary['done'] += prop_summary['done']
         summary['failed'] += prop_summary['failed']
         summary['not_attempted'] += prop_summary['not_attempted']

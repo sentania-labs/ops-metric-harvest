@@ -374,14 +374,15 @@ def run_metric_units(client: Any, plan: Dict[str, Any], directory: str,
 
 
 def run_property_units(client: Any, plan: Dict[str, Any], directory: str,
-                       observed_at: Any, secrets: Optional[List[str]] = None) -> Dict[str, int]:
+                       secrets: Optional[List[str]] = None) -> Dict[str, int]:
     """Fetch the plan's property units, one at a time, in plan order.
 
     The same discipline as ``run_metric_units``: a unit that raises is counted
     failed and the run goes on; a session expiry stops it and the remaining
     units are not attempted, all of them carrying "expired". There are no
     samples: the tally is done, failed, not_attempted and the errors map.
-    ``secrets`` rides through to every unit for value redaction.
+    ``secrets`` rides through to every unit for value redaction. Each unit's
+    ``observed_at`` is taken when THAT unit's request is made.
     """
     units = plan.get("prop_units") or []
     done = failed = not_attempted = 0
@@ -389,7 +390,8 @@ def run_property_units(client: Any, plan: Dict[str, Any], directory: str,
     stopped = False
     for number, unit in enumerate(units, start=1):
         try:
-            fetch_property_unit(client, unit, directory, observed_at, secrets=secrets)
+            fetch_property_unit(client, unit, directory, int(time.time() * 1000),
+                                secrets=secrets)
         except SessionExpiredError:
             failed += 1
             for later in units[number - 1:]:

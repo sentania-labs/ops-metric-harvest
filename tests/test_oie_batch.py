@@ -1976,3 +1976,32 @@ def test_build_plan_deduplicates_repeated_keys():
                                                           "summary|hostname", "config|x"]})
     assert plan["units"][0]["keys"] == ["cpu|usage_average", "mem|usage"]
     assert plan["prop_units"][0]["keys"] == ["summary|hostname", "config|x"]
+
+
+def test_each_property_unit_observes_its_own_time(tmp_path):
+    """Finding 10: observed_at is when THIS unit's request was made, not one
+    stamp taken before the whole phase. Two units, each request delayed: the
+    rows carry different observation times, in request order."""
+    import time as time_mod
+    from ops_metric_harvest.oie_batch import run_property_units
+
+    class SlowClient:
+        def _request(self, method, path, body=None):
+            time_mod.sleep(0.05)
+            identifier = body["resourceIds"][0]
+            return {"values": [{"resourceId": identifier,
+                                "property-contents": {"property-content": [
+                                    {"statKey": "summary|hostname", "timestamps": [EPOCH_MS],
+                                     "values": ["v-" + identifier]}]}}]}
+
+    units = [
+        {"id": "props-HostSystem-001", "kind": "HostSystem",
+         "keys": ["summary|hostname"], "objects": [VM_A]},
+        {"id": "props-HostSystem-002", "kind": "HostSystem",
+         "keys": ["summary|hostname"], "objects": [VM_B]},
+    ]
+    summary = run_property_units(SlowClient(), {"prop_units": units}, str(tmp_path))
+    assert summary["done"] == 2
+    first = _csv_rows(str(tmp_path), units[0])[0]["observed_at"]
+    second = _csv_rows(str(tmp_path), units[1])[0]["observed_at"]
+    assert first < second  # the second unit was observed after the first returned
