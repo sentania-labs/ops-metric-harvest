@@ -1559,6 +1559,31 @@ def test_a_property_unit_that_expires_twice_stops_the_property_phase(tmp_path):
     assert summary["errors"] == {"props-x-001": "expired", "props-x-002": "expired"}
 
 
+def test_a_later_expiry_after_a_success_gets_its_own_single_sign_in(tmp_path):
+    """Rule 3: an expiry on a later unit - after completed units - is a new
+    expiry with its own one sign-in and one replay of its own unit."""
+    from ops_metric_harvest.client import SessionExpiredError
+    from ops_metric_harvest.oie_batch import run_metric_units
+    plan = {"units": [{"id": f"u-{n:03d}", "objects": ["x"], "keys": ["k"],
+                       "begin": 0, "end": DAY_MS} for n in range(4)]}
+    calls, sign_ins = [], []
+
+    class Client:
+        def _request(self, method, path, body=None):
+            calls.append(path)
+            # u-001 (call 2) and u-003 (call 5) each lose the token once.
+            if len(calls) in (2, 5):
+                raise SessionExpiredError('expired', 'server', 0)
+            return {"values": []}
+
+    summary = run_metric_units(Client(), plan, str(tmp_path),
+                               relogin=lambda: sign_ins.append(1))
+    # Two sign-ins, each followed by the replay of its own unit: 6 calls, 4 done.
+    assert sign_ins == [1, 1] and len(calls) == 6
+    assert summary["done"] == 4 and summary["failed"] == 0
+    assert summary["errors"] == {} and summary["not_attempted"] == 0
+
+
 def test_run_coverage_says_session_expired_after_a_401_on_a_stats_query(clustered, tmp_path,
                                                                        capsys, monkeypatch):
     """Fix 7, end to end: discovery succeeds, the first stats query of a
