@@ -1,11 +1,76 @@
-"""Launch the window or validate an offline Operations Inventory Explorer recipe."""
+"""Launch the window, validate an offline recipe, or run headless cluster exports."""
 import argparse
+from getpass import getpass
 import json
+import os
 from pathlib import Path
 import sys
 
 from ops_metric_harvest.oie_contract import validate_recipe
 from ops_metric_harvest.version import __version__
+
+
+def _connect(args):
+    """Log in from the command line: user, password from an env var or a prompt."""
+    from ops_metric_harvest.client import OpsClient, OpsClientError
+
+    password = None
+    if args.password_env:
+        password = os.environ.get(args.password_env)
+        if password is None:
+            print(f"Environment variable {args.password_env} is not set.", file=sys.stderr)
+            return None
+    user = args.user or input("User name: ").strip()
+    if not user:
+        print("A user name is required.", file=sys.stderr)
+        return None
+    if password is None:
+        password = getpass("Password: ")
+    client = OpsClient(args.server)
+    try:
+        client.login(user, password, args.auth_source)
+    except OpsClientError as exc:
+        print(str(exc), file=sys.stderr)
+        return None
+    return client
+
+
+def _print_table(rows, headers):
+    widths = [max(len(str(row[i])) for row in [headers] + rows) if rows else len(headers[i])
+              for i in range(len(headers))]
+    print("  ".join(str(h).ljust(widths[i]) for i, h in enumerate(headers)))
+    for row in rows:
+        print("  ".join(str(value).ljust(widths[i]) for i, value in enumerate(row)))
+
+
+def _clusters(args):
+    from ops_metric_harvest.client import OpsClientError
+    from ops_metric_harvest.oie_headless import (ClusterSelectorError, list_clusters,
+                                                 write_clusters_csv)
+
+    client = _connect(args)
+    if client is None:
+        return 1
+    try:
+        clusters = list_clusters(client)
+        if not clusters:
+            print("Operations holds no VMWARE clusters.")
+            return 0
+        _print_table([[c.vcenter_name, c.cluster_name, c.mo_id, c.resource_id] for c in clusters],
+                     ["vCenter", "Cluster", "Object ID", "Operations resource ID"])
+        if args.csv:
+            write_clusters_csv(args.csv, clusters)
+            print(f"Wrote {len(clusters)} rows to {args.csv}")
+        return 0
+    except ClusterSelectorError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    except OpsClientError as exc:
+        # A failed request is a one-line CLI error, never a traceback.
+        print(str(exc), file=sys.stderr)
+        return 1
+    finally:
+        client.release_token()
 
 
 def main(argv=None):
@@ -17,6 +82,13 @@ def main(argv=None):
     gui.add_argument('--screenshot')
     recipe = sub.add_parser('recipe-check', help='Check a recipe offline')
     recipe.add_argument('path')
+    clusters = sub.add_parser('clusters', help='List the clusters Operations holds',
+                              allow_abbrev=False)
+    clusters.add_argument('--server', required=True, help='VCF Operations server address')
+    clusters.add_argument('--auth-source', help='Authentication source name')
+    clusters.add_argument('--user', help='User name; prompted when missing')
+    clusters.add_argument('--password-env', help='Read the password from this environment variable')
+    clusters.add_argument('--csv', help='Also write the listing to this CSV file')
     args = parser.parse_args(argv)
     if args.command == 'recipe-check':
         try:
@@ -28,6 +100,8 @@ def main(argv=None):
             return 1
         print('Recipe valid')
         return 0
+    if args.command == 'clusters':
+        return _clusters(args)
     from ops_metric_harvest.gui.app import run_gui
     return run_gui(theme=getattr(args, 'theme', 'light'), screenshot=getattr(args, 'screenshot', None))
 
