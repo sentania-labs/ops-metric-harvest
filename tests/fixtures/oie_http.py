@@ -146,7 +146,7 @@ def serve_fixture(size='small', delay=0, ssl_context=None, version="9.1.2"):
     fixture = make_server(size, version=version)
     calls = []
     control = {'delay': delay, 'failure': None, 'shapes': set(), 'override': None,
-               'stall': None, 'bodies': None}
+               'stall': None, 'bodies': None, 'case_mangle': None}
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -209,6 +209,14 @@ def serve_fixture(size='small', delay=0, ssl_context=None, version="9.1.2"):
             override = control['override']
             if override and override[0](self.command, path, body):
                 data = override[1]
+            # A real server sometimes answers a statKey in a different letter
+            # case than was asked; the opt-in mangle reproduces that.
+            if status == 200 and control['case_mangle'] and path == '/resources/properties/latest/query':
+                for row in (data or {}).get('values') or []:
+                    for entry in (row.get('property-contents') or {}).get('property-content') or []:
+                        stat_key = entry.get('statKey')
+                        if stat_key:
+                            entry['statKey'] = control['case_mangle'](stat_key)
             if status == 200 and control['shapes']:
                 data = _legacy_shape(data, path, control['shapes'], fixture)
             data = json.dumps(data).encode()

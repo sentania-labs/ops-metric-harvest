@@ -247,18 +247,32 @@ def fetch_property_unit(client: Any, unit: Dict[str, Any], directory: str,
         # wrong-shaped envelope is a failed unit. {"values": []} is empty.
         if not isinstance(answer, dict) or not isinstance(answer.get("values"), list):
             raise ValueError('The latest-property answer is not an object with a "values" list')
-        wanted_ids, wanted_keys = set(unit["objects"]), set(unit["keys"])
-        written: Dict[Tuple[str, str], Tuple[Any, Any]] = {}
+        wanted_ids = set(unit["objects"])
+        # A real server sometimes answers a statKey in a different letter case
+        # than was asked. Each asked pair takes the answer whose statKey equals
+        # it exactly, else the case-insensitive one. The CSV and the coverage
+        # carry the ASKED spelling.
+        answers: Dict[str, List[Tuple[str, Any, Any]]] = {}
         for row in answer["values"]:
             identifier = row.get("resourceId")
             if identifier not in wanted_ids:
                 continue
             for entry in (row.get("property-contents") or {}).get("property-content") or []:
                 key = entry.get("statKey")
-                if key not in wanted_keys:
+                if key is None:
                     continue
                 value, stamp = decode_latest_property(entry)
-                written[(identifier, key)] = (value, stamp)
+                answers.setdefault(identifier, []).append((str(key), value, stamp))
+        written: Dict[Tuple[str, str], Tuple[Any, Any]] = {}
+        for identifier in unit["objects"]:
+            for key in unit["keys"]:
+                entries = answers.get(identifier) or []
+                entry = next((e for e in entries if e[0] == key), None)
+                if entry is None:
+                    lowered = str(key).lower()
+                    entry = next((e for e in entries if e[0].lower() == lowered), None)
+                if entry is not None:
+                    written[(identifier, key)] = entry[1:]
         writer = TableWriter("properties.csv", csv_tmp)
         pairs: List[Dict[str, Any]] = []
         for (identifier, key) in sorted(written):

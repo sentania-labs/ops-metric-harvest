@@ -1749,3 +1749,51 @@ def test_a_rejected_property_key_fails_before_sign_in(clustered, tmp_path, capsy
     assert captured.err.strip() and '\n' not in captured.err.strip()
     assert len(calls) == mark  # refused before any request went out
     assert not out.exists()  # no folder created
+
+
+def test_a_case_changed_answer_matches_the_asked_key(tmp_path):
+    """Item 1 (live bug): the real server answered a property with its statKey
+    in a different case than asked. The answer matches ignoring case, the CSV
+    and the coverage carry the ASKED spelling, and the outcome is "returned"."""
+    from ops_metric_harvest.oie_batch import build_coverage, fetch_property_unit
+    with serve_fixture() as (url, fixture, calls, control):
+        session = Session(url, retries=1)
+        session.login('invented-operator', 'invented-password', 'Local Users')
+        host = _host_object(session)
+        unit = {"id": "props-HostSystem-001", "kind": "HostSystem",
+                "keys": ["summary|hostname"], "objects": [host["identifier"]]}
+        # The fake answers the key with its first letter cased up.
+        control['case_mangle'] = lambda key: key[:1].upper() + key[1:]
+        sidecar = fetch_property_unit(session.client, unit, str(tmp_path), EPOCH_MS)
+        control['case_mangle'] = None
+        rows = _csv_rows(str(tmp_path), unit)
+        assert [row["property_key"] for row in rows] == ["summary|hostname"]  # the asked spelling
+        assert [row["value"] for row in rows] and all(row["value"] for row in rows)
+        assert sidecar["pairs"] == [{"object_id": host["identifier"],
+                                     "key": "summary|hostname", "empty": False}]
+        # Coverage reads the unit as written: returned, under the asked key.
+        plan = {"units": [], "prop_units": [unit]}
+        coverage = build_coverage(plan, str(tmp_path), str(tmp_path), {})
+        assert [(row["object_id"], row["field_key"], row["outcome"]) for row in coverage] == [
+            (host["identifier"], "summary|hostname", "returned")]
+
+
+def test_two_asked_keys_differing_only_by_case_each_take_their_answer(tmp_path):
+    """Item 1, second half: each asked key takes the answer whose statKey equals
+    it exactly, else the case-insensitive one; each row carries its own asked
+    spelling."""
+    from ops_metric_harvest.oie_batch import fetch_property_unit
+    with serve_fixture() as (url, fixture, calls, control):
+        session = Session(url, retries=1)
+        session.login('invented-operator', 'invented-password', 'Local Users')
+        host = _host_object(session)
+        unit = {"id": "props-HostSystem-001", "kind": "HostSystem",
+                "keys": ["summary|hostname", "Summary|hostname"],
+                "objects": [host["identifier"]]}
+        # One answer only, in the cased-up spelling: the "Summary|hostname"
+        # key takes it exactly, the lowercase key takes it case-insensitively.
+        control['case_mangle'] = lambda key: key[:1].upper() + key[1:]
+        fetch_property_unit(session.client, unit, str(tmp_path), EPOCH_MS)
+        control['case_mangle'] = None
+        rows = _csv_rows(str(tmp_path), unit)
+        assert sorted(row["property_key"] for row in rows) == ["Summary|hostname", "summary|hostname"]
