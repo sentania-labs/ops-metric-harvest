@@ -1241,3 +1241,50 @@ def test_coverage_bridge_crosses_an_empty_day(tmp_path):
     assert row["actual_interval_seconds"] == 172800
     assert row["largest_gap_seconds"] == 172800
     _assert_contract_rows(rows)
+
+
+def test_discover_stat_keys_redacts_reflected_credentials(tmp_path):
+    """Fix 3: keys the server reflects the password or token inside are written
+    to the cache through the same redaction as provenance and plan."""
+    from ops_metric_harvest.oie_batch import discover_stat_keys
+    with serve_fixture() as (url, fixture, calls, control):
+        session = Session(url, retries=1)
+        session.login('invented-operator', 'invented-password', 'Local Users')
+        obj = _vm_object(session)
+        control['override'] = (lambda method, path, body: path.endswith('/statkeys'),
+                               {"stat-key": [{"key": "cpu|usage_average invented-password "
+                                                         "oie-fixture-token-1"}]})
+        keys = discover_stat_keys(session.client, obj["identifier"], str(tmp_path),
+                                  secrets=['invented-password', 'oie-fixture-token-1'])
+        control['override'] = None
+        session.logout()
+    assert keys == ["cpu|usage_average [REDACTED] [REDACTED]"]
+    saved = json.loads((tmp_path / 'statkeys' / (obj["identifier"] + '.json')).read_text())
+    text = json.dumps(saved)
+    assert 'invented-password' not in text and 'oie-fixture-token-1' not in text
+
+
+def test_run_never_writes_reflected_credentials_into_the_statkeys_cache(clustered, tmp_path,
+                                                                       capsys, monkeypatch):
+    """Fix 3, end to end: a successful statkeys reply whose key strings carry
+    the login password and the issued token reaches no file under the output."""
+    from ops_metric_harvest import cli
+    from ops_metric_harvest.oie_fixtures import FIXTURE_TOKEN
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    control['override'] = (lambda method, path, body: path.endswith('/statkeys'),
+                           {"stat-key": [{"key": f"cpu|usage_average {PASSWORD} {FIXTURE_TOKEN}"}]})
+    out = tmp_path / 'harvest'
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
+                     'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
+                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     '--days', '1', '--name', 'harvest'])
+    captured = capsys.readouterr()
+    control['override'] = None
+    assert code == 0, captured.out + captured.err
+    cache = out / 'harvest.run' / 'statkeys'
+    assert list(cache.iterdir())  # the cache exists and was scanned
+    for path in cache.iterdir():
+        text = path.read_text(encoding='utf-8')
+        assert PASSWORD not in text and FIXTURE_TOKEN not in text, path.name

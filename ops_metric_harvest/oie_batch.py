@@ -235,13 +235,34 @@ def run_metric_units(client: Any, plan: Dict[str, Any], directory: str,
             "samples": samples, "errors": errors}
 
 
-def discover_stat_keys(client: Any, object_id: str, directory: str) -> Optional[List[str]]:
+def redact_secrets(value: Any, secrets: List[str]) -> Any:
+    """Every occurrence of any secret inside any string value becomes
+    [REDACTED]; lists and dicts are walked, everything else passes through.
+
+    The one redaction behind provenance, the plan and the statkeys cache:
+    whatever a server reflects, no held credential reaches a written file.
+    """
+    if isinstance(value, str):
+        for secret in secrets:
+            if secret:
+                value = value.replace(secret, '[REDACTED]')
+        return value
+    if isinstance(value, list):
+        return [redact_secrets(item, secrets) for item in value]
+    if isinstance(value, dict):
+        return {key: redact_secrets(item, secrets) for key, item in value.items()}
+    return value
+
+
+def discover_stat_keys(client: Any, object_id: str, directory: str,
+                       secrets: Optional[List[str]] = None) -> Optional[List[str]]:
     """The stat keys one object lists, saved to ``directory/statkeys/<id>.json``.
 
     One GET /resources/{id}/statkeys per object, decoded with ``decode_stat_keys``
     and saved atomically. An existing file is read and no request is made. A
     malformed answer or any HTTP error is None with no file left; a session
-    expiry is raised, never swallowed.
+    expiry is raised, never swallowed. ``secrets``, when given, are redacted
+    from the keys before anything is returned or written.
     """
     target = os.path.join(directory, 'statkeys', object_id + '.json')
     if os.path.exists(target):
@@ -254,7 +275,7 @@ def discover_stat_keys(client: Any, object_id: str, directory: str) -> Optional[
     try:
         os.makedirs(os.path.dirname(target), exist_ok=True)
         answer = client._request('GET', '/resources/' + quote(object_id, safe='') + '/statkeys')
-        keys = decode_stat_keys(answer)
+        keys = redact_secrets(decode_stat_keys(answer), secrets or [])
         with open(tmp, 'w', encoding='utf-8') as handle:
             json.dump(keys, handle)
         os.replace(tmp, target)

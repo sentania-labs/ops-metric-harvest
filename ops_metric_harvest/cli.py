@@ -190,17 +190,10 @@ def _scope(args):
 
 def _redact(value, secrets):
     """Every occurrence of any secret inside any string value becomes
-    [REDACTED]; lists and dicts are walked, everything else passes through."""
-    if isinstance(value, str):
-        for secret in secrets:
-            if secret:
-                value = value.replace(secret, '[REDACTED]')
-        return value
-    if isinstance(value, list):
-        return [_redact(item, secrets) for item in value]
-    if isinstance(value, dict):
-        return {key: _redact(item, secrets) for key, item in value.items()}
-    return value
+    [REDACTED]; the implementation lives with the batch module, next to the
+    statkeys cache that shares it."""
+    from ops_metric_harvest.oie_batch import redact_secrets
+    return redact_secrets(value, secrets)
 
 
 def _run(args):
@@ -306,7 +299,7 @@ def _run(args):
                     planned_objects.append(object_id)
         discovered = 0
         for object_id in planned_objects:
-            if discover_stat_keys(client, object_id, run_dir) is not None:
+            if discover_stat_keys(client, object_id, run_dir, secrets=secrets) is not None:
                 discovered += 1
         summary = run_metric_units(client, plan, os.path.join(run_dir, 'units'),
                                    progress=on_progress)
