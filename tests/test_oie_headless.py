@@ -615,6 +615,68 @@ def test_an_observed_host_beats_the_inferred_one_whatever_the_selection_order(es
             assert records['ab'][key] == records['ba'][key], key
 
 
+def test_a_cluster_failure_prints_one_stderr_line_and_a_stalled_error_body_is_a_timeout(
+        estate, tmp_path, capsys, monkeypatch):
+    """Finding 8: a cluster-specific 403 prints exactly one stderr line per
+    failed cluster, and a 403 whose error body never finishes is caught and
+    reported as a timeout - one line, no traceback."""
+    from ops_metric_harvest import client as client_module
+    url, _, _, control = estate
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    made = OpsClient(url, retries=1)
+    made.login(USER, PASSWORD, 'Local Users')
+    try:
+        inventory, _payloads = cluster_inventory(made)
+        second = [c for c in inventory
+                  if (c.vcenter_name, c.cluster_name) == ('vc-harbor-02', 'Quay-A')][0]
+    finally:
+        made.release_token()
+    control['failure'] = (lambda command, path, body:
+                          path == '/resources/bulk/relationships'
+                          and body.get('relationshipType') == 'CHILD'
+                          and second.resource_id in (body.get('resourceIds') or []),
+                          403, 'Forbidden')
+    try:
+        code = cli.main(['scope', '--server', url, '--user', USER,
+                         '--password-env', 'OMH_TEST_PASSWORD',
+                         '--out', str(tmp_path / 'lines'),
+                         '--cluster', 'vc-harbor-01/Quay-A',
+                         '--cluster', 'vc-harbor-02/Quay-A'])
+    finally:
+        control['failure'] = None
+    captured = capsys.readouterr()
+    assert code == 1, captured.out + captured.err
+    lines = [line for line in captured.err.splitlines() if line.strip()]
+    assert lines == ['Scope incomplete for vc-harbor-02/Quay-A']
+    capsys.readouterr()
+
+    class QuickClient(client_module.OpsClient):
+        def __init__(self, *args, **kwargs):
+            kwargs.setdefault('timeout', 1)
+            kwargs.setdefault('retries', 1)
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(client_module, 'OpsClient', QuickClient)
+    # A 403 whose body stalls past the client timeout.
+    control['stall'] = (lambda command, path, body: path == '/resources', 3)
+    try:
+        code = cli.main(['scope', '--server', url, '--user', USER,
+                         '--password-env', 'OMH_TEST_PASSWORD',
+                         '--out', str(tmp_path / 'stalled'),
+                         '--cluster', 'vc-harbor-01/Quay-A'])
+    except Exception as exc:
+        pytest.fail(f'the CLI raised {type(exc).__name__} instead of a code: {exc}')
+    finally:
+        control['stall'] = None
+    captured = capsys.readouterr()
+    text = captured.out + captured.err
+    assert code == 1, text
+    assert 'Traceback' not in text
+    lines = [line for line in text.splitlines() if line.strip()]
+    assert len(lines) == 1, text
+    assert 'Timeout' in lines[0], text
+
+
 def test_a_failed_rerun_never_leaves_a_complete_provenance(estate, tmp_path, capsys,
                                                            monkeypatch):
     """Finding 4: the output folder's old scope files are removed before the
@@ -729,8 +791,10 @@ def test_an_unrecognized_bulk_response_is_an_error_not_an_empty_walk(estate, tmp
 
 def test_cli_scope_marks_a_failed_scope_partial_and_exits_non_zero(estate, tmp_path, capsys,
                                                                   monkeypatch):
-    """Rule 7: a 403 on one cluster's CHILD query - exit 1, the cluster named on
-    stderr, and scope_status PARTIAL in provenance.json."""
+    """Rule 7: a 403 on one cluster's direct CHILD query - exit 1, the cluster
+    named on stderr and nothing else for it, and scope_status PARTIAL in
+    provenance.json. The fault hits the direct query only, so the test proves
+    that path and not the independent descendant query."""
     url, _, _, control = estate
     monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
     made = OpsClient(url, retries=1)
@@ -743,6 +807,7 @@ def test_cli_scope_marks_a_failed_scope_partial_and_exits_non_zero(estate, tmp_p
         made.release_token()
     control['failure'] = (lambda command, path, body:
                           path == '/resources/bulk/relationships'
+                          and body.get('relationshipType') == 'CHILD'
                           and second.resource_id in (body.get('resourceIds') or []),
                           403, 'Forbidden')
     out = tmp_path / 'partial'
@@ -761,6 +826,8 @@ def test_cli_scope_marks_a_failed_scope_partial_and_exits_non_zero(estate, tmp_p
     record = json.loads((out / 'provenance.json').read_text(encoding='utf-8'))
     assert record['scope_status'] == 'PARTIAL'
     assert record['failed_clusters'] == ['vc-harbor-02/Quay-A']
+    # The failure was the direct cluster query itself.
+    assert any('CHILD' in detail for detail in record['scope_details'])
     # The healthy cluster's rows still ship.
     rows = read_csv(str(out / 'vm-crosswalk.csv'))
     assert {row['vcenter_name'] for row in rows} == {'vc-harbor-01'}
@@ -793,8 +860,12 @@ def test_cli_scope_never_prints_or_writes_a_server_error_body(estate, tmp_path, 
     for path in out.iterdir():
         assert PASSWORD not in path.read_text(encoding='utf-8', errors='ignore')
         assert 'echoed by the server' not in path.read_text(encoding='utf-8', errors='ignore')
-    # What is reported instead: the status and the query that failed.
-    assert 'HTTP 403' in captured.err and '/resources/properties/latest/query' in captured.err
+    # What is reported instead: one cluster line on stderr, and the status
+    # and the failed query in the record - never the body.
+    assert captured.err.splitlines() == ['Scope incomplete for vc-harbor-01/Quay-A']
+    joined = (out / 'provenance.json').read_text(encoding='utf-8')
+    assert 'HTTP 403' in joined and '/resources/properties/latest/query' in joined
+    assert PASSWORD not in joined and 'echoed by the server' not in joined
     capsys.readouterr()
     # The same body on the inventory query: a one-line error, nothing echoed.
     control['failure'] = (lambda command, path, body:

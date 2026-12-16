@@ -168,6 +168,15 @@ class OpsClient:
         exc.path = path
         return exc
 
+    @staticmethod
+    def _read_error_body(e, limit: int):
+        """The error body, or None when the read cannot finish - a stalled
+        body must not raise an uncaught timeout out of the error handler."""
+        try:
+            return e.read().decode("utf-8", "replace")[:limit]
+        except (TimeoutError, OSError):
+            return None
+
     def _request(
         self,
         method: str,
@@ -226,9 +235,8 @@ class OpsClient:
             except urllib.error.HTTPError as e:
                 # Do not retry 401 or 403 auth errors
                 if e.code in (401, 403):
-                    raw = e.read().decode("utf-8", "replace")[:300]
-                    clean = self._redact(raw)
                     if e.code == 401 and self.token and path != "/auth/token/acquire":
+                        e.close()
                         self._expire()
                         err = SessionExpiredError(
                             f"HTTP 401 on {method} {path}: token rejected by {self.server}", self.server, self._clock())
@@ -236,14 +244,19 @@ class OpsClient:
                         if self.on_session_expired:
                             self.on_session_expired(err)
                         raise err from None
+                    msg = "Unauthorized: Invalid credentials" if e.code == 401 else "Forbidden: Access denied"
                     if path == "/auth/token/acquire":
                         # A sign-in error never carries the response body: a
                         # server echoing credentials must not have them spread.
-                        msg = "Unauthorized: Invalid credentials" if e.code == 401 else "Forbidden: Access denied"
+                        e.close()
                         raise self._annotate_failure(
                             OpsAuthError(f"HTTP {e.code} on {method} {path}: {msg}"),
                             e.code, method, path) from None
-                    msg = "Unauthorized: Invalid credentials" if e.code == 401 else "Forbidden: Access denied"
+                    raw = self._read_error_body(e, 300)
+                    if raw is None:
+                        raise OpsClientError(
+                            f"Timeout reading the error response from {self.server} on {method} {path}") from None
+                    clean = self._redact(raw)
                     raise self._annotate_failure(
                         OpsAuthError(f"HTTP {e.code} on {method} {path}: {msg}. Details: {clean}"),
                         e.code, method, path) from None
@@ -261,7 +274,10 @@ class OpsClient:
                     wait(sleep_time)
                     continue
 
-                raw = e.read().decode("utf-8", "replace")[:400]
+                raw = self._read_error_body(e, 400)
+                if raw is None:
+                    raise OpsClientError(
+                        f"Timeout reading the error response from {self.server} on {method} {path}") from None
                 clean = self._redact(raw)
                 raise self._annotate_failure(
                     OpsClientError(f"HTTP {e.code} on {method} {path}: {clean}"),

@@ -49,7 +49,8 @@ def _recast_identifiers(value):
 def serve_fixture(size='small', delay=0, ssl_context=None):
     fixture = make_server(size)
     calls = []
-    control = {'delay': delay, 'failure': None, 'shapes': set(), 'override': None}
+    control = {'delay': delay, 'failure': None, 'shapes': set(), 'override': None,
+               'stall': None}
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -69,6 +70,22 @@ def serve_fixture(size='small', delay=0, ssl_context=None):
             calls.append((self.command, path))
             delay = control['delay']
             time.sleep(delay(self.command, path, body) if callable(delay) else delay)
+            stall = control['stall']
+            if stall and stall[0](self.command, path, body):
+                # 403 headers with a body that never finishes: the client's
+                # read of an error body must survive the timeout cleanly.
+                self.send_response(403)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', '200')
+                self.end_headers()
+                try:
+                    self.wfile.write(b'{"message": "stalled')
+                    self.wfile.flush()
+                except OSError:
+                    pass
+                time.sleep(stall[1])
+                self.close_connection = True
+                return
             status, headers = 200, {}
             try:
                 failure = control['failure']

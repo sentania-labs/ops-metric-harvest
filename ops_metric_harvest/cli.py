@@ -161,11 +161,11 @@ def _scope(args):
         prepared = walk_scope(client, clusters, payloads, args.out)
         write_provenance(args.out, scope_provenance(client, clusters, selectors, prepared))
         if prepared["scope_status"] != "COMPLETE":
-            # A failed scope query never lets the run claim COMPLETE.
+            # A failed scope query never lets the run claim COMPLETE: exactly
+            # one stderr line per failed cluster - no detail lines, no
+            # traceback, no body.
             for label in prepared["failed_clusters"]:
                 print(f"Scope incomplete for {label}", file=sys.stderr)
-            for detail in prepared["scope_details"]:
-                print(detail, file=sys.stderr)
         print(f"{prepared['scope_status']} · {args.out}")
         return 0 if prepared["scope_status"] == "COMPLETE" else 1
     except ClusterSelectorError as exc:
