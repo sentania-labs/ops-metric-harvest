@@ -21,6 +21,11 @@ from . import oie_contract as c
 #: First characters that make a spreadsheet read a cell as a formula.
 FORMULA_LEADERS = ("=", "+", "-", "@", "\t", "\r")
 
+#: A text that is a plain number: optional leading minus, digits, optional
+#: ``.digits``, optional exponent. A spreadsheet reads it as a number either
+#: way, so the formula guard stands down for it (the live "-1.0" bug).
+_PLAIN_NUMBER = re.compile(r"-?\d+(\.\d+)?([eE][+-]?\d+)?", re.ASCII)
+
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", re.ASCII)
 _TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z", re.ASCII)
@@ -79,8 +84,12 @@ def format_number(value: Any) -> str:
 
 
 def guard_text(text: str) -> str:
-    """Prefix an apostrophe when a spreadsheet would read the text as a formula."""
-    if text and text[0] in FORMULA_LEADERS:
+    """Prefix an apostrophe when a spreadsheet would read the text as a formula.
+
+    A text that is a plain number keeps its leading minus: the spreadsheet
+    reads ``-1.0`` as the number it is, not as a formula.
+    """
+    if text and text[0] in FORMULA_LEADERS and not _PLAIN_NUMBER.fullmatch(text):
         return "'" + text
     return text
 
@@ -461,7 +470,9 @@ def _check_cell(file_name: str, column: str, kind: str, text: str, cells: Mappin
         if text.startswith(FORMULA_LEADERS) or text.lstrip().startswith(FORMULA_LEADERS):
             return "cannot export text starting with a spreadsheet formula character"
     if _guarded(file_name, column) and text[0] in FORMULA_LEADERS:
-        return "starts with a formula character and has no leading apostrophe"
+        # A plain number keeps its leading minus; anything else needs the guard.
+        if not _PLAIN_NUMBER.fullmatch(text):
+            return "starts with a formula character and has no leading apostrophe"
     return None
 
 
