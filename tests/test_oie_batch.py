@@ -10,6 +10,7 @@ import csv
 import hashlib
 import json
 import os
+from pathlib import Path
 
 import pytest
 
@@ -466,3 +467,50 @@ def test_a_failed_unit_stops_nothing_but_expiry_stops_the_run(clustered, tmp_pat
     assert len(queries) == len(plan['units'])  # every unit got its turn despite failures
     assert 'failed' in captured.out.splitlines()[-1]
     assert not list((out / 'harvest.run' / 'units').iterdir())
+
+
+def test_a_second_run_loses_its_place_before_it_touches_any_scope_file(clustered, tmp_path,
+                                                                       capsys, monkeypatch):
+    """Finding 2: the run folder DIR/STEM.run is reserved - created, must not
+    already exist - before any scope file in DIR is written or deleted, so a
+    concurrent second run dies at the door instead of overwriting the first."""
+    from ops_metric_harvest import cli
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    out = tmp_path / 'harvest'
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    watched = []
+    real_clear = cli._clear_stale_scope_files
+
+    def watch(directory):
+        # At the moment the old scope files go, the run folder must already be
+        # reserved: nothing in DIR is touched before that.
+        watched.append((Path(out) / 'harvest.run').is_dir())
+        real_clear(directory)
+
+    monkeypatch.setattr(cli, '_clear_stale_scope_files', watch)
+    code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
+                     'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
+                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     '--days', '1', '--name', 'harvest'])
+    assert code == 0
+    assert watched == [True]  # the reservation came before the deletion
+
+
+def test_an_existing_run_folder_leaves_every_scope_file_untouched(clustered, tmp_path,
+                                                                  capsys, monkeypatch):
+    from ops_metric_harvest import cli
+    url, fixture, calls, control = clustered
+    out = tmp_path / 'harvest'
+    out.mkdir()
+    (out / 'harvest.run').mkdir()
+    keeper = out / 'relationships.csv'
+    keeper.write_text('keep me\n', encoding='utf-8')
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    mark = len(calls)  # the estate is module-scoped: only new calls count
+    code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
+                     'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
+                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A'])
+    assert code == 1
+    assert keeper.read_text(encoding='utf-8') == 'keep me\n'
+    assert len(calls) == mark  # refused before any request went out

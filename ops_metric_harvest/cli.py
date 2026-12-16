@@ -216,6 +216,19 @@ def _run(args):
         print(str(exc).splitlines()[0], file=sys.stderr)
         return 1
     selectors = list(args.cluster or [])
+    run_dir = os.path.join(out, f'{stem}.run')
+    try:
+        os.makedirs(out, exist_ok=True)
+        # Reserving the run folder comes before ANY scope file in DIR is
+        # written or deleted: a second concurrent run dies here at the door
+        # instead of replacing the first run's scope files around its plan.
+        os.makedirs(run_dir)
+    except FileExistsError:
+        print(f'{out}/{stem}.run already exists; the run would overwrite it.', file=sys.stderr)
+        return 1
+    except OSError as exc:
+        print(str(exc).splitlines()[0], file=sys.stderr)
+        return 1
     _clear_stale_scope_files(out)
     client = _connect(args)
     if client is None:
@@ -238,7 +251,6 @@ def _run(args):
             for label in prepared['failed_clusters']:
                 print(f'Scope incomplete for {label}', file=sys.stderr)
         # Step 3.3: the plan is written once, next to the units it names.
-        run_dir = os.path.join(out, f'{stem}.run')
         os.makedirs(os.path.join(run_dir, 'units'))
         plan = build_plan(prepared['object_details'], fields, int(time.time() * 1000),
                           days=args.days)
