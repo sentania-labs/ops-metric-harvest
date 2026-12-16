@@ -1311,3 +1311,55 @@ def test_a_rejected_stat_key_fails_before_sign_in(clustered, tmp_path, capsys, m
     assert captured.err.strip() and '\n' not in captured.err.strip()
     assert len(calls) == mark  # refused before any request went out
     assert not out.exists()  # no folder created
+
+
+def test_discover_stat_keys_replaces_a_malformed_cache(tmp_path):
+    """Fix 5: a cache that is not a JSON list of strings is ignored and
+    deleted, and discovery asks the server again. An empty list [] is valid."""
+    from ops_metric_harvest.oie_batch import discover_stat_keys
+    with serve_fixture() as (url, fixture, calls, control):
+        session = Session(url, retries=1)
+        session.login('invented-operator', 'invented-password', 'Local Users')
+        obj = _vm_object(session)
+        directory = str(tmp_path)
+        cache = tmp_path / 'statkeys' / (obj["identifier"] + '.json')
+        cache.parent.mkdir(parents=True)
+        # Not a list of strings: ignored, deleted, and the server is asked again.
+        cache.write_text('[{"key": "cpu|usage_average"}]', encoding='utf-8')
+        mark = len(calls)
+        keys = discover_stat_keys(session.client, obj["identifier"], directory)
+        assert keys and "cpu|usage_average" in keys
+        assert len(_statkeys_calls(calls[mark:])) == 1
+        assert json.loads(cache.read_text(encoding='utf-8')) == keys
+        # An object map is not a list either: same treatment.
+        cache.write_text('{"stat-key": []}', encoding='utf-8')
+        mark = len(calls)
+        keys = discover_stat_keys(session.client, obj["identifier"], directory)
+        assert keys and "cpu|usage_average" in keys
+        assert len(_statkeys_calls(calls[mark:])) == 1
+        # An empty list is valid: read, no request.
+        cache.write_text('[]', encoding='utf-8')
+        mark = len(calls)
+        assert discover_stat_keys(session.client, obj["identifier"], directory) == []
+        assert _statkeys_calls(calls[mark:]) == []
+        session.logout()
+
+
+def test_coverage_agrees_with_discovery_about_a_malformed_cache(tmp_path):
+    """Fix 5: build_coverage reads the cache through the same reader: a
+    malformed cache is a failed key discovery, never an unsupported key; an
+    empty list means the object has no keys, so any key is unsupported."""
+    from ops_metric_harvest.oie_batch import build_coverage
+    units_dir = tmp_path / 'units'
+    units_dir.mkdir()
+    plan = _plan_for([VM_A], ["cpu|usage_average"])
+    _write_sidecar(str(units_dir), plan["units"][0], [])
+    cache = tmp_path / 'run' / 'statkeys' / (VM_A + '.json')
+    cache.parent.mkdir(parents=True)
+    cache.write_text('[{"key": "cpu|usage_average"}]', encoding='utf-8')
+    row = build_coverage(plan, str(units_dir), str(tmp_path / 'run'), {})[0]
+    assert (row["outcome"], row["detail"]) == ("failed", "key discovery failed")
+    cache.write_text('[]', encoding='utf-8')
+    row = build_coverage(plan, str(units_dir), str(tmp_path / 'run'), {})[0]
+    assert row["outcome"] == "unsupported"
+    _assert_contract_rows([row])

@@ -254,23 +254,41 @@ def redact_secrets(value: Any, secrets: List[str]) -> Any:
     return value
 
 
+def _read_statkeys_cache(path: str) -> Optional[List[str]]:
+    """The statkeys cache at ``path``, or None when it is not a JSON list of
+    strings. An empty list is valid: the object lists no keys. Discovery and
+    coverage read the cache through this one reader, so the two never disagree
+    about a malformed file."""
+    try:
+        with open(path, encoding='utf-8') as handle:
+            keys = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(keys, list) or not all(isinstance(key, str) for key in keys):
+        return None
+    return keys
+
+
 def discover_stat_keys(client: Any, object_id: str, directory: str,
                        secrets: Optional[List[str]] = None) -> Optional[List[str]]:
     """The stat keys one object lists, saved to ``directory/statkeys/<id>.json``.
 
     One GET /resources/{id}/statkeys per object, decoded with ``decode_stat_keys``
-    and saved atomically. An existing file is read and no request is made. A
+    and saved atomically. A valid existing file is read and no request is made;
+    a malformed one is ignored and deleted, and the server is asked again. A
     malformed answer or any HTTP error is None with no file left; a session
     expiry is raised, never swallowed. ``secrets``, when given, are redacted
     from the keys before anything is returned or written.
     """
     target = os.path.join(directory, 'statkeys', object_id + '.json')
     if os.path.exists(target):
+        keys = _read_statkeys_cache(target)
+        if keys is not None:
+            return keys
         try:
-            with open(target, encoding='utf-8') as handle:
-                return json.load(handle)
-        except (OSError, ValueError):
-            return None
+            os.remove(target)
+        except OSError:
+            pass
     tmp = target + '.tmp'
     try:
         os.makedirs(os.path.dirname(target), exist_ok=True)
@@ -337,13 +355,10 @@ def build_coverage(plan: Dict[str, Any], units_dir: str, statkeys_dir: str,
 
     def statkeys_for(object_id: str) -> Optional[List[str]]:
         if object_id not in statkeys_cache:
-            try:
-                with open(os.path.join(statkeys_dir, 'statkeys', object_id + '.json'),
-                          encoding="utf-8") as handle:
-                    keys = json.load(handle)
-                statkeys_cache[object_id] = keys if isinstance(keys, list) else None
-            except (OSError, ValueError):
-                statkeys_cache[object_id] = None
+            # The same reader discovery writes and rewrites: a malformed file
+            # is a failed key discovery, never a key list to trust.
+            statkeys_cache[object_id] = _read_statkeys_cache(
+                os.path.join(statkeys_dir, 'statkeys', object_id + '.json'))
         return statkeys_cache[object_id]
 
     rows: List[Dict[str, Any]] = []
