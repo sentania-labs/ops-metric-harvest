@@ -1028,6 +1028,17 @@ def test_null_property_samples_are_skipped_in_both_envelopes():
         assert got == {'vm-1': {POWER_KEY: None, TEMPLATE_FLAG_KEY: 'true'}}
 
 
+def test_latest_properties_decode_numeric_data_entries():
+    """The real latest-properties answer: a string property carries "values" and
+    a numeric one carries flat "data" floats; the shared decoder writes both."""
+    payload = {'values': [{'resourceId': 'vm-1',
+                           'property-contents': {'property-content': [
+                               {'statKey': POWER_KEY, 'timestamps': [5], 'values': ['Powered On']},
+                               {'statKey': TEMPLATE_FLAG_KEY, 'timestamps': [7], 'data': [2.0]}]}}]}
+    got = properties_latest(_StubClient(payload), ['vm-1'], (POWER_KEY, TEMPLATE_FLAG_KEY))
+    assert got == {'vm-1': {POWER_KEY: 'Powered On', TEMPLATE_FLAG_KEY: 2.0}}
+
+
 def test_an_unrecognized_bulk_response_is_an_error_not_an_empty_walk(estate, tmp_path, capsys,
                                                                      monkeypatch):
     """Finding 5: a relationships response without the expected list is an

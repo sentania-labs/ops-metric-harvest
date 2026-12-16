@@ -9,7 +9,7 @@ from uuid import UUID
 import pytest
 
 from ops_metric_harvest.session import Session
-from ops_metric_harvest.engine import Inventory, ExportPlan, export_object, metric_samples, history
+from ops_metric_harvest.engine import Inventory, ExportPlan, export_object, metric_samples, history, properties
 from ops_metric_harvest.oie_fixtures import EPOCH_MS
 from ops_metric_harvest.oie_csv import validate_csv_file
 from tests.fixtures.oie_http import serve_fixture
@@ -197,6 +197,16 @@ def test_property_fields_reads_the_real_envelope(connected):
     assert error is None and props
     by_key = {p['key']: p for p in props}
     assert by_key['summary|guest|fullName']['value'] == 'Ubuntu 22.04.3 LTS'
+
+
+def test_latest_properties_write_strings_and_numbers_alike(connected):
+    session, _, _, _ = connected
+    obj = Inventory(session.client).search('web-01')[0]
+    got = properties(session.client, obj, ['summary|guest|fullName', 'config|hardware|numVirtualPhysDisk'])
+    # The real answer: the string property carries "values", the numeric one
+    # carries flat "data" floats. Both write their value and its timestamp.
+    assert got['summary|guest|fullName'] == ('Ubuntu 22.04.3 LTS', EPOCH_MS)
+    assert got['config|hardware|numVirtualPhysDisk'] == (2.0, EPOCH_MS)
 
 
 def test_samples_deduplicate_trim_and_keep_conflicts():

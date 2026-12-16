@@ -75,6 +75,30 @@ def _reporter(obj):
 reporter = _reporter
 
 
+def decode_latest_property(prop):
+    """``(value, timestamp)`` from one latest-property entry, both wire shapes.
+
+    The real answer carries the entry's ``timestamps`` beside parallel ``values``
+    strings or ``data`` floats - a string property has no ``data``, a numeric one
+    no ``values``. The older guessed shapes ride along: a plain string sample is
+    the value itself, and a dict sample carries its own ``data``/``values``.
+    A null sample carries no value.
+    """
+    stamps = prop.get('timestamps') or []
+    stamp = stamps[-1] if stamps else None
+    samples = prop.get('values')
+    if not samples:
+        data = prop.get('data')
+        return (data[-1] if data else None), stamp
+    sample = samples[-1]
+    if isinstance(sample, dict):
+        carried = sample.get('data', sample.get('values', [None]))
+        sample_stamps = sample.get('timestamps', [])
+        return (carried[-1] if carried else None,
+                sample_stamps[-1] if sample_stamps else stamp)
+    return (sample if isinstance(sample, str) else None), stamp
+
+
 def properties(client, obj, keys):
     data = client._request('POST', '/resources/properties/latest/query',
                            body={'resourceIds': [obj['identifier']], 'propertyKeys': keys})
@@ -86,21 +110,7 @@ def properties(client, obj, keys):
         entries += [(prop.get('statKey'), prop)
                     for prop in (row.get('property-contents') or {}).get('property-content', [])]
         for key, prop in entries:
-            samples = prop.get('values', [])
-            if not samples:
-                result[key] = (None, None)
-                continue
-            sample = samples[-1]
-            if not isinstance(sample, dict):
-                # A plain-string sample is the value itself; a null sample carries
-                # none. The sample-level timestamps sit on the property itself.
-                stamps = prop.get('timestamps', [])
-                result[key] = (sample if isinstance(sample, str) else None,
-                               stamps[-1] if stamps else None)
-                continue
-            values = sample.get('data', sample.get('values', [None]))
-            stamps = sample.get('timestamps', [])
-            result[key] = (values[-1] if values else None, stamps[-1] if stamps else None)
+            result[key] = decode_latest_property(prop)
     return result
 
 

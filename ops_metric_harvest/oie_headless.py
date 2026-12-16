@@ -20,6 +20,7 @@ import re
 from typing import Callable, Dict, List, Optional, Tuple
 
 from .client import OpsClient, OpsClientError, SessionExpiredError
+from .engine import decode_latest_property
 from .oie_csv import TableWriter, format_timestamp, guard_text
 from .oie_scope import (Membership, RelationshipFailure, ScopeResult, cross_check_lines,
                         failure_line, resolve_scope)
@@ -258,8 +259,9 @@ def properties_latest(client: OpsClient, resource_ids: List[str], keys,
     Both response shapes are accepted: the API's ``objectId`` with
     ``property-list`` entries of ``key`` and ``values``, and the reference
     script's ``resourceId`` with ``property-contents.property-content`` entries
-    of ``statKey`` and ``values``. IDs the response does not mention, and keys
-    it omits, are simply absent.
+    of ``statKey``, parallel ``timestamps`` and ``values`` strings or ``data``
+    floats. IDs the response does not mention, and keys it omits, are simply
+    absent.
     """
     values: Dict[str, dict] = {}
     keys = list(keys)
@@ -272,26 +274,14 @@ def properties_latest(client: OpsClient, resource_ids: List[str], keys,
             if resource_id is None:
                 continue
             found = values.setdefault(resource_id, {})
-            entries = [(prop.get("key"), prop.get("values"))
-                       for prop in row.get("property-list", []) or []]
-            entries += [(prop.get("statKey"), prop.get("values"))
+            entries = [(prop.get("key"), prop) for prop in row.get("property-list", []) or []]
+            entries += [(prop.get("statKey"), prop)
                         for prop in ((row.get("property-contents") or {})
                                      .get("property-content", []) or [])]
-            for key, samples in entries:
+            for key, prop in entries:
                 if key is None:
                     continue
-                samples = samples or []
-                if not samples:
-                    found[key] = None
-                    continue
-                sample = samples[-1]
-                if not isinstance(sample, dict):
-                    # A plain-string sample is the value itself; a null sample
-                    # carries no value and the key stays null.
-                    found[key] = sample if isinstance(sample, str) else None
-                    continue
-                carried = sample.get("data", sample.get("values", [None]))
-                found[key] = carried[-1] if carried else None
+                found[key] = decode_latest_property(prop)[0]
     return values
 
 
