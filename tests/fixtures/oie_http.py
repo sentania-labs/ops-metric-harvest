@@ -190,14 +190,20 @@ def serve_fixture(size='small', delay=0, ssl_context=None, version="9.1.2"):
                 failure = control['failure']
                 if failure and (failure[0](self.command, path, body) if callable(failure[0])
                                 else path == failure[0]):
-                    raise FixtureError(*failure[1:])
+                    # (matcher, status, reason[, extra body keys]); no caller
+                    # sets response headers through the hook.
+                    raise FixtureError(failure[1], failure[2],
+                                       body_extra=failure[3] if len(failure) > 3 else None)
                 data = fixture.handle(self.command, path, query, body)
             except FixtureError as exc:
                 status, headers = exc.status, exc.headers
                 # Both captured error bodies repeat the status, and every 9.1.2
-                # error body carries the type; the 8.18.7 one does not.
+                # error body carries the type; the 8.18.7 one does not. A raised
+                # error may carry extra captured keys, like 422's moreInformation
+                # or the 401's apiErrorCode of 1512.
                 data = {'message': exc.reason, 'httpStatusCode': exc.status,
                         'apiErrorCode': exc.status}
+                data.update(exc.body_extra)
                 if fixture.version != '8.18.7':
                     data['type'] = 'Error'
             override = control['override']

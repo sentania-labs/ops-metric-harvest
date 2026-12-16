@@ -121,13 +121,17 @@ _KINDEX: Dict[str, Tuple[str, str]] = {
 
 
 class FixtureError(Exception):
-    """A non-200 answer: an HTTP status, the reason the server gives and any response headers."""
+    """A non-200 answer: an HTTP status, the reason the server gives, any response
+    headers and any extra keys the captured error body carries beyond the usual
+    ``message``/``httpStatusCode``/``apiErrorCode``."""
 
-    def __init__(self, status: int, reason: str, headers: Optional[Dict[str, str]] = None) -> None:
+    def __init__(self, status: int, reason: str, headers: Optional[Dict[str, str]] = None,
+                 body_extra: Optional[Dict[str, Any]] = None) -> None:
         super().__init__(f"HTTP {status}: {reason}")
         self.status = status
         self.reason = reason
         self.headers: Dict[str, str] = dict(headers or {})
+        self.body_extra: Dict[str, Any] = dict(body_extra or {})
 
 
 # ---------------------------------------------------------------------------
@@ -1698,6 +1702,11 @@ class FixtureServer:
                                 int(query.get("intervalQuantifier", 1) or 1))
 
     def _stats_query(self, query, body) -> Any:
+        if len(body.get("resourceId") or []) > 1000:
+            # The captured hard cap: 1000 resourceIds per POST query and no more.
+            raise FixtureError(
+                422, 'Unable to process request due to semantically erroneous data in type "resourceId".',
+                None, {"moreInformation": [{"name": "Error", "value": "More than 1000 resourceId are provided."}]})
         self.history_calls += 1
         if self.history_calls == THROTTLED_CALL_INDEX and not self.throttle_served:
             self.throttle_served = True

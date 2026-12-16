@@ -25,6 +25,72 @@ def _ids(payload):
     return [row["identifier"] for row in payload["resourceList"]]
 
 
+def _query(url, ids):
+    """One raw POST /resources/stats/query; returns ``(status, body)``."""
+    import json
+    import urllib.error
+    import urllib.request
+    request = urllib.request.Request(
+        url + "/suite-api/api/resources/stats/query",
+        data=json.dumps({"resourceId": ids, "statKey": ["cpu|usage_average"],
+                         "begin": fx.EPOCH_MS - 300000, "end": fx.EPOCH_MS,
+                         "intervalType": "MINUTES", "intervalQuantifier": 5,
+                         "rollUpType": "AVG"}).encode())
+    try:
+        with urllib.request.urlopen(request) as answer:
+            return answer.status, json.loads(answer.read())
+    except urllib.error.HTTPError as error:
+        return error.code, json.loads(error.read())
+
+
+def test_more_than_1000_resource_ids_is_the_captured_422():
+    from tests.fixtures.oie_http import serve_fixture
+    with serve_fixture() as (url, fixture, calls, control):
+        # A thousand ids is under the cap: the query answers, unknown ids ignored
+        # (the padding avoids vm-0006, whose own story is the 500).
+        padding = [f"ghost-{n:04d}" for n in range(999)]
+        status, body = _query(url, ["vm-0001"] + padding)
+        assert status == 200
+        # One real VM in the padding: it comes back; the ghosts are ignored.
+        assert len(body["values"]) == 1
+        # One past the cap, the captured 422 comes back, key for key.
+        status, body = _query(url, ["vm-0001"] + [f"ghost-{n:04d}" for n in range(1000)])
+        assert status == 422
+        assert body == {
+            "type": "Error",
+            "message": 'Unable to process request due to semantically erroneous data in type "resourceId".',
+            "moreInformation": [{"name": "Error", "value": "More than 1000 resourceId are provided."}],
+            "httpStatusCode": 422, "apiErrorCode": 422}
+
+
+def test_the_failure_hook_answers_one_expired_token_only_and_recovers():
+    from tests.fixtures.oie_http import serve_fixture
+    with serve_fixture() as (url, fixture, calls, control):
+        asked = []
+
+        def on_second_stats(method, path, body):
+            # The failure matcher sees the path with the /suite-api/api prefix stripped.
+            if path == "/resources/stats/query":
+                asked.append(body)
+                return len(asked) == 2
+            return False
+
+        control['failure'] = (
+            on_second_stats, 401,
+            'The provided token for auth scheme "OpsToken" is either invalid or has expired.',
+            {"apiErrorCode": 1512})
+        assert _query(url, ["vm-0001"])[0] == 200
+        status, body = _query(url, ["vm-0001"])
+        assert status == 401
+        # The captured expired-token body: the message, the status, and the
+        # 1512 api error code - which is not the HTTP status.
+        assert body == {
+            "message": 'The provided token for auth scheme "OpsToken" is either invalid or has expired.',
+            "httpStatusCode": 401, "apiErrorCode": 1512, "type": "Error"}
+        # And the next call recovers.
+        assert _query(url, ["vm-0001"])[0] == 200
+
+
 # ---------------------------------------------------------------------------
 # Call coverage
 # ---------------------------------------------------------------------------
