@@ -153,14 +153,21 @@ def serve_fixture(size='small', delay=0, ssl_context=None, version="9.1.2"):
     control = {'delay': delay, 'failure': None, 'shapes': set(), 'override': None,
                'stall': None, 'bodies': None, 'case_mangle': None,
                # 'expire_after': N answers the first N token-holding requests
-               # made after the option is set and then expires the token
-               # once - the (N+1)th gets the captured 401 expired-token body,
-               # and every request after it is served again, as after a
-               # sign-in. 'refuse_sign_in': the next POST /auth/token/acquire
-               # is refused with a 401, once. Tests reset 'expire_after' (and
-               # the internal counters below) when they are done.
+               # made after the option is set and then kills the held token -
+               # the (N+1)th request gets the captured 401 expired-token body,
+               # the dead token is refused from then on, and only a sign-in,
+               # which issues a NEW token, is served again. 'refuse_sign_in':
+               # the next POST /auth/token/acquire is refused with a 401, once.
+               # 'tokens' / 'auth_log': opt-in lists that record the tokens
+               # the fake issues and the token each served request carried.
+               # Tests reset 'expire_after' (and the internal counters below)
+               # when they are done.
                'expire_after': None, 'expire_served': 0, 'expire_done': False,
-               'refuse_sign_in': False}
+               'refuse_sign_in': False, 'tokens': None, 'auth_log': None}
+    # The fake issues a NEW token on every sign-in, and every earlier token
+    # it issued is refused with the expired answer - the real server's
+    # behavior. A token the fake never issued passes as it always did.
+    tokens = {'issued': 0, 'current': None, 'dead': set(), 'seen': set()}
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -209,6 +216,20 @@ def serve_fixture(size='small', delay=0, ssl_context=None, version="9.1.2"):
                     # The refusal is for the NEXT sign-in only: it is spent.
                     control['refuse_sign_in'] = False
                     raise FixtureError(401, 'Invalid credentials')
+                presented = self.headers.get('Authorization')
+                if presented and path != '/auth/token/acquire':
+                    carried = presented.split()[-1]
+                    if carried in tokens['dead'] or \
+                            (carried in tokens['seen'] and carried != tokens['current']):
+                        # A token the fake issued once and no longer holds:
+                        # refused with the captured expired-token answer.
+                        raise FixtureError(401, EXPIRED_TOKEN_MESSAGE,
+                                           body_extra={'apiErrorCode': 1512})
+                    if control['auth_log'] is not None:
+                        # The opt-in log names the path and the token the
+                        # request carried, so a test can prove which token a
+                        # replay wore. The tokens are the fake's own.
+                        control['auth_log'].append((path, carried))
                 expiry = control['expire_after']
                 if expiry is not None and self.headers.get('Authorization') \
                         and not control['expire_done']:
@@ -216,9 +237,12 @@ def serve_fixture(size='small', delay=0, ssl_context=None, version="9.1.2"):
                     # itself never does.
                     control['expire_served'] += 1
                     if control['expire_served'] > expiry:
-                        # The token is dead from here on - until a new one is
-                        # issued, which the option never kills again.
+                        # The held token dies: it is refused from here on,
+                        # and only a sign-in - which issues a NEW token -
+                        # is served again.
                         control['expire_done'] = True
+                        if tokens['current']:
+                            tokens['dead'].add(tokens['current'])
                         raise FixtureError(401, EXPIRED_TOKEN_MESSAGE,
                                            body_extra={'apiErrorCode': 1512})
                 failure = control['failure']
@@ -229,6 +253,16 @@ def serve_fixture(size='small', delay=0, ssl_context=None, version="9.1.2"):
                     raise FixtureError(failure[1], failure[2],
                                        body_extra=failure[3] if len(failure) > 3 else None)
                 data = fixture.handle(self.command, path, query, body)
+                if path == '/auth/token/acquire' and isinstance(data, dict) and 'token' in data:
+                    # Every sign-in issues a NEW token; the one before it is
+                    # dead. The first token is the fixture's own, so tests
+                    # that sign in once still hold FIXTURE_TOKEN.
+                    tokens['issued'] += 1
+                    tokens['current'] = f'oie-fixture-token-{tokens["issued"]}'
+                    tokens['seen'].add(tokens['current'])
+                    data['token'] = tokens['current']
+                    if control['tokens'] is not None:
+                        control['tokens'].append(tokens['current'])
             except FixtureError as exc:
                 status, headers = exc.status, exc.headers
                 # Both captured error bodies repeat the status, and every 9.1.2

@@ -121,7 +121,7 @@ def _authed_query(url, auth):
         return error.code, json.loads(error.read())
 
 
-def test_expire_after_serves_n_token_requests_then_answers_the_captured_401_once():
+def test_expire_after_serves_n_token_requests_then_kills_the_held_token():
     from tests.fixtures.oie_http import serve_fixture, EXPIRED_TOKEN_MESSAGE
     with serve_fixture() as (url, fixture, calls, control):
         fixture.throttle_served = True
@@ -137,15 +137,38 @@ def test_expire_after_serves_n_token_requests_then_answers_the_captured_401_once
             assert status == 401
             assert body == {"message": EXPIRED_TOKEN_MESSAGE,
                             "httpStatusCode": 401, "apiErrorCode": 1512, "type": "Error"}
-            # The expiry is once: from here on everything is served again,
-            # exactly as after a real sign-in.
-            assert _authed_query(url, auth)[0] == 200
+            # The expiry kills the held token for good: the same header is
+            # refused again, and only a sign-in - which issues a NEW token -
+            # is served afterwards.
+            assert _authed_query(url, auth)[0] == 401
+            fresh = {"Authorization": "OpsToken " + _acquire(url)}
+            assert _authed_query(url, fresh)[0] == 200
             # A request with no token at all never consumes the count.
             assert _query(url, ["vm-0001"])[0] == 200
         finally:
             control['expire_after'] = None
             control['expire_served'] = 0
             control['expire_done'] = False
+
+
+def test_the_fake_issues_a_new_token_on_every_sign_in_and_refuses_the_earlier_one():
+    """Finding 6: every sign-in issues a NEW token, and every earlier token
+    the fake issued is refused with the captured expired-token answer - so a
+    replay that reuses the expired token cannot pass an end-to-end test."""
+    from tests.fixtures.oie_http import serve_fixture, EXPIRED_TOKEN_MESSAGE
+    with serve_fixture() as (url, fixture, calls, control):
+        first = _acquire(url)
+        assert first == fx.FIXTURE_TOKEN  # the first token is the fixture's own
+        second = _acquire(url)
+        assert second != first
+        # The earlier token is refused, key for key as the real server
+        # refuses an expired one.
+        status, body = _authed_query(url, {"Authorization": "OpsToken " + first})
+        assert status == 401
+        assert body == {"message": EXPIRED_TOKEN_MESSAGE,
+                        "httpStatusCode": 401, "apiErrorCode": 1512, "type": "Error"}
+        # The newest token is served.
+        assert _authed_query(url, {"Authorization": "OpsToken " + second})[0] == 200
 
 
 def test_refuse_sign_in_turns_away_only_the_next_sign_in():

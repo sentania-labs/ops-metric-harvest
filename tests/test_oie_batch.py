@@ -628,12 +628,16 @@ def test_reflected_credentials_are_redacted_before_any_file_is_written(clustered
     is written, every occurrence of either inside any string value becomes
     [REDACTED], and neither reaches any file under the output folder."""
     from ops_metric_harvest import cli
-    from ops_metric_harvest.oie_fixtures import FIXTURE_TOKEN
     url, fixture, calls, control = clustered
     fixture.throttle_served = True
+    # The fake issues a NEW token per sign-in, so the reflected answer
+    # carries the token this very run holds - read when the request is
+    # served, after the run has signed in.
+    control['tokens'] = []
     control['override'] = (lambda method, path, body: path == '/versions/current',
-                           {"releaseName": f"9.9.9 {PASSWORD} {FIXTURE_TOKEN}",
-                            "buildNumber": "12345"})
+                           lambda body: {"releaseName":
+                                         f"9.9.9 {PASSWORD} {control['tokens'][-1]}",
+                                         "buildNumber": "12345"})
     out = tmp_path / 'harvest'
     monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
     code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
@@ -642,6 +646,8 @@ def test_reflected_credentials_are_redacted_before_any_file_is_written(clustered
                      '--days', '1', '--name', 'harvest'])
     captured = capsys.readouterr()
     control['override'] = None
+    held = control['tokens'][-1]
+    control['tokens'] = None
     assert code == 0, captured.out + captured.err
     provenance = json.loads((out / 'harvest.provenance.json').read_text(encoding='utf-8'))
     assert '[REDACTED]' in provenance['operations']['release']
@@ -649,7 +655,7 @@ def test_reflected_credentials_are_redacted_before_any_file_is_written(clustered
         for name in files:
             text = open(os.path.join(root, name), encoding='utf-8', errors='replace').read()
             assert PASSWORD not in text, name
-            assert FIXTURE_TOKEN not in text, name
+            assert held not in text, name
 
 
 @pytest.mark.parametrize("days", ["0", "-1", "367"])
@@ -1281,11 +1287,14 @@ def test_run_never_writes_reflected_credentials_into_the_statkeys_cache(clustere
     """Fix 3, end to end: a successful statkeys reply whose key strings carry
     the login password and the issued token reaches no file under the output."""
     from ops_metric_harvest import cli
-    from ops_metric_harvest.oie_fixtures import FIXTURE_TOKEN
     url, fixture, calls, control = clustered
     fixture.throttle_served = True
+    # The fake issues a NEW token per sign-in, so the tainted answer carries
+    # the token this very run holds - read when the request is served.
+    control['tokens'] = []
     control['override'] = (lambda method, path, body: path.endswith('/statkeys'),
-                           {"stat-key": [{"key": f"cpu|usage_average {PASSWORD} {FIXTURE_TOKEN}"}]})
+                           lambda body: {"stat-key": [
+                               {"key": f"cpu|usage_average {PASSWORD} {control['tokens'][-1]}"}]})
     out = tmp_path / 'harvest'
     monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
     code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
@@ -1294,12 +1303,14 @@ def test_run_never_writes_reflected_credentials_into_the_statkeys_cache(clustere
                      '--days', '1', '--name', 'harvest'])
     captured = capsys.readouterr()
     control['override'] = None
+    held = control['tokens'][-1]
+    control['tokens'] = None
     assert code == 0, captured.out + captured.err
     cache = out / 'harvest.run' / 'statkeys'
     assert list(cache.iterdir())  # the cache exists and was scanned
     for path in cache.iterdir():
         text = path.read_text(encoding='utf-8')
-        assert PASSWORD not in text and FIXTURE_TOKEN not in text, path.name
+        assert PASSWORD not in text and held not in text, path.name
 
 
 def test_a_rejected_stat_key_fails_before_sign_in(clustered, tmp_path, capsys, monkeypatch):
@@ -1742,16 +1753,21 @@ def test_an_expiry_midway_through_the_metrics_phase_recovers_and_completes(
     out = tmp_path / 'harvest'
     monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
     mark = len(calls)
+    control['tokens'] = []
+    control['auth_log'] = []
     try:
         code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
                          'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
                          _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
                          '--days', '2', '--name', 'harvest'])
+        issued, served_log = control['tokens'], control['auth_log']
     finally:
         control['delay'] = 0
         control['expire_after'] = None
         control['expire_served'] = 0
         control['expire_done'] = False
+        control['tokens'] = None
+        control['auth_log'] = None
     captured = capsys.readouterr()
     assert code == 0, captured.out + captured.err
     lines = [line for line in captured.out.splitlines() if line.strip()]
@@ -1777,6 +1793,16 @@ def test_an_expiry_midway_through_the_metrics_phase_recovers_and_completes(
         assert json.loads(archive.read('manifest.json'))['sign_ins'] == 2
     with open(out / 'harvest.provenance.json', encoding='utf-8') as handle:
         assert json.load(handle)['sign_ins'] == 2
+    # The replay carried the NEW token: the run signed in twice, the fake
+    # issued two distinct tokens, the expired attempt wore the first one and
+    # every served stats query after the re-sign-in wears the second.
+    first, second = issued
+    assert second != first
+    stats_tokens = [token for path, token in served_log
+                    if path == '/resources/stats/query']
+    assert stats_tokens[0] == first
+    assert second in stats_tokens
+    assert first in stats_tokens
 
 
 def test_an_expiry_with_a_refused_sign_in_packages_a_partial(clustered, tmp_path, capsys,
@@ -2257,16 +2283,20 @@ def test_run_redacts_held_credentials_from_property_values(clustered, tmp_path, 
     token is written with those occurrences replaced by [REDACTED], exactly as
     the plan and the provenance already are."""
     from ops_metric_harvest import cli
-    from ops_metric_harvest.oie_fixtures import EPOCH_MS, FIXTURE_TOKEN
+    from ops_metric_harvest.oie_fixtures import EPOCH_MS
     url, fixture, calls, control = clustered
     fixture.throttle_served = True
 
     def tainted(body):
         identifier = (body.get('resourceIds') or [None])[0]
+        # The fake issues a NEW token per sign-in, so the tainted answer
+        # carries the token this very run holds - read when served.
         return {"values": [{"resourceId": identifier,
                             "property-contents": {"property-content": [
                                 {"statKey": "summary|hostname", "timestamps": [EPOCH_MS],
-                                 "values": [f"host {USER} holds {PASSWORD} and {FIXTURE_TOKEN}"]}]}}]}
+                                 "values": [f"host {USER} holds {PASSWORD} and "
+                                            f"{control['tokens'][-1]}"]}]}}]}
+    control['tokens'] = []
     control['override'] = (lambda method, path, request_body:
                            path == '/resources/properties/latest/query', tainted)
     out = tmp_path / 'harvest'
@@ -2279,6 +2309,8 @@ def test_run_redacts_held_credentials_from_property_values(clustered, tmp_path, 
                      _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
                      '--days', '1', '--name', 'harvest', '--properties', props])
     control['override'] = None
+    held = control['tokens'][-1]
+    control['tokens'] = None
     captured = capsys.readouterr()
     assert code == 0, captured.out + captured.err
     written = ''
@@ -2286,7 +2318,7 @@ def test_run_redacts_held_credentials_from_property_values(clustered, tmp_path, 
         if name.startswith('props-') and name.endswith('.csv'):
             written += open(out / 'harvest.run' / 'units' / name, encoding='utf-8').read()
     assert '[REDACTED]' in written
-    assert PASSWORD not in written and FIXTURE_TOKEN not in written
+    assert PASSWORD not in written and held not in written
 
 
 def test_validate_reads_an_oversized_property_field(tmp_path):
