@@ -102,17 +102,20 @@ def _clusters(args):
         client.release_token()
 
 
-def _clear_stale_scope_files(directory):
+def _clear_stale_scope_files(directory, names=('relationships.csv', 'roots.csv',
+                                               'vm-crosswalk.csv', 'provenance.json')):
     """Remove the previous run's scope files before a new walk starts.
 
     A failed rerun must never pair fresh CSVs with an old COMPLETE
     provenance.json, so the old record goes before any request is sent.
+    ``run`` only clears the files it writes itself (its scope tables now
+    live in its own run folder), so a `scope` command's loose files survive.
     """
     try:
         os.makedirs(directory, exist_ok=True)
     except OSError:
         return
-    for name in ("relationships.csv", "roots.csv", "vm-crosswalk.csv", "provenance.json"):
+    for name in names:
         try:
             os.unlink(os.path.join(directory, name))
         except OSError:
@@ -313,8 +316,9 @@ def _run(args):
         except OSError as exc:
             print(str(exc).splitlines()[0], file=sys.stderr)
             return 1
-        _clear_stale_scope_files(out)
-        prepared = walk_scope(client, clusters, payloads, out)
+        _clear_stale_scope_files(out, names=('vm-crosswalk.csv', 'provenance.json'))
+        prepared = walk_scope(client, clusters, payloads, out,
+                              tables_directory=os.path.join(run_dir, 'scope'))
         write_provenance(out, _redact(scope_provenance(client, clusters, selectors, prepared),
                                       secrets))
         if prepared['scope_status'] != 'COMPLETE':

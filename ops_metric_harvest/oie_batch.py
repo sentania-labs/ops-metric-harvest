@@ -797,18 +797,19 @@ def _import_units(writer: Any, run_dir: str, table: str, units: List[Dict[str, A
                             sidecar.get("sha256", ""))
 
 
-def _import_scope_rows(writer: Any, out: str) -> None:
-    """Read the loose scope files back and type each row as the writer needs.
+def _import_scope_rows(writer: Any, run_dir: str) -> None:
+    """Read the scope files back and type each row as the writer needs.
 
-    relationships.csv and roots.csv sit in OUT beside the run folder; every
-    row goes in through writer.relationship / writer.root with the counts an
-    int and the flag an int, so the ZIP rows equal the loose files' rows.
+    relationships.csv and roots.csv live in the run folder's ``scope``
+    subfolder from the walk onward; every row goes in through
+    writer.relationship / writer.root with the counts an int and the flag an
+    int, so the ZIP rows equal the scope files' rows.
     """
-    rel_path = os.path.join(out, "relationships.csv")
+    rel_path = os.path.join(run_dir, "scope", "relationships.csv")
     with open(rel_path, encoding="utf-8", newline="") as handle:
         for row in csv.DictReader(handle):
             writer.relationship(**row)
-    roots_path = os.path.join(out, "roots.csv")
+    roots_path = os.path.join(run_dir, "scope", "roots.csv")
     with open(roots_path, encoding="utf-8", newline="") as handle:
         for row in csv.DictReader(handle):
             row["depth"] = int(row["depth"])
@@ -840,14 +841,10 @@ def _record_scope(writer: Any, prepared: Dict[str, Any]) -> None:
                  prepared.get("omitted_kinds") or [])
 
 
-def _retire_loose_scope_files(out: str, result: Any) -> None:
-    """After the ZIP is published, the loose relationships.csv and roots.csv
-    are gone; the crosswalk, the provenance record and the run folder stay.
-    The provenance record gains the ZIP's file name and status."""
-    for name in ("relationships.csv", "roots.csv"):
-        path = os.path.join(out, name)
-        if os.path.exists(path):
-            os.remove(path)
+def _record_zip_in_provenance(out: str, result: Any) -> None:
+    """The provenance record gains the ZIP's file name and status. Nothing
+    else in OUT is touched: the crosswalk, the run folder and its scope
+    files stay for as long as the operator keeps them."""
     prov_path = os.path.join(out, "provenance.json")
     if os.path.exists(prov_path):
         with open(prov_path, encoding="utf-8") as handle:
@@ -890,13 +887,12 @@ def package_run(out: str, stem: str, plan: Dict[str, Any], prepared: Dict[str, A
                 "property_units": len(plan.get("prop_units") or [])}
     with ExportWriter(out, stem, files=files, expanded=True, manifest=True,
                       run_info=run_info) as writer:
+        run_dir = os.path.join(out, stem + ".run")
         _record_scope(writer, prepared)
-        _import_units(writer, os.path.join(out, stem + ".run"), "metrics.csv",
-                      plan.get("units"))
+        _import_units(writer, run_dir, "metrics.csv", plan.get("units"))
         if plan.get("prop_units"):
-            _import_units(writer, os.path.join(out, stem + ".run"), "properties.csv",
-                          plan.get("prop_units"))
-        _import_scope_rows(writer, out)
+            _import_units(writer, run_dir, "properties.csv", plan.get("prop_units"))
+        _import_scope_rows(writer, run_dir)
         _import_objects(writer, prepared)
         _import_coverage(writer, coverage_rows)
         # Rule 8: PARTIAL when any coverage row is failed or denied, or the
@@ -906,5 +902,5 @@ def package_run(out: str, stem: str, plan: Dict[str, Any], prepared: Dict[str, A
         status = "PARTIAL" if gap or (prepared.get("scope_status") or "COMPLETE") != "COMPLETE" \
             else "COMPLETE"
         result = writer.finish(status, "the session expired" if expired else "")
-        _retire_loose_scope_files(out, result)
+        _record_zip_in_provenance(out, result)
         return result

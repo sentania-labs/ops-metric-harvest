@@ -502,7 +502,8 @@ class ScopeTables:
 def walk_scope(client: OpsClient, clusters: List[ClusterRow],
                cluster_payloads: Dict[str, dict], directory: str, *,
                max_depth: int = CLUSTER_MAX_DEPTH,
-               should_stop: Optional[Callable[[], bool]] = None) -> dict:
+               should_stop: Optional[Callable[[], bool]] = None,
+               tables_directory: Optional[str] = None) -> dict:
     """Walk every selected cluster, write the scope files and the crosswalk.
 
     Two phases keep the output independent of the order the clusters were
@@ -510,6 +511,10 @@ def walk_scope(client: OpsClient, clusters: List[ClusterRow],
     searched for by property - and only those no observed walk already holds.
     An observed host therefore always beats an inferred one, whatever the
     selection order. Datastores end the walk; nothing here fetches metrics.
+
+    ``tables_directory`` places relationships.csv and roots.csv somewhere
+    other than the crosswalk's folder (a run keeps them in its own run
+    folder); the crosswalk and provenance always stay in ``directory``.
     """
     adapters = client.list_adapter_instances()
     vmware = vmware_instances(client)
@@ -565,7 +570,7 @@ def walk_scope(client: OpsClient, clusters: List[ClusterRow],
             for vm, host in ((first, second), (second, first)):
                 if kinds.get(vm) == VM_KIND and kinds.get(host) == HOST_KIND:
                     observed_hosts.setdefault(vm, set()).add(scope.objects[host]["name"])
-    tables = ScopeTables(directory)
+    tables = ScopeTables(tables_directory or directory)
     crosswalk: List[dict] = []
     seen_vms: set = set()
     inferred_hosts: List[dict] = []

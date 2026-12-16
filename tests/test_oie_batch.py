@@ -426,13 +426,15 @@ def test_run_walks_scope_writes_one_plan_and_fetches_every_unit(clustered, tmp_p
     # Step 3.8: a key with no data, powered-off VMs and a kind with no objects
     # are all normal - the run still exits 0.
     assert code == 0, captured.out + captured.err
-    # Step 3.2: the same scope files `scope` writes, less the two the package
-    # retires once the ZIP is out, plus the ZIP itself.
+    # Step 3.2: the scope files live in the run folder from the walk onward;
+    # OUT keeps the crosswalk, the provenance record and the ZIP itself.
     assert {name for name in os.listdir(out)} >= {'vm-crosswalk.csv', 'provenance.json',
                                                    'harvest.zip'}
     assert not (out / 'relationships.csv').exists() and not (out / 'roots.csv').exists()
-    # Step 3.3: the plan, written once, with the server and the tool version.
     run_dir = out / 'harvest.run'
+    assert (run_dir / 'scope' / 'relationships.csv').exists()
+    assert (run_dir / 'scope' / 'roots.csv').exists()
+    # Step 3.3: the plan, written once, with the server and the tool version.
     with open(run_dir / 'plan.json', encoding='utf-8') as handle:
         plan = json.load(handle)
     assert plan['server'] == url and plan['days'] == 2 and plan['units']
@@ -584,11 +586,11 @@ def test_a_second_run_loses_its_place_before_it_touches_any_scope_file(clustered
     watched = []
     real_clear = cli._clear_stale_scope_files
 
-    def watch(directory):
+    def watch(directory, *args, **kwargs):
         # At the moment the old scope files go, the run folder must already be
         # reserved: nothing in DIR is touched before that.
         watched.append((Path(out) / 'harvest.run').is_dir())
-        real_clear(directory)
+        real_clear(directory, *args, **kwargs)
 
     monkeypatch.setattr(cli, '_clear_stale_scope_files', watch)
     code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
@@ -2509,22 +2511,25 @@ def test_an_existing_run_folder_is_refused_even_beside_a_failed_record(clustered
 
 
 def _run_layout(tmp_path, *, rel_rows=(), root_rows=(), unit_files=(), provenance=True):
-    """A finished run on disk: OUT with the scope files and STEM.run with units."""
+    """A finished run on disk: OUT with the crosswalk and provenance, and
+    STEM.run holding the scope files and the units."""
     out = tmp_path / "out"
     out.mkdir()
-    with open(out / "relationships.csv", "w", newline="", encoding="utf-8") as handle:
+    run_dir = out / "harvest.run"
+    (run_dir / "units").mkdir(parents=True)
+    scope_dir = run_dir / "scope"
+    scope_dir.mkdir()
+    with open(scope_dir / "relationships.csv", "w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
         writer.writerow(["parent_id", "child_id", "observed_at"])
         writer.writerows(rel_rows)
-    with open(out / "roots.csv", "w", newline="", encoding="utf-8") as handle:
+    with open(scope_dir / "roots.csv", "w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
         writer.writerow(["root_id", "object_id", "depth", "via_unexported"])
         writer.writerows(root_rows)
     if provenance:
         with open(out / "provenance.json", "w", encoding="utf-8") as handle:
             json.dump({"scope_status": "COMPLETE"}, handle)
-    run_dir = out / "harvest.run"
-    (run_dir / "units").mkdir(parents=True)
     for unit_id, rows, sidecar in unit_files:
         with open(run_dir / "units" / (unit_id + ".csv"), "w", encoding="utf-8") as handle:
             handle.write(rows)
@@ -2546,9 +2551,10 @@ def test_package_run_makes_the_zip_and_needs_no_client(tmp_path):
     assert result.status == "COMPLETE" and result.packaged
     assert result.path == os.path.join(str(out), "harvest.zip")
     assert os.path.exists(result.path)
-    # The run folder stays; the loose scope files retire once the ZIP is out.
+    # The run folder and its scope files stay after the ZIP is out.
     assert (out / "harvest.run").is_dir()
-    assert not (out / "relationships.csv").exists()
+    assert (out / "harvest.run" / "scope" / "relationships.csv").exists()
+    assert (out / "harvest.run" / "scope" / "roots.csv").exists()
 
 
 def test_the_manifest_carries_the_run_info(tmp_path):
@@ -2650,22 +2656,21 @@ def test_package_run_fails_naming_a_unit_whose_fragment_does_not_match(tmp_path)
     assert not (out / "harvest-PARTIAL.zip").exists()
 
 
-def test_the_package_carries_the_scope_rows_from_the_loose_files(tmp_path):
-    """Rule 4: the relationships and roots rows read back from the loose
-    scope files are typed the way the writer requires (depth an int, the
-    flag an int) and the ZIP rows equal the loose files' rows."""
+def test_the_package_carries_the_scope_rows_from_the_run_folder(tmp_path):
+    """Rule 4: the relationships and roots rows read back from the run
+    folder's scope files are typed the way the writer requires (depth an
+    int, the flag an int) and the ZIP rows equal the scope files' rows."""
     import zipfile
     from ops_metric_harvest.oie_batch import package_run
-    out, _run_dir = _run_layout(
+    out, run_dir = _run_layout(
         tmp_path,
         rel_rows=[("22222222-2222-2222-2222-222222222222",
                    "33333333-3333-3333-3333-333333333333",
                    "2025-11-29T00:00:00.000Z")],
         root_rows=[("11111111-1111-1111-1111-111111111111",
                     "44444444-4444-4444-4444-444444444444", "0", "0")])
-    # The loose rows, read before packaging retires the loose files.
-    loose_rel = (out / "relationships.csv").read_text(encoding="utf-8").splitlines()
-    loose_roots = (out / "roots.csv").read_text(encoding="utf-8").splitlines()
+    scope_rel = (run_dir / "scope" / "relationships.csv").read_text(encoding="utf-8").splitlines()
+    scope_roots = (run_dir / "scope" / "roots.csv").read_text(encoding="utf-8").splitlines()
     plan = {"units": [], "prop_units": [], "days": 1}
     prepared = {"scope_status": "COMPLETE", "scope_details": [], "failed_clusters": [],
                 "object_details": [], "omitted_kinds": []}
@@ -2673,8 +2678,8 @@ def test_the_package_carries_the_scope_rows_from_the_loose_files(tmp_path):
     with zipfile.ZipFile(result.path) as archive:
         rel = archive.read("relationships.csv").decode("utf-8").splitlines()
         roots = archive.read("roots.csv").decode("utf-8").splitlines()
-    assert rel == loose_rel
-    assert roots == loose_roots
+    assert rel == scope_rel
+    assert roots == scope_roots
 
 
 def test_the_package_carries_one_object_row_per_kept_object(tmp_path):
@@ -2784,12 +2789,14 @@ def test_a_failed_coverage_row_makes_the_package_partial(tmp_path):
     assert result.path == os.path.join(str(out), "harvest-PARTIAL.zip")
 
     other = tmp_path / "second"
-    other.mkdir()
-    with open(other / "relationships.csv", "w", newline="", encoding="utf-8") as handle:
-        handle.write("parent_id,child_id,observed_at\n")
-    with open(other / "roots.csv", "w", newline="", encoding="utf-8") as handle:
-        handle.write("root_id,object_id,depth,via_unexported\n")
     (other / "harvest.run" / "units").mkdir(parents=True)
+    (other / "harvest.run" / "scope").mkdir()
+    with open(other / "harvest.run" / "scope" / "relationships.csv", "w", newline="",
+              encoding="utf-8") as handle:
+        handle.write("parent_id,child_id,observed_at\n")
+    with open(other / "harvest.run" / "scope" / "roots.csv", "w", newline="",
+              encoding="utf-8") as handle:
+        handle.write("root_id,object_id,depth,via_unexported\n")
     result2 = package_run(str(other), "harvest", plan, _prepared(scope_status="PARTIAL"), [],
                           [_coverage_row(VM_A, "cpu|usage_average")])
     assert result2.status == "PARTIAL"
@@ -2815,10 +2822,11 @@ def test_the_package_records_when_the_session_expired(tmp_path):
     assert manifest.get("stopped_because") == "the session expired"
 
 
-def test_publishing_the_package_retires_the_loose_scope_files(tmp_path):
-    """Rule 9: after the ZIP is published the loose relationships.csv and
-    roots.csv are gone; the crosswalk, the provenance record and the whole
-    run folder stay, and the provenance gains the ZIP's file name and status."""
+def test_publishing_the_package_keeps_the_scope_files_in_the_run_folder(tmp_path):
+    """Rule 9 as revised: the scope files live in STEM.run/scope from the
+    walk onward and packaging does not delete them; the crosswalk, the
+    provenance record and the whole run folder stay, and the provenance
+    gains the ZIP's file name and status."""
     from ops_metric_harvest.oie_batch import package_run
     out, run_dir = _run_layout(tmp_path,
                                rel_rows=[("22222222-2222-2222-2222-222222222222",
@@ -2830,8 +2838,8 @@ def test_publishing_the_package_retires_the_loose_scope_files(tmp_path):
         json.dump({"scope_status": "COMPLETE", "selectors": ["vc-harbor-01/Quay-A"]}, handle)
     plan = {"units": [], "prop_units": [], "days": 1}
     package_run(str(out), "harvest", plan, _prepared(), [], [])
-    assert not (out / "relationships.csv").exists()
-    assert not (out / "roots.csv").exists()
+    assert (run_dir / "scope" / "relationships.csv").exists()
+    assert (run_dir / "scope" / "roots.csv").exists()
     assert (out / "vm-crosswalk.csv").exists()
     assert (out / "provenance.json").exists()
     assert (run_dir / "units").is_dir()
