@@ -421,11 +421,20 @@ def test_run_walks_scope_writes_one_plan_and_fetches_every_unit(clustered, tmp_p
     assert unit_files == sorted([name for unit in plan['units']
                                  for name in (unit['id'] + '.csv', unit['id'] + '.json')])
     # Step 3.6: the last line is the tally; a short run shows no progress lines.
+    # Batch part 3, step 2: it gains the discovery tail, and discovery makes
+    # exactly one statkeys request per object appearing in a unit.
     lines = [line for line in captured.out.splitlines() if line.strip()]
     done = sum(1 for name in unit_files if name.endswith('.json'))
     rows = sum(json.load(open(run_dir / 'units' / name))['rows']
                for name in unit_files if name.endswith('.json'))
-    assert lines[-1] == f'units: {done} done, 0 failed, 0 not attempted; samples: {rows}'
+    planned = []
+    for unit in plan['units']:
+        for object_id in unit['objects']:
+            if object_id not in planned:
+                planned.append(object_id)
+    assert lines[-1] == (f'units: {done} done, 0 failed, 0 not attempted; samples: {rows}'
+                         f'; discovery: {len(planned)} ok, 0 failed')
+    assert len(_statkeys_calls(calls[mark:])) == len(planned)
     assert len(lines) == 1  # under ten units: the tally line is the only output line
     # Step 3.7: neither the password nor the session token in any file under out.
     from ops_metric_harvest.oie_fixtures import FIXTURE_TOKEN

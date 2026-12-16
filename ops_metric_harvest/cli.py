@@ -206,8 +206,10 @@ def _redact(value, secrets):
 def _run(args):
     """Walk the scope, plan the batch, and fetch every unit: the headless run."""
     import time
+    from typing import List
     from ops_metric_harvest.client import OpsClientError
-    from ops_metric_harvest.oie_batch import build_plan, load_metric_fields, run_metric_units
+    from ops_metric_harvest.oie_batch import (build_plan, discover_stat_keys,
+                                              load_metric_fields, run_metric_units)
     from ops_metric_harvest.oie_headless import (ClusterSelectorError, choose_clusters,
                                                  cluster_inventory, resolve_from,
                                                  scope_provenance, walk_scope, write_provenance)
@@ -293,10 +295,22 @@ def _run(args):
             if number % 10 == 0:
                 print(f'Fetched {number} of {total} units.')
 
+        # Batch part 3, step 2: the plan is frozen, so discovery runs once per
+        # object that appears in a metric unit, before any unit is fetched.
+        planned_objects: List[str] = []
+        for unit in plan['units']:
+            for object_id in unit['objects']:
+                if object_id not in planned_objects:
+                    planned_objects.append(object_id)
+        discovered = 0
+        for object_id in planned_objects:
+            if discover_stat_keys(client, object_id, run_dir) is not None:
+                discovered += 1
         summary = run_metric_units(client, plan, os.path.join(run_dir, 'units'),
                                    progress=on_progress)
         print(f"units: {summary['done']} done, {summary['failed']} failed, "
-              f"{summary['not_attempted']} not attempted; samples: {summary['samples']}")
+              f"{summary['not_attempted']} not attempted; samples: {summary['samples']}"
+              f"; discovery: {discovered} ok, {len(planned_objects) - discovered} failed")
         # Step 3.6: exit 0 only on a complete scope and every unit done.
         complete = prepared['scope_status'] == 'COMPLETE'
         return 0 if complete and not summary['failed'] and not summary['not_attempted'] else 1
