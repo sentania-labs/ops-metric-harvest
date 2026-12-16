@@ -3050,6 +3050,7 @@ def test_the_run_publishes_a_validated_zip(clustered, tmp_path, capsys, monkeypa
     """Rule 13: the e2e package - open the ZIP, check its file list, validate
     every CSV inside, the metric rows equal the sum of the unit sidecars, and
     the ZIP comment carries the status."""
+    import time
     import zipfile
     from ops_metric_harvest import cli
     from ops_metric_harvest.oie_csv import validate_csv_file
@@ -3057,6 +3058,9 @@ def test_the_run_publishes_a_validated_zip(clustered, tmp_path, capsys, monkeypa
     fixture.throttle_served = True
     out = tmp_path / 'harvest'
     monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    # Pin the run window to the fixture epoch, or the days-old samples fall
+    # outside the window and the ZIP carries no metric rows at all.
+    monkeypatch.setattr(time, 'time', lambda: EPOCH_MS / 1000)
     code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
                      'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
                      _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
@@ -3083,6 +3087,9 @@ def test_the_run_publishes_a_validated_zip(clustered, tmp_path, capsys, monkeypa
     assert rows_total > 0
     with zipfile.ZipFile(out / 'harvest.zip') as archive:
         metrics = archive.read('metrics.csv').decode('utf-8').splitlines()
+    # The pinned window holds the fixture's samples: the package carries real
+    # metric rows, not an empty metrics.csv.
+    assert len(metrics) - 1 > 0
     assert len(metrics) - 1 == sidecar_rows
 
 
