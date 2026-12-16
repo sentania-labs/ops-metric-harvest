@@ -1957,9 +1957,21 @@ def test_an_expiry_midway_through_the_metrics_phase_recovers_and_completes(
                 control['expire_after'] = 0
         return 0
 
-    control['delay'] = expire_on_the_second_query
     out = tmp_path / 'harvest'
     monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    # Pin the run window to the fixture epoch, as the packaging test does, so
+    # the runs carry real metric rows to compare.
+    import time as _time
+    from ops_metric_harvest.oie_fixtures import EPOCH_MS
+    monkeypatch.setattr(_time, 'time', lambda: EPOCH_MS / 1000)
+    # The same run WITHOUT an expiry first: the replayed run must carry
+    # exactly its metric sample rows - none lost, none duplicated.
+    base = tmp_path / 'base'
+    assert cli.main(['run', '--server', url, '--user', USER, '--password-env',
+                     'OMH_TEST_PASSWORD', '--out', str(base), '--metrics',
+                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     '--days', '2', '--name', 'base']) == 0
+    control['delay'] = expire_on_the_second_query
     mark = len(calls)
     control['tokens'] = []
     control['auth_log'] = []
@@ -2011,6 +2023,14 @@ def test_an_expiry_midway_through_the_metrics_phase_recovers_and_completes(
     assert stats_tokens[0] == first
     assert second in stats_tokens
     assert first in stats_tokens
+    # The EXACT metric sample count matches the run without an expiry: the
+    # replay neither lost a sample nor wrote a second copy of one.
+    with zipfile.ZipFile(base / 'base.zip') as archive:
+        base_rows = archive.read('metrics.csv').decode('utf-8').splitlines()
+    with zipfile.ZipFile(out / 'harvest.zip') as archive:
+        harvest_rows = archive.read('metrics.csv').decode('utf-8').splitlines()
+    assert len(harvest_rows) > 1
+    assert len(harvest_rows) == len(base_rows)
 
 
 def test_an_expiry_with_a_refused_sign_in_packages_a_partial(clustered, tmp_path, capsys,
@@ -2091,12 +2111,19 @@ def test_an_expiry_during_the_property_phase_recovers(clustered, tmp_path, capsy
                 control['expire_after'] = 0
         return 0
 
-    control['delay'] = expire_on_the_first_asked_property_query
     out = tmp_path / 'harvest'
     monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
     props = os.path.join(str(tmp_path), 'properties.csv')
     with open(props, 'w', encoding='utf-8') as handle:
         handle.write('ResourceKind,propertyKeys\nVirtualMachine,summary|hostname\n')
+    # The same run WITHOUT an expiry first: the replayed run must carry
+    # exactly its property rows - none lost, none duplicated.
+    base = tmp_path / 'base'
+    assert cli.main(['run', '--server', url, '--user', USER, '--password-env',
+                     'OMH_TEST_PASSWORD', '--out', str(base), '--metrics',
+                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     '--days', '1', '--name', 'base', '--properties', props]) == 0
+    control['delay'] = expire_on_the_first_asked_property_query
     mark = len(calls)
     try:
         code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
@@ -2131,6 +2158,97 @@ def test_an_expiry_during_the_property_phase_recovers(clustered, tmp_path, capsy
         assert json.loads(archive.read('manifest.json'))['sign_ins'] == 2
     with open(out / 'harvest.provenance.json', encoding='utf-8') as handle:
         assert json.load(handle)['sign_ins'] == 2
+    # The EXACT property row count matches the run without an expiry: the
+    # replay neither lost a row nor wrote a second copy of one.
+    with zipfile.ZipFile(base / 'base.zip') as archive:
+        base_rows = archive.read('properties.csv').decode('utf-8').splitlines()
+    with zipfile.ZipFile(out / 'harvest.zip') as archive:
+        harvest_rows = archive.read('properties.csv').decode('utf-8').splitlines()
+    assert len(harvest_rows) > 1
+    assert len(harvest_rows) == len(base_rows)
+
+
+def test_an_expiry_midway_through_a_wildcard_unit_replays_it_whole(clustered, tmp_path, capsys,
+                                                                   monkeypatch):
+    """Finding 7: the token dies on a wildcard unit's FIRST object. The one
+    sign-in replays the WHOLE unit - every object's GET in order - no partial
+    file of the failed attempt survives past the sign-in, and the unit's rows
+    are exactly the run without an expiry's."""
+    from ops_metric_harvest import cli
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    props = os.path.join(str(tmp_path), 'properties.csv')
+    with open(props, 'w', encoding='utf-8') as handle:
+        handle.write('ResourceKind,propertyKeys\n'
+                     'VirtualMachine,summary|hostname,virtualDisk:*|datastore\n')
+    run_cmd = ['--server', url, '--user', USER, '--password-env', 'OMH_TEST_PASSWORD',
+               '--metrics', _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+               '--days', '1', '--properties', props]
+    # The same run WITHOUT an expiry first: its per-object GETs and rows are
+    # the exact counts the replayed run must match.
+    base = tmp_path / 'base'
+    assert cli.main(['run', '--out', str(base), *run_cmd, '--name', 'base']) == 0
+    base_gets = [path for method, path in calls
+                 if method == 'GET' and path.endswith('/properties')]
+    assert base_gets, 'the baseline run made no per-object property GETs'
+
+    gets, leftovers = [], []
+    units_dir = str(tmp_path / 'harvest' / 'harvest.run' / 'units')
+
+    def expire_on_the_first_object_get(method, path, body):
+        if method == 'GET' and path.endswith('/properties'):
+            gets.append(path)
+            if len(gets) == 1:
+                control['expire_after'] = 0  # this very request 401s
+        elif gets and path == '/auth/token/acquire' and not leftovers:
+            # The healing sign-in: by NOW the failed attempt's temp file is
+            # gone - nothing partial may survive into the replay.
+            leftovers.append([name for name in os.listdir(units_dir)
+                              if name.endswith('.tmp')])
+        return 0
+
+    out = tmp_path / 'harvest'
+    mark = len(calls)
+    control['delay'] = expire_on_the_first_object_get
+    try:
+        code = cli.main(['run', '--out', str(out), *run_cmd, '--name', 'harvest'])
+    finally:
+        control['delay'] = 0
+        control['expire_after'] = None
+        control['expire_served'] = 0
+        control['expire_done'] = False
+    captured = capsys.readouterr()
+    assert code == 0, captured.out + captured.err
+    lines = [line for line in captured.out.splitlines() if line.strip()]
+    assert lines.count('Session expired; signed in again.') == 1
+    assert sum(1 for _method, path in calls[mark:]
+               if path == '/auth/token/acquire') == 2
+    # The failed attempt's temp file was removed before the sign-in, and no
+    # temp file remains at the end.
+    assert leftovers == [[]]
+    assert not [name for name in os.listdir(units_dir) if name.endswith('.tmp')]
+    # The replay repeated EVERY object's GET in order: the first object's
+    # request appears twice (the dead one and the replay), the rest once,
+    # and the count is exactly the baseline's plus one.
+    expiry_gets = [path for method, path in calls[mark:]
+                   if method == 'GET' and path.endswith('/properties')]
+    assert len(expiry_gets) == len(base_gets) + 1
+    assert expiry_gets[0] == expiry_gets[1] == base_gets[0]
+    assert expiry_gets[2:] == base_gets[1:]
+    # The unit's rows are EXACTLY the baseline's: none lost, none duplicated.
+    with open(out / 'harvest.run' / 'plan.json', encoding='utf-8') as handle:
+        wild = next(unit for unit in json.load(handle)['prop_units'] if unit.get('wildcard'))
+    with open(base / 'base.run' / 'plan.json', encoding='utf-8') as handle:
+        base_wild = next(unit for unit in json.load(handle)['prop_units']
+                         if unit.get('wildcard'))
+
+    def rows_of(run_dir, unit):
+        return [(row['object_id'], row['property_key'], row['value'], row['source_timestamp'])
+                for row in _csv_rows(str(run_dir / 'units'), unit)]
+
+    assert rows_of(out / 'harvest.run', wild) == rows_of(base / 'base.run', base_wild)
+    assert rows_of(out / 'harvest.run', wild)  # and the estate really has rows
 
 
 def test_secrets_in_property_answer_keys_reach_no_file_after_a_re_sign_in(
