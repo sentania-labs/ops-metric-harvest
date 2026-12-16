@@ -7,8 +7,13 @@ is a separate thing and stays out of this module.
 
 from __future__ import annotations
 
+import json
+import os
 from datetime import datetime, timezone
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
+
+from .engine import request_interval, split_key, stat_interval_seconds
+from .oie_csv import TableWriter
 
 #: The milliseconds one UTC day holds; every unit is exactly this long.
 DAY_MS = 86400000
@@ -16,6 +21,8 @@ DAY_MS = 86400000
 ID_CAP = 1000
 #: Five-minute buckets in a UTC day: the sample estimate's own unit.
 SAMPLES_PER_DAY = 288
+#: The one cadence the batch fetches: five-minute AVG.
+INTERVAL_SECONDS = 300
 
 
 def build_plan(objects: List[Dict[str, Any]], fields: Dict[str, List[str]], now_ms: int,
@@ -58,3 +65,86 @@ def build_plan(objects: List[Dict[str, Any]], fields: Dict[str, List[str]], now_
                 })
     return {"begin": begin, "end": end, "days": days, "sample_budget": sample_budget,
             "kinds": kinds, "units": units}
+
+
+def fetch_metric_unit(client: Any, unit: Dict[str, Any], directory: str) -> Dict[str, Any]:
+    """Fetch one unit and write it: ``<unit>.csv``, then ``<unit>.json`` last.
+
+    Exactly one POST /resources/stats/query. Only rows whose object and key the
+    unit asked for, and whose timestamp falls in ``[begin, end)``, are written.
+    The sidecar JSON is the done marker; on any exception no file for the unit
+    remains. Returns the sidecar.
+    """
+    body = {"resourceId": list(unit["objects"]), "statKey": list(unit["keys"]),
+            "begin": unit["begin"], "end": unit["end"], "rollUpType": "AVG"}
+    interval_type, quantifier = request_interval(INTERVAL_SECONDS)
+    body["intervalType"], body["intervalQuantifier"] = interval_type, quantifier
+    stem = os.path.join(directory, unit["id"])
+    csv_tmp, json_tmp, csv_path, json_path = stem + ".csv.tmp", stem + ".json.tmp", stem + ".csv", stem + ".json"
+    try:
+        answer = client._request("POST", "/resources/stats/query", body=body)
+        wanted_ids, wanted_keys = set(unit["objects"]), set(unit["keys"])
+        # (object, key) -> timestamp -> the values seen at it; and the cadence the answer reports.
+        series: Dict[Tuple[str, str], Dict[int, List[float]]] = {}
+        cadence: Dict[Tuple[str, str], Tuple[str, Any]] = {}
+        for row in answer.get("values", []):
+            identifier = row.get("resourceId")
+            if identifier not in wanted_ids:
+                continue
+            for stat in (row.get("stat-list") or {}).get("stat") or []:
+                key = (stat.get("statKey") or {}).get("key")
+                if key not in wanted_keys:
+                    continue
+                if "rollUpType" not in stat:
+                    raise ValueError("A stats entry carries no rollUpType")
+                times, values = stat.get("timestamps") or [], stat.get("data") or []
+                if len(times) != len(values):
+                    raise ValueError("History response has unequal timestamp and value counts")
+                cadence.setdefault((identifier, key), (stat["rollUpType"], stat_interval_seconds(stat)))
+                points = series.setdefault((identifier, key), {})
+                for stamp, value in zip(times, values):
+                    if value is not None and unit["begin"] <= stamp < unit["end"]:
+                        points.setdefault(stamp, []).append(value)
+        writer = TableWriter("metrics.csv", csv_tmp)
+        pairs: List[Dict[str, Any]] = []
+        for (identifier, key) in sorted(series):
+            points = series[(identifier, key)]
+            if not points:
+                continue
+            rollup, interval = cadence[(identifier, key)]
+            base_key, instance = split_key(key)
+            stamps = sorted(points)
+            histogram: Dict[str, int] = {}
+            for index in range(len(stamps) - 1):
+                gap = str((stamps[index + 1] - stamps[index]) // 1000)
+                histogram[gap] = histogram.get(gap, 0) + 1
+            rows = conflicts = 0
+            for stamp in stamps:
+                values = points[stamp]
+                conflict = int(len(set(values)) > 1)
+                for value in sorted(set(values)):
+                    writer.write(**{"pass": 1, "object_id": identifier, "stat_key": key,
+                                    "base_key": base_key, "instance": instance, "timestamp": stamp,
+                                    "value": value, "unit": "", "rollup": rollup,
+                                    "interval_seconds": interval, "conflict": conflict})
+                    rows += 1
+                    conflicts += conflict
+            pairs.append({"object_id": identifier, "key": key, "rows": rows,
+                          "first_timestamp": stamps[0], "last_timestamp": stamps[-1],
+                          "conflicts": conflicts, "gap_histogram": histogram})
+        digest = writer.close()
+        sidecar = {"rows": writer.rows, "sha256": digest, "pairs": pairs}
+        with open(json_tmp, "w", encoding="utf-8") as handle:
+            json.dump(sidecar, handle, sort_keys=True)
+            handle.write("\n")
+        os.replace(csv_tmp, csv_path)
+        os.replace(json_tmp, json_path)
+        return sidecar
+    except BaseException:
+        # No half-unit: nothing for this unit remains, whatever went wrong.
+        for path in (csv_path, json_path, csv_tmp, json_tmp):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        raise
