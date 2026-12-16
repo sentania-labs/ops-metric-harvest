@@ -302,10 +302,13 @@ def _fetch_wildcard_unit(client: Any, unit: Dict[str, Any], directory: str,
                 name = prop.get("name")
                 if name is None:
                     continue
-                lowered = str(name).lower()
                 value = prop.get("value")
                 if secrets:
+                    # A held credential is redacted from the answered name as
+                    # well as the value: nothing held reaches a written file.
+                    name = redact_secrets(name, secrets)
                     value = redact_secrets(value, secrets)
+                lowered = str(name).lower()
                 for key, (prefix, suffix) in zip(unit["keys"], patterns):
                     if (lowered.startswith(prefix) and lowered.endswith(suffix)
                             and len(lowered) > len(prefix) + len(suffix)):

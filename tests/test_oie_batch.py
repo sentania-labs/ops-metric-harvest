@@ -2282,3 +2282,26 @@ def test_run_with_a_wildcard_key_fetches_disks_and_covers_them(clustered, tmp_pa
     for unit in plan['prop_units']:
         assert validate_csv_file(os.path.join(str(run / 'units'), unit['id'] + '.csv'),
                                  file_name='properties.csv') >= 0
+
+
+def test_a_wildcard_unit_redacts_a_held_secret_from_an_answered_name(tmp_path):
+    """Finding 1: a held credential inside an answered property NAME is
+    redacted before anything is written - the row's property_key carries
+    [REDACTED], the name still matches its wildcard, and the count stands."""
+    from ops_metric_harvest.oie_batch import fetch_property_unit
+    answers = {
+        f"/resources/{VM_A}/properties": {"resourceId": VM_A, "property": [
+            {"name": "virtualDisk:invented-password|datastore", "value": "ds-one"},
+        ]},
+    }
+    client = _wildcard_client(answers)
+    unit = {"id": "propsw-VirtualMachine-001", "kind": "VirtualMachine",
+            "keys": ["virtualDisk:*|datastore"], "objects": [VM_A], "wildcard": True}
+    sidecar = fetch_property_unit(client, unit, str(tmp_path), EPOCH_MS,
+                                  secrets=["invented-password"])
+    rows = _csv_rows(str(tmp_path), unit)
+    assert [(row["property_key"], row["value"]) for row in rows] == [
+        ("virtualDisk:[REDACTED]|datastore", "ds-one")]
+    assert "invented-password" not in open(os.path.join(str(tmp_path), unit["id"] + ".csv"),
+                                           encoding="utf-8").read()
+    assert sidecar["pairs"][0]["rows"] == 1
