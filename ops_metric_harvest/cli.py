@@ -223,6 +223,9 @@ def _build_relogin(client, args, secrets, sign_ins):
         if token and token not in secrets:
             secrets.append(token)
         sign_ins[0] += 1
+        # One line per re-sign-in - and nothing that identifies the user,
+        # the password or either token.
+        print('Session expired; signed in again.')
     return re_sign_in
 
 

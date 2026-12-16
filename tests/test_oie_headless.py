@@ -185,10 +185,12 @@ def test_connect_holds_the_user_and_password_for_a_later_sign_in(estate, monkeyp
     assert seen == [(USER, PASSWORD, 'Harbor LDAP')]
 
 
-def test_the_re_sign_in_signs_in_with_the_held_credentials_and_shares_the_token():
-    """Rule 6: the run's re-sign-in signs back in through the client with the
-    held credentials - no prompt, no file - the new token joins the run's
-    secrets while the old one stays, and the sign-in count grows."""
+def test_the_re_sign_in_signs_in_with_the_held_credentials_and_shares_the_token(
+        capsys, monkeypatch):
+    """Rules 6 and 8: the run's re-sign-in signs back in through the client
+    with the held credentials - no prompt, no file - the new token joins the
+    run's secrets while the old one stays, the sign-in count grows, and the
+    one line it prints names neither the user, the password nor a token."""
     import argparse
 
     class _Client:
@@ -212,6 +214,11 @@ def test_the_re_sign_in_signs_in_with_the_held_credentials_and_shares_the_token(
     # The new token joins the list; the old token and the password stay.
     assert secrets == ['first-invented-token', PASSWORD, 'second-invented-token']
     assert sign_ins == [2]
+    # The one line, and nothing in it identifies anyone or anything held.
+    out = capsys.readouterr().out
+    assert out == 'Session expired; signed in again.\n'
+    for held in (USER, PASSWORD, 'first-invented-token', 'second-invented-token'):
+        assert held not in out
 
 
 def test_interactive_pick_lists_and_accepts_numbers(client):
