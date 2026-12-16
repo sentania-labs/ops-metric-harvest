@@ -215,8 +215,10 @@ def test_stat_interval_seconds_reads_the_nested_interval_unit():
     assert stat_interval_seconds({'intervalUnit': {'intervalType': 'MINUTES', 'quantifier': 5}}) == 300
     assert stat_interval_seconds({'intervalUnit': {'intervalType': 'HOURS', 'quantifier': 1}}) == 3600
     assert stat_interval_seconds({'intervalUnit': {'intervalType': 'DAYS', 'quantifier': 1}}) == 86400
-    # The old flat shape counted its top-level quantifier in seconds.
-    assert stat_interval_seconds({'intervalUnit': 'MINUTES', 'intervalQuantifier': 300}) == 300
+    # The older flat shape: a unit string whose quantifier counts that unit.
+    assert stat_interval_seconds({'intervalUnit': 'MINUTES', 'intervalQuantifier': 5}) == 300
+    assert stat_interval_seconds({'intervalUnit': 'HOURS', 'intervalQuantifier': 2}) == 7200
+    assert stat_interval_seconds({'intervalUnit': 'BOGUS', 'intervalQuantifier': 5}) is None
     assert stat_interval_seconds({'rollUpType': 'NONE'}) is None
 
 
@@ -279,6 +281,26 @@ def test_the_old_statkeys_map_shape_still_decodes(connected):
     group = by_key['virtualDisk:*|commandsAveraged_average']
     assert group['keys'] == [full] and group['instances'] == ['Aggregate of all instances']
     control['shapes'] = set()
+
+
+def test_flat_rollup_metadata_writes_the_unit_times_the_quantifier(connected, tmp_path):
+    session, _, _, control = connected
+    inv = Inventory(session.client)
+    obj = next(o for o in inv.search('web-01') if o['resourceKey']['resourceKindKey'] == 'VirtualMachine')
+    control['override'] = (
+        lambda method, path, body: path == '/resources/stats/query',
+        {'values': [{'resourceId': obj['identifier'], 'stat-list': {'stat': [
+            {'statKey': {'key': 'cpu|usage_average'}, 'timestamps': [EPOCH_MS - 1],
+             'data': [17.5], 'rollUpType': 'AVG',
+             'intervalUnit': 'MINUTES', 'intervalQuantifier': 5}]}}]})
+    metric = next(m for m in inv.fields(obj)[0] if m['key'] == 'cpu|usage_average')
+    plan = ExportPlan(obj, (metric,), (), EPOCH_MS - 3600000, EPOCH_MS, 'AVG', 300,
+                      str(tmp_path), 'flat')
+    result, _detail = export_object(session.client, plan)
+    metrics = read_zip(result)['metrics.csv']
+    # The older flat metadata counts its quantifier in the unit it names:
+    # MINUTES 5 is 300 seconds, never the bare 5.
+    assert metrics and {r['interval_seconds'] for r in metrics} == {'300'}
 
 
 def test_samples_deduplicate_trim_and_keep_conflicts():

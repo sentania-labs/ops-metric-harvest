@@ -18,11 +18,9 @@ BULK_PATH = '/resources/bulk/relationships'
 #: {dataState, inventoryState} status states; 'bulk' - DESCENDANT rows naming the
 #: immediate parent instead of the requested root; 'statkeys' - a dictionary keyed
 #: by stat key instead of the "stat-key" wrapper; 'stats' - a flat intervalUnit
-#: string plus a top-level intervalQuantifier in seconds; 'getprops' - a bare
-#: property list instead of the {"property": ..., "resourceId": ...} envelope.
+#: string plus a top-level intervalQuantifier counting that unit; 'getprops' - a
+#: bare property list instead of the {"property": ..., "resourceId": ...} envelope.
 _LEGACY_DATASTATE = {'DATA_RECEIVING': 'Data receiving', 'NO_DATA_RECEIVING': 'No data received'}
-#: The milliseconds one unit of each interval type holds, for the 'stats' recast.
-_UNIT_MS = {'SECONDS': 1000, 'MINUTES': 60000, 'HOURS': 3600000, 'DAYS': 86400000}
 
 
 def _legacy_shape(data, path, shapes, fixture):
@@ -48,16 +46,16 @@ def _legacy_statkeys(data):
 
 
 def _legacy_stats(data):
-    """The nested intervalUnit becomes a flat unit string plus intervalQuantifier in seconds."""
+    """The nested intervalUnit becomes a flat unit string plus intervalQuantifier
+    counting that unit, the older shape's own convention."""
     for row in data.get('values') or []:
         for stat in (row.get('stat-list') or {}).get('stat') or []:
             unit = stat.get('intervalUnit')
             if not isinstance(unit, dict):
                 continue
-            interval = unit.get('intervalType')
-            stat['intervalUnit'] = interval
+            stat['intervalUnit'] = unit.get('intervalType')
             if stat.get('rollUpType') != 'NONE':
-                stat['intervalQuantifier'] = int(unit.get('quantifier') or 1) * _UNIT_MS.get(interval, 1000) // 1000
+                stat['intervalQuantifier'] = int(unit.get('quantifier') or 1)
     return data
 
 

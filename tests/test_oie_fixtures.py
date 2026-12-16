@@ -1149,7 +1149,8 @@ def test_the_recast_hooks_still_produce_the_old_guessed_stats_shapes():
     stats = _legacy_shape(server.handle("POST", "/resources/stats/query", None, body),
                           "/resources/stats/query", {"stats"}, server)
     stat = stats["values"][0]["stat-list"]["stat"][0]
-    assert stat["intervalUnit"] == "MINUTES" and stat["intervalQuantifier"] == 300
+    # The flat shape counts its quantifier in the unit it names: MINUTES 5.
+    assert stat["intervalUnit"] == "MINUTES" and stat["intervalQuantifier"] == 5
     properties = _legacy_shape(server.handle("GET", "/resources/vm-0001/properties"),
                                "/resources/vm-0001/properties", {"getprops"}, server)
     assert isinstance(properties, list) and {"name", "value"} <= set(properties[0])

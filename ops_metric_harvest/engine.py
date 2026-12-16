@@ -89,16 +89,18 @@ def stat_interval_seconds(stat):
     """Seconds per sample of a rolled stat, from the real ``intervalUnit`` object.
 
     ``{"intervalType": "MINUTES", "quantifier": 5}`` is 300 seconds; HOURS/1 is
-    3600 and DAYS/1 is 86400. The old flat shape - a unit string beside a
-    top-level ``intervalQuantifier`` counted in seconds - still decodes.
+    3600 and DAYS/1 is 86400. The older flat shape counts its top-level
+    ``intervalQuantifier`` in the unit it names, so MINUTES 5 is 300 there too.
     """
     unit = stat.get('intervalUnit')
+    units = {'SECONDS': 1, 'MINUTES': 60, 'HOURS': 3600, 'DAYS': 86400}
     if isinstance(unit, dict):
-        seconds = {'SECONDS': 1, 'MINUTES': 60, 'HOURS': 3600, 'DAYS': 86400}.get(unit.get('intervalType'))
+        seconds = units.get(unit.get('intervalType'))
         quantifier = unit.get('quantifier')
         return seconds * int(quantifier) if seconds and quantifier else None
+    seconds = units.get(unit)
     quantifier = stat.get('intervalQuantifier')
-    return int(quantifier) if quantifier else None
+    return seconds * int(quantifier) if seconds and quantifier else None
 
 
 def decode_latest_property(prop):

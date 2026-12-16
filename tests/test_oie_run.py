@@ -289,6 +289,31 @@ def test_discovery_still_reads_the_old_statkeys_map_shape(tmp_path):
         session.logout()
 
 
+def test_flat_rollup_metadata_writes_the_unit_times_the_quantifier(tmp_path):
+    with serve_fixture() as (url, fixture, calls, control):
+        session = Session(url, retries=1)
+        session.login('invented-operator', 'invented-password', 'Local Users')
+        inv = Inventory(session.client)
+        obj = next(o for o in inv.search('web-04') if o['resourceKey']['resourceKindKey'] == 'VirtualMachine')
+        control['override'] = (
+            lambda method, path, body: path == '/resources/stats/query',
+            {'values': [{'resourceId': obj['identifier'], 'stat-list': {'stat': [
+                {'statKey': {'key': 'cpu|usage_average'}, 'timestamps': [EPOCH_MS - 1],
+                 'data': [17.5], 'rollUpType': 'AVG',
+                 'intervalUnit': 'MINUTES', 'intervalQuantifier': 5}]}}]})
+        p = replace(plan(tmp_path), obj=obj, begin=EPOCH_MS - 3600000, end=EPOCH_MS,
+                    metrics=({'keys': ['cpu|usage_average'], 'unit': '%'},),
+                    rollup='AVG', interval=300)
+        run = ScaleRun.create(session.client, [p], RunSettings(1, 86400, 3, 0))
+        result = run.run(session.client)
+        metrics = rows(result, 'metrics.csv')
+        # The older flat metadata counts its quantifier in the unit it names:
+        # MINUTES 5 is 300 seconds, never the bare 5.
+        assert metrics and {r['interval_seconds'] for r in metrics} == {'300'}
+        run.close()
+        session.logout()
+
+
 def test_interrupt_keeps_every_pair_in_journal_then_resumes(tmp_path):
     client = Reads()
     run = ScaleRun.create(client, [plan(tmp_path, n) for n in (1, 2)], RunSettings(1, 2))
