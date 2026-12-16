@@ -2966,3 +2966,36 @@ def test_a_failing_unit_yields_a_partial_zip_and_exit_one(clustered, tmp_path, c
     # The failing unit's pairs are denied; the healthy units' pairs are not.
     assert any(row['outcome'] == 'denied' for row in coverage)
     assert any(row['outcome'] != 'denied' for row in coverage)
+
+
+def test_nothing_held_as_a_secret_reaches_any_zip_member(tmp_path, capsys, monkeypatch):
+    """Finding 1: a held password and token placed in a cluster name reach no
+    member of the packaged ZIP - not the data, the manifest or the read-me -
+    through the same redaction the plan and provenance get."""
+    import zipfile
+    from ops_metric_harvest import cli
+    from ops_metric_harvest.oie_fixtures import FIXTURE_TOKEN
+    with serve_fixture('clustered') as (url, fixture, calls, control):
+        fixture.throttle_served = True
+        secret = f"{PASSWORD}-{FIXTURE_TOKEN}"
+        # The clustered world is a module-level cache: restore its name so no
+        # later test sees the secret in it.
+        world = fixture.world.by_id["ccr-a"]
+        original = world["name"]
+        world["name"] = f"Quay-{secret}"
+        try:
+            out = tmp_path / 'harvest'
+            monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+            code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
+                             'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
+                             _metrics_file(tmp_path), '--cluster', f'vc-harbor-01/Quay-{secret}',
+                             '--days', '1', '--name', 'harvest'])
+            captured = capsys.readouterr()
+            assert code == 0, captured.out + captured.err
+            with zipfile.ZipFile(out / 'harvest.zip') as archive:
+                for name in archive.namelist():
+                    text = archive.read(name).decode('utf-8', 'replace')
+                    assert PASSWORD not in text, name
+                    assert FIXTURE_TOKEN not in text, name
+        finally:
+            world["name"] = original

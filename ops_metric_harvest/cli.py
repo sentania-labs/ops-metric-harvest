@@ -384,7 +384,7 @@ def _run(args):
         expired = any(cause == 'expired' for cause in summary['errors'].values())
         try:
             result = package_run(out, stem, plan, prepared, selectors, rows,
-                                 expired=expired)
+                                 expired=expired, secrets=secrets)
         except Exception as exc:
             print(str(exc).splitlines()[0] or exc.__class__.__name__, file=sys.stderr)
             return 1

@@ -861,23 +861,31 @@ def _retire_loose_scope_files(out: str, result: Any) -> None:
 
 def package_run(out: str, stem: str, plan: Dict[str, Any], prepared: Dict[str, Any],
                 selectors: List[str], coverage_rows: List[Dict[str, Any]],
-                expired: bool = False) -> Any:
+                expired: bool = False, secrets: Optional[List[str]] = None) -> Any:
     """Package a finished run into the deliverable ZIP; no network request.
 
     The whole run - the unit files, the scope files, the objects and the
     coverage - goes into ONE ``OUT/STEM.zip`` (or ``OUT/STEM-PARTIAL.zip``)
     through the existing ``ExportWriter``, the same package the desktop app
     makes. The function takes no client: packaging is pure disk work.
+
+    Nothing held as a secret may reach the ZIP: the prepared scope record,
+    the selectors, the coverage rows and the run info pass through the same
+    ``redact_secrets`` the plan and the provenance get.
     """
     from .oie_export import ExportWriter
 
+    held = [s for s in (secrets or []) if s]
+    prepared = redact_secrets(prepared, held)
+    selectors = list(redact_secrets(list(selectors), held))
+    coverage_rows = redact_secrets(coverage_rows, held)
     files = ["metrics.csv", "relationships.csv", "roots.csv", "objects.csv"]
     if plan.get("prop_units"):
         files.append("properties.csv")
-    run_info = {"server": plan.get("server", ""),
-                "tool_version": plan.get("tool_version", ""),
+    run_info = {"server": redact_secrets(plan.get("server", ""), held),
+                "tool_version": redact_secrets(plan.get("tool_version", ""), held),
                 "days": plan.get("days"),
-                "clusters": list(selectors),
+                "clusters": selectors,
                 "metric_units": len(plan.get("units") or []),
                 "property_units": len(plan.get("prop_units") or [])}
     with ExportWriter(out, stem, files=files, expanded=True, manifest=True,
