@@ -624,6 +624,65 @@ def run_property_units(client: Any, plan: Dict[str, Any], directory: str,
     return {"done": done, "failed": failed, "not_attempted": not_attempted, "errors": errors}
 
 
+def unit_sidecar(unit: Dict[str, Any], units_dir: str) -> Optional[Dict[str, Any]]:
+    """The unit's sidecar when its data file verifies, else None: not done.
+
+    The packager's own check (``_check_fragment``), applied to one unit: the
+    sidecar must exist and read as a JSON object, the CSV must exist, and the
+    CSV's sha256 must equal the sidecar's. A unit answered with nothing is
+    done - its sidecar simply carries zero rows.
+    """
+    sidecar_path = os.path.join(units_dir, unit["id"] + ".json")
+    csv_path = os.path.join(units_dir, unit["id"] + ".csv")
+    try:
+        with open(sidecar_path, encoding="utf-8") as handle:
+            sidecar = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(sidecar, dict) or not os.path.isfile(csv_path):
+        return None
+    digest = hashlib.sha256()
+    with open(csv_path, "rb") as handle:
+        while chunk := handle.read(65536):
+            digest.update(chunk)
+    if digest.hexdigest() != sidecar.get("sha256"):
+        return None
+    return sidecar
+
+
+def unit_is_done(unit: Dict[str, Any], units_dir: str) -> bool:
+    """Whether the unit counts as done: its sidecar exists and matches its
+    data file. A missing, unreadable or mismatched sidecar is not done."""
+    return unit_sidecar(unit, units_dir) is not None
+
+
+def clear_temp_files(directory: str) -> None:
+    """Remove ``*.tmp`` leftovers inside one directory - an interrupted unit
+    or key discovery leaves them, and a resume clears them before fetching.
+    Nothing outside the directory is touched; a missing directory is fine."""
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return
+    for name in names:
+        if name.endswith(".tmp"):
+            try:
+                os.unlink(os.path.join(directory, name))
+            except OSError:
+                pass
+
+
+def clear_unit_files(unit: Dict[str, Any], units_dir: str) -> None:
+    """Remove one unit's own files - data, sidecar and temps - so a refetch
+    starts from nothing. A file that is not there is fine."""
+    stem = os.path.join(units_dir, unit["id"])
+    for suffix in (".csv", ".json", ".csv.tmp", ".json.tmp"):
+        try:
+            os.unlink(stem + suffix)
+        except OSError:
+            pass
+
+
 def redact_secrets(value: Any, secrets: List[str]) -> Any:
     """Every occurrence of any secret inside any string value AND any
     dictionary key becomes [REDACTED]; lists and dicts are walked, everything
@@ -943,7 +1002,8 @@ def _record_scope(writer: Any, prepared: Dict[str, Any]) -> None:
 
 def _record_zip_in_provenance(out: str, stem: str, result: Any,
                               sign_ins: Optional[int] = None,
-                              secrets: Optional[List[str]] = None) -> None:
+                              secrets: Optional[List[str]] = None,
+                              resumed: Optional[int] = None) -> None:
     """The run's provenance record gains the ZIP's file name and status, and
     the number of sign-ins the run needed (the first one included).
     Nothing else in OUT is touched: the crosswalk, the run folder and its
@@ -968,6 +1028,8 @@ def _record_zip_in_provenance(out: str, stem: str, result: Any,
     provenance["zip_status"] = result.status
     if sign_ins is not None:
         provenance["sign_ins"] = sign_ins
+    if resumed is not None:
+        provenance["resumed"] = resumed
     held = [s for s in (secrets or []) if s]
     if held:
         provenance = redact_secrets(provenance, held)
@@ -990,7 +1052,8 @@ def package_run(out: str, stem: str, plan: Dict[str, Any], prepared: Dict[str, A
                 expired: bool = False, secrets: Optional[List[str]] = None,
                 run_started_at: Optional[int] = None,
                 run_finished_at: Optional[int] = None,
-                sign_ins: Optional[int] = None) -> Any:
+                sign_ins: Optional[int] = None,
+                resumed: Optional[int] = None) -> Any:
     """Package a finished run into the deliverable ZIP; no network request.
 
     The whole run - the unit files, the scope files, the objects and the
@@ -1026,6 +1089,9 @@ def package_run(out: str, stem: str, plan: Dict[str, Any], prepared: Dict[str, A
     # How many sign-ins the run needed; the first sign-in counts as one.
     if sign_ins is not None:
         run_info["sign_ins"] = sign_ins
+    # A resumed run records how many units it fetched; a fresh run has none.
+    if resumed is not None:
+        run_info["resumed"] = resumed
     with ExportWriter(out, stem, files=files, expanded=True, manifest=True,
                       run_info=run_info) as writer:
         run_dir = os.path.join(out, stem + ".run")
@@ -1043,5 +1109,6 @@ def package_run(out: str, stem: str, plan: Dict[str, Any], prepared: Dict[str, A
         status = "PARTIAL" if gap or (prepared.get("scope_status") or "COMPLETE") != "COMPLETE" \
             else "COMPLETE"
         result = writer.finish(status, "the session expired" if expired else "")
-        _record_zip_in_provenance(out, stem, result, sign_ins, secrets=held)
+        _record_zip_in_provenance(out, stem, result, sign_ins, secrets=held,
+                                  resumed=resumed)
         return result

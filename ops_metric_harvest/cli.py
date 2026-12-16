@@ -1,9 +1,11 @@
 """Launch the window, validate an offline recipe, or run headless cluster exports."""
 import argparse
 from getpass import getpass
+import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 
 from ops_metric_harvest.oie_contract import validate_recipe
@@ -215,6 +217,39 @@ def _redact(value, secrets):
     return redact_secrets(value, secrets)
 
 
+def _file_digest(path):
+    """The sha256 of one file's bytes, read in 64 KiB chunks."""
+    digest = hashlib.sha256()
+    with open(path, 'rb') as handle:
+        while chunk := handle.read(65536):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _resume_problems(args, plan):
+    """The frozen inputs a resume must match, checked before sign-in: one
+    line per mismatched argument, naming it. A field the plan does not record
+    cannot be checked - an older plan - and is skipped."""
+    problems = []
+    server = plan.get('server')
+    if server is not None and server != args.server:
+        problems.append('--server does not match the frozen plan; start a fresh run.')
+    if 'days' in plan and plan['days'] != args.days:
+        problems.append('--days does not match the frozen plan; start a fresh run.')
+    for flag, path, key in (('--metrics', args.metrics, 'metrics_sha256'),
+                            ('--properties', args.properties, 'properties_sha256')):
+        if key not in plan:
+            continue
+        digest = _file_digest(path) if path else None
+        if digest != plan[key]:
+            problems.append(f'{flag} does not match the frozen plan; start a fresh run.')
+    version = plan.get('tool_version')
+    if version and str(version).split('.')[0] != __version__.split('.')[0]:
+        problems.append('the tool changed version family since the plan was frozen; '
+                        'start a fresh run.')
+    return problems
+
+
 def _build_relogin(client, args, secrets, sign_ins):
     """The run's re-sign-in callback, from the client and the credentials the
     first sign-in already held: no prompt and no file.
@@ -239,12 +274,13 @@ def _build_relogin(client, args, secrets, sign_ins):
 def _run(args):
     """Walk the scope, plan the batch, and fetch every unit: the headless run."""
     import time
-    from typing import List
     from ops_metric_harvest.client import OpsClientError, SessionExpiredError
     from ops_metric_harvest.oie_batch import (build_coverage, build_plan,
-                                              check_wildcard_key, discover_stat_keys,
+                                              check_wildcard_key, clear_temp_files,
+                                              clear_unit_files, discover_stat_keys,
                                               load_metric_fields, package_run,
-                                              run_metric_units, run_property_units)
+                                              run_metric_units, run_property_units,
+                                              unit_is_done, unit_sidecar)
     from ops_metric_harvest.oie_csv import TableWriter
     from ops_metric_harvest.oie_headless import (ClusterSelectorError, choose_clusters,
                                                  cluster_inventory, resolve_from,
@@ -333,6 +369,35 @@ def _run(args):
             # overwritten. `--resume` is how such a folder is finished.
             print(f'{out}/{stem}.run already exists; the run would overwrite it.', file=sys.stderr)
             return 1
+    plan = None
+    if resume:
+        # Rule 3: the arguments that shape the plan must match what it froze,
+        # checked before sign-in like every other usage error - the plan is
+        # local, and a refusal must reach no server.
+        try:
+            with open(os.path.join(run_path, 'plan.json'), encoding='utf-8') as handle:
+                plan = json.load(handle)
+        except (OSError, ValueError):
+            print(f'nothing to resume: {out}/{stem}.run holds an unreadable plan.json.',
+                  file=sys.stderr)
+            return 2
+        problems = _resume_problems(args, plan)
+        if problems:
+            for problem in problems:
+                print(problem, file=sys.stderr)
+            return 2
+        # Rule 6: STEM.incomplete left by packaging that died is removed here,
+        # so the resume's own packaging starts from clean ground.
+        leftover = os.path.join(out, stem + INCOMPLETE_SUFFIX)
+        if os.path.lexists(leftover):
+            try:
+                if os.path.isdir(leftover) and not os.path.islink(leftover):
+                    shutil.rmtree(leftover)
+                else:
+                    os.unlink(leftover)
+            except OSError as exc:
+                print(str(exc).splitlines()[0], file=sys.stderr)
+                return 1
     try:
         os.makedirs(out, exist_ok=True)
     except OSError as exc:
@@ -344,8 +409,10 @@ def _run(args):
     if client is None:
         # Finding 9: as `scope` does, a sign-in failure still records FAILED.
         # No run folder exists yet: a failed attempt blocks no retry. The
-        # record counts the sign-ins the run made: none.
-        _write_failed_provenance(args, selectors, 'sign-in failed', sign_ins=0)
+        # record counts the sign-ins the run made: none. A resume keeps the
+        # original run's record: a failed sign-in overwrites nothing.
+        if not resume:
+            _write_failed_provenance(args, selectors, 'sign-in failed', sign_ins=0)
         return 1
     # The run's one sign-in per expiry: held credentials, no prompt, and the
     # count that every provenance record - FAILED or packaged - carries.
@@ -356,103 +423,185 @@ def _run(args):
         secrets = [s for s in (getattr(client, 'token', None),
                                getattr(args, '_sign_in_password', None)) if s]
         re_sign_in = _build_relogin(client, args, secrets, sign_ins)
-        inventory, payloads = cluster_inventory(client)
-        if selectors:
-            clusters = resolve_from(inventory, selectors)
-        else:
-            if not sys.stdin.isatty():
-                print('No --cluster given and no terminal to pick from.', file=sys.stderr)
-                return 1
-            clusters = choose_clusters(inventory)
-            if not clusters:
-                print('No clusters selected.', file=sys.stderr)
-                return 1
-        # Reserving the run folder comes after sign-in and cluster selection
-        # (so a failure before them leaves no folder to block a retry) and
-        # before ANY scope file in DIR is written or deleted: a second
-        # concurrent run still dies here at the door.
-        try:
-            os.makedirs(run_dir)
-        except FileExistsError:
-            print(f'{out}/{stem}.run already exists; the run would overwrite it.', file=sys.stderr)
-            return 1
-        except OSError as exc:
-            print(str(exc).splitlines()[0], file=sys.stderr)
-            return 1
-        _clear_stale_scope_files(out, names=(f'{stem}.vm-crosswalk.csv',
-                                             f'{stem}.provenance.json'))
-        prepared = walk_scope(client, clusters, payloads, out,
-                              tables_directory=os.path.join(run_dir, 'scope'),
-                              crosswalk_name=f'{stem}.vm-crosswalk.csv')
-        write_provenance(out, _redact(scope_provenance(client, clusters, selectors, prepared),
-                                      secrets),
-                         file_name=f'{stem}.provenance.json')
-        if prepared['scope_status'] != 'COMPLETE':
-            for label in prepared['failed_clusters']:
-                print(f'Scope incomplete for {label}', file=sys.stderr)
-        # Step 3.3: the plan is written once, next to the units it names.
-        os.makedirs(os.path.join(run_dir, 'units'))
-        plan = build_plan(prepared['object_details'], fields, int(time.time() * 1000),
-                          days=args.days, property_fields=property_fields)
-        plan['server'], plan['tool_version'] = client.server, __version__
-        with open(os.path.join(run_dir, 'plan.json'), 'w', encoding='utf-8') as handle:
-            json.dump(_redact(plan, secrets), handle, sort_keys=True)
-            handle.write('\n')
 
         def on_progress(number, total):
             if number % 10 == 0:
                 print(f'Fetched {number} of {total} units.')
 
-        # Batch part 3, step 2: the plan is frozen, so discovery runs once per
-        # object that appears in a metric unit, before any unit is fetched.
-        planned_objects: List[str] = []
-        for unit in plan['units']:
-            for object_id in unit['objects']:
-                if object_id not in planned_objects:
-                    planned_objects.append(object_id)
-        discovered = 0
-        # Rule 3's guard here too: a discovery replay that returns nothing
-        # completes no object, so the next expiry earns no sign-in - the
-        # expiry travels on to the run's failure handling as it always did.
-        earned = True
-        for object_id in planned_objects:
-            try:
-                keys = discover_stat_keys(client, object_id, run_dir, secrets=secrets)
-            except SessionExpiredError as expiry:
-                # The same treatment a unit gets: one sign-in and one replay
-                # of THIS object's discovery request. A refusal by the server
-                # must not replace the expiry - the run reports the ORIGINAL
-                # expired request, exactly as a run without relogin did. A
-                # replay that expires again travels on to the run's failure
-                # handling the same way.
-                if not earned:
-                    raise
+        def discover_all(the_plan):
+            """Key discovery for every object the plan names, once each.
+
+            Batch part 3, step 2: the plan is frozen, so discovery runs once
+            per object that appears in a metric unit, before any unit is
+            fetched. A valid statkeys cache answers with no request, so a
+            resume whose caches survived asks the server nothing. Rule 3's
+            guard here too: a discovery replay that returns nothing completes
+            no object, so the next expiry earns no sign-in - the expiry
+            travels on to the run's failure handling as it always did.
+            """
+            planned = []
+            for unit in the_plan['units']:
+                for object_id in unit['objects']:
+                    if object_id not in planned:
+                        planned.append(object_id)
+            discovered = 0
+            earned = True
+            for object_id in planned:
                 try:
-                    re_sign_in()
-                except Exception:
-                    raise expiry from None
-                earned = False
-                keys = discover_stat_keys(client, object_id, run_dir, secrets=secrets)
-            if keys is not None:
-                discovered += 1
-                earned = True
-        summary = run_metric_units(client, plan, os.path.join(run_dir, 'units'),
-                                   progress=on_progress, relogin=re_sign_in)
-        # Batch part 4: the property units are fetched after every metric
-        # unit, into the same units folder; their errors join the tally's.
-        # Finding 5: when the metric phase stopped on a session expiry the
-        # session is gone - no property unit is requested at all.
-        if any(cause == "expired" for cause in summary["errors"].values()):
-            prop_units = plan.get("prop_units") or []
-            prop_summary = {"done": 0, "failed": 0, "not_attempted": len(prop_units),
-                            "errors": {unit["id"]: "expired" for unit in prop_units}}
+                    keys = discover_stat_keys(client, object_id, run_dir, secrets=secrets)
+                except SessionExpiredError as expiry:
+                    # The same treatment a unit gets: one sign-in and one
+                    # replay of THIS object's discovery request. A refusal by
+                    # the server must not replace the expiry - the run reports
+                    # the ORIGINAL expired request, exactly as a run without
+                    # relogin did. A replay that expires again travels on to
+                    # the run's failure handling the same way.
+                    if not earned:
+                        raise
+                    try:
+                        re_sign_in()
+                    except Exception:
+                        raise expiry from None
+                    earned = False
+                    keys = discover_stat_keys(client, object_id, run_dir, secrets=secrets)
+                if keys is not None:
+                    discovered += 1
+                    earned = True
+            return planned, discovered
+
+        units_dir = os.path.join(run_dir, 'units')
+        resumed = None
+        if resume:
+            # Rule 3, the one argument that needs the sign-in's context: the
+            # frozen plan holds the selection redacted, so the current
+            # selection is compared in the same redacted form.
+            if 'selectors' in plan and _redact(list(selectors), secrets) != plan['selectors']:
+                print('--cluster does not match the frozen plan; start a fresh run.',
+                      file=sys.stderr)
+                return 2
+            # Rule 2: the frozen plan and the saved scope record are the
+            # resumed run's whole world - no inventory, no walk, no re-plan.
+            try:
+                with open(os.path.join(run_path, 'scope.json'), encoding='utf-8') as handle:
+                    prepared = json.load(handle)
+            except (OSError, ValueError):
+                print(f'nothing to resume: {out}/{stem}.run has no saved scope record.',
+                      file=sys.stderr)
+                return 2
+            run_started_at = int(plan['run_started_at'])
+            # Rules 4 and 5: temp files from the interrupted attempt go
+            # first, then every unit to fetch again starts from nothing.
+            clear_temp_files(units_dir)
+            clear_temp_files(os.path.join(run_dir, 'statkeys'))
+            all_units = list(plan['units']) + list(plan.get('prop_units') or [])
+            done_units = [unit for unit in all_units if unit_is_done(unit, units_dir)]
+            pending_units = [unit for unit in all_units if not unit_is_done(unit, units_dir)]
+            # Rule 10: one line names what is done and what is still to fetch.
+            print(f'resuming: {len(done_units)} units already done, '
+                  f'{len(pending_units)} to fetch.')
+            for unit in pending_units:
+                clear_unit_files(unit, units_dir)
+            planned_objects, discovered = discover_all(plan)
+            summary = run_metric_units(
+                client,
+                {**plan, 'units': [unit for unit in plan['units']
+                                   if not unit_is_done(unit, units_dir)]},
+                units_dir, progress=on_progress, relogin=re_sign_in)
+            # Batch part 4 and Finding 5, as the fresh run: properties after
+            # metrics, and nothing at all when the metric phase stopped on an
+            # expiry. Only the units without a sidecar are fetched.
+            pending_props = [unit for unit in plan.get('prop_units') or []
+                             if not unit_is_done(unit, units_dir)]
+            if any(cause == "expired" for cause in summary["errors"].values()):
+                prop_summary = {"done": 0, "failed": 0, "not_attempted": len(pending_props),
+                                "errors": {unit["id"]: "expired" for unit in pending_props}}
+            else:
+                prop_summary = run_property_units(client, {**plan, 'prop_units': pending_props},
+                                                  units_dir, secrets=secrets,
+                                                  relogin=re_sign_in)
+            # The units already done join the tally; their rows ride in the
+            # sidecars the coverage reads, so only metric units add samples.
+            done_ids = {unit['id'] for unit in done_units}
+            summary['done'] += len(done_units) + prop_summary['done']
+            summary['samples'] += sum(
+                int((unit_sidecar(unit, units_dir) or {}).get('rows') or 0)
+                for unit in plan['units'] if unit['id'] in done_ids)
+            summary['failed'] += prop_summary['failed']
+            summary['not_attempted'] += prop_summary['not_attempted']
+            summary['errors'].update(prop_summary['errors'])
+            resumed = len(pending_units)
         else:
-            prop_summary = run_property_units(client, plan, os.path.join(run_dir, 'units'),
-                                              secrets=secrets, relogin=re_sign_in)
-        summary['done'] += prop_summary['done']
-        summary['failed'] += prop_summary['failed']
-        summary['not_attempted'] += prop_summary['not_attempted']
-        summary['errors'].update(prop_summary['errors'])
+            inventory, payloads = cluster_inventory(client)
+            if selectors:
+                clusters = resolve_from(inventory, selectors)
+            else:
+                if not sys.stdin.isatty():
+                    print('No --cluster given and no terminal to pick from.', file=sys.stderr)
+                    return 1
+                clusters = choose_clusters(inventory)
+                if not clusters:
+                    print('No clusters selected.', file=sys.stderr)
+                    return 1
+            # Reserving the run folder comes after sign-in and cluster selection
+            # (so a failure before them leaves no folder to block a retry) and
+            # before ANY scope file in DIR is written or deleted: a second
+            # concurrent run still dies here at the door.
+            try:
+                os.makedirs(run_dir)
+            except FileExistsError:
+                print(f'{out}/{stem}.run already exists; the run would overwrite it.',
+                      file=sys.stderr)
+                return 1
+            except OSError as exc:
+                print(str(exc).splitlines()[0], file=sys.stderr)
+                return 1
+            _clear_stale_scope_files(out, names=(f'{stem}.vm-crosswalk.csv',
+                                                 f'{stem}.provenance.json'))
+            prepared = walk_scope(client, clusters, payloads, out,
+                                  tables_directory=os.path.join(run_dir, 'scope'),
+                                  crosswalk_name=f'{stem}.vm-crosswalk.csv')
+            write_provenance(out, _redact(scope_provenance(client, clusters, selectors, prepared),
+                                          secrets),
+                             file_name=f'{stem}.provenance.json')
+            # The scope record the run saves for itself: `--resume` packages
+            # from this frozen scope, never from a re-walk.
+            with open(os.path.join(run_dir, 'scope.json'), 'w', encoding='utf-8') as handle:
+                json.dump(_redact(prepared, secrets), handle, sort_keys=True)
+            if prepared['scope_status'] != 'COMPLETE':
+                for label in prepared['failed_clusters']:
+                    print(f'Scope incomplete for {label}', file=sys.stderr)
+            # Step 3.3: the plan is written once, next to the units it names.
+            os.makedirs(units_dir)
+            plan = build_plan(prepared['object_details'], fields, int(time.time() * 1000),
+                              days=args.days, property_fields=property_fields)
+            plan['server'], plan['tool_version'] = client.server, __version__
+            # What a resume must be checked against: the original start time,
+            # the selection and the two input files' digests.
+            plan['run_started_at'] = run_started_at
+            plan['selectors'] = list(selectors)
+            plan['metrics_sha256'] = _file_digest(args.metrics)
+            plan['properties_sha256'] = _file_digest(args.properties) if args.properties else None
+            with open(os.path.join(run_dir, 'plan.json'), 'w', encoding='utf-8') as handle:
+                json.dump(_redact(plan, secrets), handle, sort_keys=True)
+                handle.write('\n')
+            planned_objects, discovered = discover_all(plan)
+            summary = run_metric_units(client, plan, units_dir,
+                                       progress=on_progress, relogin=re_sign_in)
+            # Batch part 4: the property units are fetched after every metric
+            # unit, into the same units folder; their errors join the tally's.
+            # Finding 5: when the metric phase stopped on a session expiry the
+            # session is gone - no property unit is requested at all.
+            if any(cause == "expired" for cause in summary["errors"].values()):
+                prop_units = plan.get("prop_units") or []
+                prop_summary = {"done": 0, "failed": 0, "not_attempted": len(prop_units),
+                                "errors": {unit["id"]: "expired" for unit in prop_units}}
+            else:
+                prop_summary = run_property_units(client, plan, units_dir,
+                                                  secrets=secrets, relogin=re_sign_in)
+            summary['done'] += prop_summary['done']
+            summary['failed'] += prop_summary['failed']
+            summary['not_attempted'] += prop_summary['not_attempted']
+            summary['errors'].update(prop_summary['errors'])
         # The last unit has finished here: the manifest records the moment.
         run_finished_at = int(time.time() * 1000)
         print(f"units: {summary['done']} done, {summary['failed']} failed, "
@@ -460,7 +609,7 @@ def _run(args):
               f"; discovery: {discovered} ok, {len(planned_objects) - discovered} failed")
         # Batch part 3, step 4: one coverage row per planned (object, key) pair,
         # written through the contract's writer, then its tally.
-        rows = build_coverage(plan, os.path.join(run_dir, 'units'), run_dir, summary['errors'])
+        rows = build_coverage(plan, units_dir, run_dir, summary['errors'])
         writer = TableWriter("coverage.csv", os.path.join(run_dir, 'coverage.csv'))
         for row in rows:
             writer.write(**row)
@@ -481,7 +630,7 @@ def _run(args):
                                  expired=expired, secrets=secrets,
                                  run_started_at=run_started_at,
                                  run_finished_at=run_finished_at,
-                                 sign_ins=sign_ins[0])
+                                 sign_ins=sign_ins[0], resumed=resumed)
         except Exception as exc:
             # Finding 8: a raise with an empty message still prints one line -
             # the exception's class name - never a traceback.
@@ -496,13 +645,16 @@ def _run(args):
     except ClusterSelectorError as exc:
         print(str(exc), file=sys.stderr)
         # Finding 9: the record says FAILED, exactly as `scope` does, and
-        # counts the sign-ins the run made.
-        _write_failed_provenance(args, selectors, str(exc), sign_ins=sign_ins[0])
+        # counts the sign-ins the run made. A resume keeps the original
+        # run's record: a failed resume overwrites nothing.
+        if not resume:
+            _write_failed_provenance(args, selectors, str(exc), sign_ins=sign_ins[0])
         return 1
     except OpsClientError as exc:
         note = failure_line(exc)
         print(note, file=sys.stderr)
-        _write_failed_provenance(args, selectors, note, sign_ins=sign_ins[0])
+        if not resume:
+            _write_failed_provenance(args, selectors, note, sign_ins=sign_ins[0])
         return 1
     finally:
         client.release_token()

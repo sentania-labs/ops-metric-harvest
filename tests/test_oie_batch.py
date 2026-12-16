@@ -4322,3 +4322,142 @@ def test_resume_without_a_plan_json_is_a_usage_error_before_sign_in(clustered, t
     assert len(lines) == 1 and 'resume' in lines[0]
     # Not one request was made: no sign-in, no scope walk.
     assert calls[mark:] == []
+
+
+def test_a_unit_counts_as_done_only_with_a_sidecar_that_matches_its_data(tmp_path):
+    """Rule 4: a unit counts as done when its sidecar exists, reads as an
+    object, and its data file matches the sidecar's digest - the packager's
+    own check. A missing, unreadable or mismatched sidecar is fetched again;
+    a sidecar with zero rows is a unit answered-with-nothing: done."""
+    from ops_metric_harvest.oie_batch import unit_is_done
+    units_dir = tmp_path / 'units'
+    units_dir.mkdir()
+    unit = {"id": "u-001"}
+    data = units_dir / 'u-001.csv'
+    data.write_text('pass,object_id\n1,x\n', encoding='utf-8')
+    digest = hashlib.sha256(data.read_bytes()).hexdigest()
+    sidecar = units_dir / 'u-001.json'
+    sidecar.write_text(json.dumps({"rows": 1, "sha256": digest}), encoding='utf-8')
+    assert unit_is_done(unit, str(units_dir)) is True
+    # A sidecar whose digest does not match the data file: fetched again.
+    data.write_text('pass,object_id\n1,y\n', encoding='utf-8')
+    assert unit_is_done(unit, str(units_dir)) is False
+    # An unreadable sidecar: fetched again.
+    data.write_text('pass,object_id\n1,x\n', encoding='utf-8')
+    sidecar.write_text('{not json', encoding='utf-8')
+    assert unit_is_done(unit, str(units_dir)) is False
+    # A missing sidecar, or a missing data file: fetched again.
+    sidecar.unlink()
+    assert unit_is_done(unit, str(units_dir)) is False
+    sidecar.write_text(json.dumps({"rows": 1, "sha256": digest}), encoding='utf-8')
+    data.unlink()
+    assert unit_is_done(unit, str(units_dir)) is False
+    # A unit answered with NOTHING is done: its sidecar simply has zero rows.
+    empty = units_dir / 'u-002.csv'
+    empty.write_text('', encoding='utf-8')
+    (units_dir / 'u-002.json').write_text(
+        json.dumps({"rows": 0, "sha256": hashlib.sha256(b'').hexdigest()}), encoding='utf-8')
+    assert unit_is_done({"id": "u-002"}, str(units_dir)) is True
+
+
+def test_leftover_temp_files_and_stale_unit_files_are_cleared(tmp_path):
+    """Rules 4 and 5: a unit to fetch again has its old files removed first,
+    and temporary files left by an interrupted unit are removed before any
+    fetching - both inside the units folder, and nothing else."""
+    from ops_metric_harvest.oie_batch import clear_temp_files, clear_unit_files
+    units_dir = tmp_path / 'units'
+    units_dir.mkdir()
+    (units_dir / 'u-003.csv.tmp').write_text('half', encoding='utf-8')
+    (units_dir / 'u-003.json.tmp').write_text('{', encoding='utf-8')
+    keeper = units_dir / 'u-004.csv'
+    keeper.write_text('keep', encoding='utf-8')
+    clear_temp_files(str(units_dir))
+    assert not list(units_dir.glob('*.tmp'))
+    assert keeper.read_text(encoding='utf-8') == 'keep'
+    # The unit's own files - data, sidecar and temps - all go.
+    (units_dir / 'u-004.csv').write_text('old', encoding='utf-8')
+    (units_dir / 'u-004.json').write_text('{}', encoding='utf-8')
+    (units_dir / 'u-004.csv.tmp').write_text('half', encoding='utf-8')
+    clear_unit_files({"id": "u-004"}, str(units_dir))
+    assert sorted(os.listdir(units_dir)) == []
+
+
+def test_a_cancelled_run_resumes_and_finishes(clustered, tmp_path, capsys, monkeypatch):
+    """Rules 2, 9, 10: a run cancelled mid-metrics leaves its frozen plan,
+    its scope and the units it finished. `--resume` fetches ONLY the units
+    without a sidecar - no scope walk, no re-plan, zero GET requests - and
+    packages the run COMPLETE, recording the resume count and the ORIGINAL
+    start time."""
+    import time
+    import zipfile
+    from ops_metric_harvest import cli
+    from ops_metric_harvest.client import OpsClient
+    from ops_metric_harvest.oie_csv import format_timestamp
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    out = tmp_path / 'harvest'
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    # A fixed clock, so the resumed run sees exactly the data an
+    # uninterrupted run would.
+    monkeypatch.setattr(time, 'time', lambda: EPOCH_MS / 1000)
+    run_cmd = ['run', '--server', url, '--user', USER, '--password-env',
+               'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
+               _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+               '--days', '2', '--name', 'harvest']
+    # Cancelled on the SECOND stats query: a KeyboardInterrupt is the
+    # Ctrl-C, and it travels out of the run exactly as it would in a
+    # terminal - the first unit is done, the rest are not.
+    real_request = OpsClient._request
+    queries = []
+
+    def interrupted(self, method, path, params=None, body=None, **kwargs):
+        if path == '/resources/stats/query':
+            queries.append(body)
+            if len(queries) > 1:
+                raise KeyboardInterrupt('the operator pressed Ctrl-C')
+        return real_request(self, method, path, params, body=body, **kwargs)
+
+    monkeypatch.setattr(OpsClient, '_request', interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        cli.main(run_cmd)
+    monkeypatch.setattr(OpsClient, '_request', real_request)
+    run_dir = out / 'harvest.run'
+    plan_bytes = (run_dir / 'plan.json').read_bytes()
+    with open(run_dir / 'plan.json', encoding='utf-8') as handle:
+        plan = json.load(handle)
+    total = len(plan['units']) + len(plan.get('prop_units') or [])
+    assert total == 4  # two kinds over two days, one chunk each
+    assert len(list(run_dir.glob('units/*.json'))) == 1  # only the first unit
+
+    capsys.readouterr()
+    mark = len(calls)
+    code = cli.main([*run_cmd, '--resume'])
+    captured = capsys.readouterr()
+    assert code == 0, captured.out + captured.err
+    lines = [line for line in captured.out.splitlines() if line.strip()]
+    # Rule 10: one line naming what is done and what is still to fetch.
+    assert 'resuming: 1 units already done, 3 to fetch.' in lines
+    assert lines[-1] == f'packaged: {out / "harvest.zip"} (COMPLETE)'
+    run_calls = calls[mark:]
+    # Rule 2: nothing walked and nothing re-planned - the resume makes no
+    # GET request at all (every statkeys cache survived) and only the three
+    # missing units are POSTed.
+    assert not any(method == 'GET' for method, _path in run_calls)
+    stats = [path for _method, path in run_calls if path == '/resources/stats/query']
+    assert len(stats) == 3
+    # The frozen plan is byte-for-byte untouched.
+    assert (run_dir / 'plan.json').read_bytes() == plan_bytes
+    # Rule 9: the manifest and the provenance record how many units this
+    # resume fetched and the ORIGINAL start time.
+    with zipfile.ZipFile(out / 'harvest.zip') as archive:
+        manifest = json.loads(archive.read('manifest.json'))
+    assert manifest['status'] == 'COMPLETE'
+    assert manifest['resumed'] == 3
+    assert manifest['run_started_at'] == format_timestamp(plan['run_started_at'])
+    with open(out / 'harvest.provenance.json', encoding='utf-8') as handle:
+        assert json.load(handle)['resumed'] == 3
+    # Every unit holds its pair; the finished run is a whole run.
+    with open(run_dir / 'plan.json', encoding='utf-8') as handle:
+        assert sorted(os.listdir(run_dir / 'units')) == sorted(
+            name for unit in json.load(handle)['units']
+            for name in (unit['id'] + '.csv', unit['id'] + '.json'))
