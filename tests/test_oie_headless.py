@@ -165,8 +165,8 @@ def test_expansion_reaches_hosts_datastores_and_the_vsan_object(client):
     cluster = cluster_named(client, 'vc-harbor-01', 'Quay-A')
     scope = expand_cluster(client, cluster)
     kinds = Counter(obj['resourceKind'] for obj in scope.objects.values())
-    assert kinds['HostSystem'] == 2
-    assert kinds['VirtualMachine'] == 3
+    assert kinds['HostSystem'] == 3
+    assert kinds['VirtualMachine'] == 4
     assert kinds['Datastore'] >= 1
     # The vSAN cluster object hangs under the cluster under a second adapter kind.
     vsan = [obj for obj in scope.objects.values()
@@ -204,7 +204,7 @@ def test_crosswalk_rows_cover_power_state_templates_and_datastores(client, tmp_p
     prepared = walk_scope(client, resolved, payloads, str(out))
     rows = read_csv(str(out / 'vm-crosswalk.csv'))
     by_vm = {row['vm_name']: row for row in rows}
-    assert len(rows) == 6
+    assert len(rows) == 7
     # A powered-off VM is in the crosswalk with its state.
     assert by_vm['web-32']['power_state'] == 'POWERED_OFF'
     assert by_vm['web-31']['power_state'] == 'POWERED_ON'
@@ -222,7 +222,7 @@ def test_crosswalk_rows_cover_power_state_templates_and_datastores(client, tmp_p
     for name in ('relationships.csv', 'roots.csv', 'vm-crosswalk.csv'):
         validate_csv_file(str(out / name))
     assert prepared['scope_status'] == 'COMPLETE'
-    assert prepared['crosswalk_rows'] == 6
+    assert prepared['crosswalk_rows'] == 7
 
 
 def test_crosswalk_rows_accept_a_prebuilt_scope(client):
@@ -234,8 +234,9 @@ def test_crosswalk_rows_accept_a_prebuilt_scope(client):
                for obj_id in scope.objects if scope.objects[obj_id]['resourceKind'] == 'VirtualMachine'}
     rows = crosswalk_rows(client, scope, cluster, vm_rows, {})
     # Datastores are end points of the walk: the shared datastore enters through
-    # Quay-B's own host, and no VM of the sibling cluster follows it.
-    assert {row['vm_name'] for row in rows} == {'web-34'}
+    # Quay-B's own hosts, and no VM of the sibling cluster follows it. Quay-B
+    # does reach web-36, the VM on the host both clusters hold.
+    assert {row['vm_name'] for row in rows} == {'web-34', 'web-36'}
     assert rows[0]['is_template'] == 0 and rows[0]['cluster_name'] == 'Quay-B'
 
 
@@ -245,11 +246,15 @@ def test_datastores_are_end_points_of_the_walk(client):
     scope = expand_cluster(client, cluster)
     names = {obj['name'] for obj in scope.objects.values()}
     assert 'web-34' in names and 'ds-harbor-31' in names
+    # web-36 belongs to Quay-B through its own shared host; web-31 to web-33
+    # belong to Quay-A and may enter only through the shared datastore, which
+    # never happens.
+    assert 'web-36' in names
     assert not {'web-31', 'web-32', 'web-33'} & names
     # The walk never asked a datastore for children: only the cluster, its hosts
     # and its VMs were queried.
     kinds = Counter(obj['resourceKind'] for obj in scope.objects.values())
-    assert kinds == Counter({'HostSystem': 1, 'VirtualMachine': 1, 'Datastore': 2,
+    assert kinds == Counter({'HostSystem': 2, 'VirtualMachine': 2, 'Datastore': 2,
                              'ClusterComputeResource': 1})
 
 
@@ -425,17 +430,37 @@ def test_cli_scope_writes_the_four_files_and_exits_zero(estate, tmp_path, capsys
         assert PASSWORD not in path.read_text(encoding='utf-8', errors='ignore')
 
 
-def test_cli_scope_walks_two_overlapping_clusters_once(estate, tmp_path, capsys, monkeypatch):
-    """Two clusters sharing objects: the files hold every VM once, never twice."""
+def test_two_selected_clusters_sharing_a_host_produce_no_duplicate_rows(estate, tmp_path,
+                                                                        capsys, monkeypatch):
+    """Rule 2: the shared host is walked from both clusters, yet every one of the
+    three files holds each row once. The fixture's esx-harbor-15 sits under both
+    Quay-A and Quay-B, so the walks really do overlap."""
     url, _, _, _ = estate
     monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
-    out = tmp_path / 'two'
+    out = tmp_path / 'dedup'
     code = cli.main(['scope', '--server', url, '--user', USER,
                      '--password-env', 'OMH_TEST_PASSWORD', '--out', str(out),
                      '--cluster', 'vc-harbor-01/Quay-A', '--cluster', 'vc-harbor-01/Quay-B'])
     captured = capsys.readouterr()
     assert code == 0, captured.out + captured.err
-    rows = read_csv(str(out / 'vm-crosswalk.csv'))
-    assert len({row['vm_resource_id'] for row in rows}) == len(rows)
     rel = read_csv(str(out / 'relationships.csv'))
     assert len({(row['parent_id'], row['child_id']) for row in rel}) == len(rel)
+    roots = read_csv(str(out / 'roots.csv'))
+    assert len({(row['root_id'], row['object_id']) for row in roots}) == len(roots)
+    rows = read_csv(str(out / 'vm-crosswalk.csv'))
+    assert len({row['vm_resource_id'] for row in rows}) == len(rows)
+    # The VM on the shared host is in the crosswalk once, under the first
+    # cluster in canonical order, with the shared datastore.
+    shared = [row for row in rows if row['vm_name'] == 'web-36']
+    assert len(shared) == 1
+    web36 = shared[0]
+    assert web36['cluster_name'] == 'Quay-A' and web36['vcenter_name'] == 'vc-harbor-01'
+    assert json.loads(web36['datastores']) == ['ds-harbor-31']
+    # The host is really shared: it roots under both clusters, one row each.
+    host_ids = {row['parent_id'] for row in rel if row['child_id'] == web36['vm_resource_id']}
+    assert len(host_ids) == 1
+    host_roots = sorted(row['root_id'] for row in roots if row['object_id'] in host_ids)
+    cluster_ids = sorted(entry['resource_id']
+                         for entry in json.loads((out / 'provenance.json')
+                                                 .read_text(encoding='utf-8'))['clusters'])
+    assert host_roots == cluster_ids

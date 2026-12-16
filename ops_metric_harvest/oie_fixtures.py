@@ -865,11 +865,12 @@ class _ClusteredWorld:
     """The ``clustered`` estate, hand-built for the headless commands.
 
     Two vCenters that each hold a cluster named ``Quay-A``, hosts, VMs including one
-    powered off, one shared datastore, a vSAN cluster object under a second adapter
-    kind, and templates Operations relates to no host: they answer only the
-    ``summary|parentHost`` and ``summary|config|isTemplate`` properties. Every VMWARE
-    object carries the ``VMEntityVCID`` and ``VMEntityObjectID`` resource identifiers.
-    The same interface as ``_World``; no storage source.
+    powered off, one host and one datastore shared by two clusters, a vSAN cluster
+    object under a second adapter kind, and templates Operations relates to no host:
+    they answer only the ``summary|parentHost`` and ``summary|config|isTemplate``
+    properties. Every VMWARE object carries the ``VMEntityVCID`` and
+    ``VMEntityObjectID`` resource identifiers. The same interface as ``_World``; no
+    storage source.
     """
 
     size = "clustered"
@@ -977,9 +978,15 @@ class _ClusteredWorld:
             self._add("HostSystem", "esx-harbor-14", "host-3004", "VMWARE", (ccr_d["identifier"],),
                       instance="ai-0003", mo_id="host-304", vc_id=vc2),
         ]
+        # A host shared by two clusters: Quay-A and Quay-B both walk into it and
+        # its VM, so a selection holding both must never write its rows twice.
+        hosts.append(self._add("HostSystem", "esx-harbor-15", "host-3005", "VMWARE",
+                               (ccr_a["identifier"], ccr_b["identifier"]),
+                               mo_id="host-305", vc_id=vc1))
         ds1 = self._add("Datastore", "ds-harbor-31", "ds-3001", "VMWARE",
                         parents=(ccr_a["identifier"], ccr_b["identifier"],
-                                 hosts[0]["identifier"], hosts[1]["identifier"]),
+                                 hosts[0]["identifier"], hosts[1]["identifier"],
+                                 hosts[4]["identifier"]),
                         mo_id="datastore-401", vc_id=vc1)
         ds2 = self._add("Datastore", "ds-harbor-32", "ds-3002", "VMWARE",
                         parents=(ccr_b["identifier"], hosts[2]["identifier"]),
@@ -994,6 +1001,8 @@ class _ClusteredWorld:
             ("vm-3003", "web-33", hosts[1], ds1, {"summary|runtime|powerState": "POWERED_ON"}),
             ("vm-3004", "web-34", hosts[2], ds2, {"summary|runtime|powerState": "POWERED_ON"}),
             ("vm-3005", "web-35", hosts[3], ds3, {"summary|runtime|powerState": "POWERED_ON"}),
+            # On the host both clusters share, on the datastore both share.
+            ("vm-3006", "web-36", hosts[4], ds1, {"summary|runtime|powerState": "POWERED_ON"}),
         ]
         for identifier, name, host, datastore, facts in vms:
             vc = vc1 if host["adapterInstanceId"] == "ai-0001" else vc2
