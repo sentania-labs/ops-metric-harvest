@@ -2802,6 +2802,61 @@ def test_a_failed_coverage_row_makes_the_package_partial(tmp_path):
     assert result2.status == "PARTIAL"
 
 
+def test_the_fragment_digest_is_computed_in_chunks(tmp_path, monkeypatch):
+    """Finding 7: the sidecar digest is computed in bounded reads, never by
+    pulling the whole fragment into memory."""
+    import builtins
+    import hashlib
+    from ops_metric_harvest.oie_batch import _check_fragment
+    fragment = tmp_path / "unit.csv"
+    body = "header\n" + ("x" * 200000)
+    fragment.write_text(body, encoding="utf-8")
+    digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+    real_open = builtins.open
+    reads = []
+
+    class Tracked:
+        def __init__(self, handle):
+            self._handle = handle
+
+        def read(self, size=-1):
+            reads.append(size)
+            return self._handle.read(size)
+
+        def __enter__(self):
+            self._handle.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self._handle.__exit__(*args)
+
+    def watching_open(path, mode="r", *args, **kwargs):
+        handle = real_open(path, mode, *args, **kwargs)
+        return Tracked(handle) if mode == "rb" else handle
+
+    monkeypatch.setattr(builtins, "open", watching_open)
+    _check_fragment(str(fragment), "unit-001", {"sha256": digest})
+    assert reads  # the fragment was read
+    assert all(size > 0 and size <= 65536 for size in reads), reads
+
+
+def test_a_refused_fragment_names_the_unit(tmp_path):
+    """Finding 7: when the writer refuses a fragment - a header that is not
+    the contract's - the error names the unit, not just the table."""
+    from ops_metric_harvest.oie_batch import package_run
+    unit_id = "metrics-2025-11-29-VirtualMachine-001"
+    body = "wrong,header\nrow,row\n"
+    sidecar = {"rows": 1, "sha256": hashlib.sha256(body.encode("utf-8")).hexdigest()}
+    out, _run_dir = _run_layout(tmp_path, unit_files=[(unit_id, body, sidecar)])
+    plan = {"units": [{"id": unit_id}], "prop_units": [], "days": 1}
+    prepared = {"scope_status": "COMPLETE", "scope_details": [], "failed_clusters": [],
+                "object_details": [], "omitted_kinds": []}
+    with pytest.raises(ValueError) as excinfo:
+        package_run(str(out), "harvest", plan, prepared, [], [])
+    assert unit_id in str(excinfo.value)
+
+
 def test_a_failed_provenance_update_leaves_the_old_record_whole(tmp_path, monkeypatch):
     """Finding 4: the provenance update goes to a temp file and is renamed
     over the old record, so a write that fails part-way leaves the old

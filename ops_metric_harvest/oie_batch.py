@@ -772,10 +772,16 @@ def build_coverage(plan: Dict[str, Any], units_dir: str, statkeys_dir: str,
 
 
 def _check_fragment(path: str, unit_id: str, sidecar: Dict[str, Any]) -> None:
-    """One unit CSV must match its sidecar's digest; name the unit in the error."""
+    """One unit CSV must match its sidecar's digest; name the unit in the error.
+
+    The digest is computed in 64 KiB chunks: a unit fragment can be large
+    and packaging must not pull the whole file into memory.
+    """
+    digest = hashlib.sha256()
     with open(path, "rb") as handle:
-        digest = hashlib.sha256(handle.read()).hexdigest()
-    if digest != sidecar.get("sha256"):
+        while chunk := handle.read(65536):
+            digest.update(chunk)
+    if digest.hexdigest() != sidecar.get("sha256"):
         raise ValueError(f"unit {unit_id} does not match its sidecar (sha256 mismatch)")
 
 
@@ -783,7 +789,8 @@ def _import_units(writer: Any, run_dir: str, table: str, units: List[Dict[str, A
     """Append each unit fragment through append_table, in plan order.
 
     A unit with no sidecar on disk contributes nothing. A fragment whose
-    digest does not match its sidecar fails the packaging.
+    digest does not match its sidecar fails the packaging, and a fragment
+    the writer refuses names the unit it came from.
     """
     units_dir = os.path.join(run_dir, "units")
     for unit in units or []:
@@ -794,8 +801,11 @@ def _import_units(writer: Any, run_dir: str, table: str, units: List[Dict[str, A
         with open(sidecar_path, encoding="utf-8") as handle:
             sidecar = json.load(handle)
         _check_fragment(fragment, unit["id"], sidecar)
-        writer.append_table(table, fragment, sidecar.get("rows", 0),
-                            sidecar.get("sha256", ""))
+        try:
+            writer.append_table(table, fragment, sidecar.get("rows", 0),
+                                sidecar.get("sha256", ""))
+        except ValueError as exc:
+            raise ValueError(f"unit {unit['id']} was refused for {table}: {exc}") from exc
 
 
 def _import_scope_rows(writer: Any, run_dir: str) -> None:
