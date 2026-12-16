@@ -280,8 +280,13 @@ def format_row(file_name: str, row: Mapping[str, Any]) -> List[str]:
         kind_name, required = specs[column]
         value = row.get(column)
         if value is None:
-            if column == "conflict" or (column == "conflicts" and file_name == "coverage.csv"):
+            if column == "conflict":
                 cells.append("0")
+                continue
+            if column == "conflicts" and file_name == "coverage.csv":
+                # A property row leaves every metric-only column empty; the
+                # fill applies to metric rows only.
+                cells.append("" if row.get("field_type") == "property" else "0")
                 continue
             if required:
                 raise ValueError(f"{file_name} {column}: required value missing")
@@ -316,6 +321,7 @@ def _check_row(file_name: str, cells: Mapping[str, str]) -> None:
                 "requested_interval_seconds",
                 "actual_interval_seconds",
                 "largest_gap_seconds",
+                "conflicts",
             ):
                 if cells[column]:
                     raise ValueError(f"coverage.csv {column}: expected empty on a property row")

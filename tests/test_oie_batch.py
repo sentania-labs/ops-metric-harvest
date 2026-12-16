@@ -1848,3 +1848,38 @@ def test_validate_reads_an_oversized_property_field(tmp_path):
                     "value": 'x' * 200_000, "source_type": "", "observed_at": EPOCH_MS})
     writer.close()
     assert validate_csv_file(path, file_name='properties.csv') == 1
+
+
+def test_property_coverage_rows_leave_conflicts_empty(tmp_path):
+    """Finding 3: the writer fills a missing metric-only column with 0, so
+    property coverage rows carried conflicts "0". Read back through
+    csv.DictReader: conflicts is empty like every other metric-only column,
+    and a property row with conflicts filled is refused."""
+    from ops_metric_harvest.oie_batch import build_coverage
+    from ops_metric_harvest.oie_csv import TableWriter, format_row
+    units_dir, statkeys_dir = tmp_path / 'units', tmp_path / 'run'
+    units_dir.mkdir()
+    plan = build_plan(_objects(VM_A), {"VirtualMachine": ["cpu|usage_average"]}, EPOCH_MS,
+                      days=1, property_fields={"VirtualMachine": ["summary|hostname"]})
+    metric_unit, prop_unit = plan["units"][0], plan["prop_units"][0]
+    _write_statkeys(str(statkeys_dir), VM_A, ["cpu|usage_average"])
+    _write_sidecar(str(units_dir), metric_unit,
+                   [_pair(VM_A, "cpu|usage_average", [metric_unit["begin"] + 1])])
+    _write_prop_sidecar(str(units_dir), prop_unit,
+                        [{"object_id": VM_A, "key": "summary|hostname", "empty": False}])
+    rows = build_coverage(plan, str(units_dir), str(statkeys_dir), {})
+    path = os.path.join(str(tmp_path), 'coverage.csv')
+    writer = TableWriter('coverage.csv', path)
+    for row in rows:
+        writer.write(**row)
+    writer.close()
+    with open(path, newline='', encoding='utf-8') as handle:
+        written = list(csv.DictReader(handle))
+    metric = next(row for row in written if row["field_type"] == "metric")
+    prop = next(row for row in written if row["field_type"] == "property")
+    assert metric["conflicts"] == "0"  # metric rows keep the writer's fill
+    for column in ("conflicts", "samples", "first_timestamp", "last_timestamp"):
+        assert prop[column] == "", column
+    with pytest.raises(ValueError):
+        format_row('coverage.csv', dict(prop, field_type="property", field_key="summary|hostname",
+                                        object_id=VM_A, conflicts=7))

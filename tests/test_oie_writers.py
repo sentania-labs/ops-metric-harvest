@@ -267,7 +267,7 @@ def test_a_property_coverage_row_leaves_metric_columns_empty():
                        samples=None, first_timestamp=None, last_timestamp=None, requested_rollup=None,
                        requested_interval_seconds=None, actual_interval_seconds=None, largest_gap_seconds=None)
     cells = dict(zip(c.OIE_CSV_COLUMNS["coverage.csv"], format_row("coverage.csv", row)))
-    assert cells["samples"] == "" and cells["conflicts"] == "0"
+    assert cells["samples"] == "" and cells["conflicts"] == ""
 
 
 def test_none_unit_and_instance_are_empty_not_text():
