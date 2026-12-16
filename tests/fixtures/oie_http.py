@@ -167,6 +167,10 @@ def serve_fixture(size='small', delay=0, ssl_context=None, version="9.1.2"):
             calls.append((self.command, path))
             if control['bodies'] is not None and path == '/resources/stats/query':
                 control['bodies'].append(dict(body))
+            if control.get('prop_bodies') is not None and path == '/resources/properties/latest/query':
+                # Property keys are asked, never credentials; a test opts in to
+                # see which property POSTs a run made.
+                control['prop_bodies'].append(dict(body))
             delay = control['delay']
             time.sleep(delay(self.command, path, body) if callable(delay) else delay)
             stall = control['stall']

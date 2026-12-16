@@ -339,8 +339,15 @@ def _run(args):
                                    progress=on_progress)
         # Batch part 4: the property units are fetched after every metric
         # unit, into the same units folder; their errors join the tally's.
-        prop_summary = run_property_units(client, plan, os.path.join(run_dir, 'units'),
-                                          int(time.time() * 1000), secrets=secrets)
+        # Finding 5: when the metric phase stopped on a session expiry the
+        # session is gone - no property unit is requested at all.
+        if any(cause == "expired" for cause in summary["errors"].values()):
+            prop_units = plan.get("prop_units") or []
+            prop_summary = {"done": 0, "failed": 0, "not_attempted": len(prop_units),
+                            "errors": {unit["id"]: "expired" for unit in prop_units}}
+        else:
+            prop_summary = run_property_units(client, plan, os.path.join(run_dir, 'units'),
+                                              int(time.time() * 1000), secrets=secrets)
         summary['done'] += prop_summary['done']
         summary['failed'] += prop_summary['failed']
         summary['not_attempted'] += prop_summary['not_attempted']

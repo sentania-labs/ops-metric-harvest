@@ -1883,3 +1883,39 @@ def test_property_coverage_rows_leave_conflicts_empty(tmp_path):
     with pytest.raises(ValueError):
         format_row('coverage.csv', dict(prop, field_type="property", field_key="summary|hostname",
                                         object_id=VM_A, conflicts=7))
+
+
+def test_an_expired_metric_session_requests_no_property_unit(clustered, tmp_path, capsys,
+                                                             monkeypatch):
+    """Finding 5: when the metric phase stops on a session expiry, NO property
+    unit is requested; every property pair is failed with the detail
+    'session expired' and the run exits 1."""
+    from ops_metric_harvest import cli
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    control['failure'] = (lambda method, path, body: path == '/resources/stats/query',
+                          401, 'Unauthorized')
+    control['prop_bodies'] = []
+    out = tmp_path / 'harvest'
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    props = os.path.join(str(tmp_path), 'properties.csv')
+    with open(props, 'w', encoding='utf-8') as handle:
+        handle.write('ResourceKind,propertyKeys\nVirtualMachine,summary|hostname\n')
+    code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
+                     'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
+                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     '--days', '1', '--name', 'harvest', '--properties', props])
+    control['failure'] = None
+    captured = capsys.readouterr()
+    assert code == 1, captured.out + captured.err
+    # No property unit was requested: only the scope walk's own calls, none
+    # asking the file's key.
+    asked = [body for body in control['prop_bodies']
+             if 'summary|hostname' in (body.get('propertyKeys') or [])]
+    assert asked == []
+    with open(out / 'harvest.run' / 'coverage.csv', newline='', encoding='utf-8') as handle:
+        coverage = list(csv.DictReader(handle))
+    prop_rows = [row for row in coverage if row['field_type'] == 'property']
+    assert prop_rows
+    assert all(row['outcome'] == 'failed' and row['detail'] == 'session expired'
+               for row in prop_rows)
