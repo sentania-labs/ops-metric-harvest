@@ -82,25 +82,27 @@ def _legacy_rows(data, full):
         if isinstance(resource, dict) and 'resourceStatusStates' in resource:
             _legacy_rows(resource, full)
         if 'resourceStatusStates' in data and 'resourceKey' in data and 'resourceIdentifiers' not in data:
-            _legacy_row(data, full)
+            key = data['resourceKey']
+            key['resourceIdentifiers'] = _flatten_identifiers(key.get('resourceIdentifiers') or [])
+            if full:
+                _legacy_row(data)
     return data
 
 
-def _legacy_row(row, full):
+def _legacy_row(row):
     states = row.get('resourceStatusStates') or [{}]
     key = row.get('resourceKey') or {}
     row['resourceKey'] = {'name': key.get('name'), 'adapterKindKey': key.get('adapterKindKey'),
                           'resourceKindKey': key.get('resourceKindKey'),
-                          'resourceIdentifiers': _flatten_identifiers(key.get('resourceIdentifiers') or [])}
+                          'resourceIdentifiers': key.get('resourceIdentifiers') or []}
     row['resourceStatusStates'] = [
         {'dataState': _LEGACY_DATASTATE.get(state.get('resourceStatus'), 'Data receiving'),
          'inventoryState': 'UNKNOWN'} for state in states[:1]]
-    if full:
-        row['adapterInstanceId'] = states[0].get('adapterInstanceId')
-        row['name'] = key.get('name')
-        for extra in ('badges', 'dtEnabled', 'relatedResources', 'resourceHealth',
-                      'resourceHealthValue'):
-            row.pop(extra, None)
+    row['adapterInstanceId'] = states[0].get('adapterInstanceId')
+    row['name'] = key.get('name')
+    for extra in ('badges', 'dtEnabled', 'relatedResources', 'resourceHealth',
+                  'resourceHealthValue'):
+        row.pop(extra, None)
 
 
 @contextmanager

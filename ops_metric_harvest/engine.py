@@ -47,7 +47,11 @@ def _reporter(obj):
     for state in states:
         if state.get('adapterInstanceId'):
             return state['adapterInstanceId']
-    return obj.get('adapterInstanceId')
+    return obj.get('adapterInstanceId') or ''
+
+
+#: Public name for the modules outside the engine.
+reporter = _reporter
 
 
 def properties(client, obj, keys):
@@ -300,9 +304,10 @@ def export_object(client, plan: ExportPlan, stop: Callable = lambda: False, prog
             rk = obj['resourceKey']
             writer.object(object_id=obj['identifier'], name=object_name(obj), kind_key=rk['resourceKindKey'],
                           kind_name=plan.kind_name, adapter_kind_key=rk['adapterKindKey'],
-                          source_id=obj.get('adapterInstanceId', ''), source_name=plan.source_name,
+                          source_id=_reporter(obj), source_name=plan.source_name,
                           selected_as='picked', identifiers=rk.get('resourceIdentifiers', []),
-                          data_status=', '.join(s.get('dataState', '') for s in obj.get('resourceStatusStates', [])))
+                          data_status=', '.join(s.get('resourceStatus') or s.get('dataState', '')
+                                                for s in obj.get('resourceStatusStates', [])))
         for index, (field_type, key, field) in enumerate(pairs):
             row = {'pass': 1, 'object_id': obj['identifier'], 'field_type': field_type, 'field_key': key}
             if field_type == 'metric':

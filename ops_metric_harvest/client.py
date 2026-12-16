@@ -398,6 +398,12 @@ class OpsClient:
         return {item["id"]: (item.get("resourceKey") or {}).get("name") or item["id"]
                 for item in data.get("adapterInstancesInfoDto", []) if item.get("id")}
 
+    def list_adapter_instance_kinds(self):
+        """Adapter instance id to its adapter kind key, from GET /adapters."""
+        data = self._request("GET", "/adapters", params={"_no_links": "true"})
+        return {item["id"]: (item.get("resourceKey") or {}).get("adapterKindKey") or ""
+                for item in data.get("adapterInstancesInfoDto", []) if item.get("id")}
+
     def list_resource_kinds(self, adapter_kind):
         adapter_kind = self._require_adapter(adapter_kind)
         path = f"/adapterkinds/{urllib.parse.quote(adapter_kind, safe='')}/resourcekinds"

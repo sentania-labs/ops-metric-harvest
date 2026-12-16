@@ -79,6 +79,27 @@ def _identifier(row: dict, name: str) -> str:
     return ""
 
 
+def vmware_instances(client: OpsClient) -> set:
+    """The adapter instance IDs whose adapter kind is VMWARE."""
+    return {instance for instance, kind in client.list_adapter_instance_kinds().items()
+            if kind == VMWARE}
+
+
+def vcenter_reporter(row: dict, vmware: set) -> str:
+    """The adapter instance that reports on a row, per the vCenter rule.
+
+    A row carries no top-level adapter instance: ``resourceStatusStates`` holds
+    one entry per reporting adapter, and the vCenter is the entry whose
+    ``adapterInstanceId`` belongs to a VMWARE adapter. The other entries - a
+    SAN adapter reporting on a vSAN datastore, say - are ignored.
+    """
+    for state in row.get("resourceStatusStates") or []:
+        instance = state.get("adapterInstanceId")
+        if instance and instance in vmware:
+            return instance
+    return ""
+
+
 def search_rows(client: OpsClient, params: dict, page_size: int = 1000) -> List[dict]:
     """Every page of ``GET /resources`` for one filter, keeping full payloads."""
     rows, page = [], 0
@@ -96,12 +117,13 @@ def search_rows(client: OpsClient, params: dict, page_size: int = 1000) -> List[
 def cluster_inventory(client: OpsClient) -> Tuple[List[ClusterRow], Dict[str, dict]]:
     """The clusters, and each one's full resource payload by resource ID."""
     adapters = client.list_adapter_instances()
+    vmware = vmware_instances(client)
     payloads = {row["identifier"]: row
                 for row in search_rows(client, {"adapterKind": VMWARE, "resourceKind": CLUSTER_KIND})}
     clusters = [
         ClusterRow(resource_id=row["identifier"],
                    cluster_name=(row.get("resourceKey") or {}).get("name") or row["identifier"],
-                   vcenter_name=adapters.get(row.get("adapterInstanceId"), row.get("adapterInstanceId") or ""),
+                   vcenter_name=adapters.get(vcenter_reporter(row, vmware), ""),
                    vcenter_id=_identifier(row, "VMEntityVCID"),
                    mo_id=_identifier(row, "VMEntityObjectID"))
         for row in payloads.values()
@@ -270,7 +292,7 @@ def expand_cluster(client: OpsClient, cluster: ClusterRow, raw_root: Optional[di
 
 def find_templates(client: OpsClient, scope: ScopeResult, cluster: ClusterRow,
                    vm_rows: Dict[str, dict], adapters: Dict[str, str],
-                   exclude=()) -> Dict[str, dict]:
+                   exclude=(), vmware=()) -> Dict[str, dict]:
     """The templates Operations relates to no host, by the parent-host property.
 
     Only templates of the cluster's vCenter count - matched on the vCenter's
@@ -291,8 +313,9 @@ def find_templates(client: OpsClient, scope: ScopeResult, cluster: ClusterRow,
                   and (cluster.vcenter_id
                        == _identifier(row, "VMEntityVCID")
                        or (not cluster.vcenter_id
-                            and adapters.get(row.get("adapterInstanceId"), "")
-                            == cluster.vcenter_name))]
+                           and vcenter_reporter(row, vmware)
+                           and adapters.get(vcenter_reporter(row, vmware), "")
+                           == cluster.vcenter_name))]
     found: Dict[str, dict] = {}
     if not candidates:
         return found
@@ -475,6 +498,7 @@ def walk_scope(client: OpsClient, clusters: List[ClusterRow],
     selection order. Datastores end the walk; nothing here fetches metrics.
     """
     adapters = client.list_adapter_instances()
+    vmware = vmware_instances(client)
     vm_rows = {row["identifier"]: row for row in
                search_rows(client, {"adapterKind": VMWARE, "resourceKind": VM_KIND})}
     scopes: Dict[str, ScopeResult] = {}
@@ -515,7 +539,7 @@ def walk_scope(client: OpsClient, clusters: List[ClusterRow],
         scope = scopes[cluster.resource_id]
         try:
             templates = find_templates(client, scope, cluster, vm_rows, adapters,
-                                       exclude=observed_vms)
+                                       exclude=observed_vms, vmware=vmware)
         except OpsClientError as exc:
             # A failed template query marks the cluster incomplete, like any
             # failed relationship query; the walk still writes what it saw.
@@ -611,5 +635,6 @@ __all__ = ["CLUSTER_CSV_COLUMNS", "CLUSTER_MAX_DEPTH", "PARENT_HOST_KEY", "POWER
            "choose_clusters", "cluster_inventory", "clusters_csv_rows", "crosswalk_rows",
            "expand_cluster", "find_templates", "list_clusters", "match_selector",
            "merge_templates", "properties_latest", "resolve_clusters", "resolve_from",
-           "search_rows", "scope_provenance", "walk_scope", "walk_template_datastores",
-           "write_clusters_csv", "write_crosswalk", "write_provenance"]
+           "search_rows", "scope_provenance", "vcenter_reporter", "vmware_instances",
+           "walk_scope", "walk_template_datastores", "write_clusters_csv", "write_crosswalk",
+           "write_provenance"]

@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
 
 from ..session import Session
 from ..client import OpsAuthError, OpsClientError, SessionExpiredError
-from ..engine import Inventory, Cancelled, check_cancel, ExportPlan, object_name, metric_samples
+from ..engine import Inventory, Cancelled, check_cancel, ExportPlan, object_name, metric_samples, reporter
 from ..oie_run import estimate as estimate_run, recovery_note, RunExportError, RunSettings, export_object
 from ..oie_csv import format_timestamp
 from .theme import apply_theme
@@ -496,7 +496,7 @@ class MainWindow(QMainWindow):
             names = Counter(object_name(o) for o in rows)
             fill_table(self.objects_table, [[object_name(o) + (' · Duplicate name' if names[object_name(o)] > 1 else ''),
                 self.kinds.get(o['resourceKey']['resourceKindKey'], o['resourceKey']['resourceKindKey']),
-                (paths or {}).get(o['identifier']) or (self.sources.get(o.get('adapterInstanceId'), o.get('adapterInstanceId', 'Unknown'))
+                (paths or {}).get(o['identifier']) or (self.sources.get(reporter(o), reporter(o) or 'Unknown')
                     if names[object_name(o)] == 1 or paths is not None else 'Path query failed'),
                 o['identifier']] for o in rows])
             # A new result at the same row must still be selectable by a click.
@@ -519,8 +519,9 @@ class MainWindow(QMainWindow):
         self.selected = obj
         rk = obj['resourceKey']
         self.selected_text.setText(f'1 object\n\n{object_name(obj)}\n{self.kinds.get(rk["resourceKindKey"], rk["resourceKindKey"])}\n'
-            f'{self.sources.get(obj.get("adapterInstanceId"), obj.get("adapterInstanceId", "Unknown"))}\n\nResource ID\n{obj["identifier"]}\n\n'
-            'Collection status\n' + ', '.join(s.get('dataState', 'Unknown') for s in obj.get('resourceStatusStates', [])))
+            f'{self.sources.get(reporter(obj), reporter(obj) or "Unknown")}\n\nResource ID\n{obj["identifier"]}\n\n'
+            'Collection status\n' + ', '.join(s.get('resourceStatus') or s.get('dataState') or 'Unknown'
+                                              for s in obj.get('resourceStatusStates', [])))
         self.fields_title.setText(object_name(obj) + ' · ' + self.kinds.get(rk['resourceKindKey'], rk['resourceKindKey']))
         self.load_details()
         self.refresh_controls()
@@ -958,7 +959,7 @@ class MainWindow(QMainWindow):
             self.from_edit.dateTime().toMSecsSinceEpoch(), self.to_edit.dateTime().toMSecsSinceEpoch(),
             self.rollup_combo.currentText(), self.interval_combo.currentData() if self.rollup_combo.currentText() != 'NONE' else None,
             self.output_edit.text().strip(), self.stem_edit.text().strip(),
-            self.sources.get(obj.get('adapterInstanceId'), ''), self.kinds.get(rk, rk),
+            self.sources.get(reporter(obj), ''), self.kinds.get(rk, rk),
             self.manifest_check.isChecked(), self.include_objects.isChecked())
 
     def export(self):
