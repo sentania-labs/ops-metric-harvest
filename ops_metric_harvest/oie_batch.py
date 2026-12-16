@@ -310,13 +310,16 @@ def discover_stat_keys(client: Any, object_id: str, directory: str,
 
 def _unit_status(unit: Dict[str, Any], sidecars: Dict[str, Any],
                  unit_errors: Dict[str, str]) -> Tuple[str, Optional[Dict[str, Any]]]:
-    """One unit's standing: the sidecar if it exists, else its entry in
-    ``unit_errors`` ("denied" or "failed"), else "not_attempted"."""
+    """One unit's standing: an entry in ``unit_errors`` ("denied", "failed" or
+    "expired") wins over any sidecar on disk, for the unit is then exactly what
+    the record says it is; else the sidecar if it exists, else "not_attempted"."""
+    error = unit_errors.get(unit["id"])
+    if error is not None:
+        return error, None
     sidecar = sidecars.get(unit["id"])
     if sidecar is not None:
         return "ok", sidecar
-    error = unit_errors.get(unit["id"], "not_attempted")
-    return error, None
+    return "not_attempted", None
 
 
 def build_coverage(plan: Dict[str, Any], units_dir: str, statkeys_dir: str,

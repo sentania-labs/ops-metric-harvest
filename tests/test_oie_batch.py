@@ -1363,3 +1363,20 @@ def test_coverage_agrees_with_discovery_about_a_malformed_cache(tmp_path):
     row = build_coverage(plan, str(units_dir), str(tmp_path / 'run'), {})[0]
     assert row["outcome"] == "unsupported"
     _assert_contract_rows([row])
+
+
+def test_coverage_a_recorded_error_wins_over_a_stale_sidecar(tmp_path):
+    """Fix 6: an entry in unit_errors wins over a sidecar on disk for the same
+    unit: a unit fetched with a sample, then recorded denied, is denied."""
+    from ops_metric_harvest.oie_batch import build_coverage
+    units_dir, statkeys_dir = tmp_path / 'units', tmp_path / 'run'
+    units_dir.mkdir()
+    plan = _plan_for([VM_A], ["cpu|usage_average"])
+    _write_statkeys(str(statkeys_dir), VM_A, ["cpu|usage_average"])
+    unit = plan["units"][0]
+    _write_sidecar(str(units_dir), unit,
+                   [_pair(VM_A, "cpu|usage_average", [unit["begin"] + 299999])])
+    for recorded, expected in (("denied", "denied"), ("failed", "failed")):
+        rows = build_coverage(plan, str(units_dir), str(statkeys_dir), {unit["id"]: recorded})
+        assert rows[0]["outcome"] == expected, recorded
+    _assert_contract_rows(rows)
