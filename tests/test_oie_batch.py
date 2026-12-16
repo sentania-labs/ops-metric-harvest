@@ -514,3 +514,34 @@ def test_an_existing_run_folder_leaves_every_scope_file_untouched(clustered, tmp
     assert code == 1
     assert keeper.read_text(encoding='utf-8') == 'keep me\n'
     assert len(calls) == mark  # refused before any request went out
+
+
+def test_reflected_credentials_are_redacted_before_any_file_is_written(clustered, tmp_path,
+                                                                       capsys, monkeypatch):
+    """Finding 3: the fake's GET /versions/current reflects the password and
+    the issued token inside releaseName; before provenance.json or plan.json
+    is written, every occurrence of either inside any string value becomes
+    [REDACTED], and neither reaches any file under the output folder."""
+    from ops_metric_harvest import cli
+    from ops_metric_harvest.oie_fixtures import FIXTURE_TOKEN
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    control['override'] = (lambda method, path, body: path == '/versions/current',
+                           {"releaseName": f"9.9.9 {PASSWORD} {FIXTURE_TOKEN}",
+                            "buildNumber": "12345"})
+    out = tmp_path / 'harvest'
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
+                     'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
+                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     '--days', '1', '--name', 'harvest'])
+    captured = capsys.readouterr()
+    control['override'] = None
+    assert code == 0, captured.out + captured.err
+    provenance = json.loads((out / 'provenance.json').read_text(encoding='utf-8'))
+    assert '[REDACTED]' in provenance['operations']['release']
+    for root, _dirs, files in os.walk(out):
+        for name in files:
+            text = open(os.path.join(root, name), encoding='utf-8', errors='replace').read()
+            assert PASSWORD not in text, name
+            assert FIXTURE_TOKEN not in text, name

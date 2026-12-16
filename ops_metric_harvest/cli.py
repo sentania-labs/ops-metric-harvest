@@ -41,6 +41,9 @@ def _connect(args):
         return None
     if password is None:
         password = getpass("Password: ")
+    # Kept in memory only, never in a file: the run redacts it - and the token
+    # the server issues - out of anything it writes.
+    args._sign_in_password = password
     client = OpsClient(args.server,
                        verify=not getattr(args, 'insecure', False),
                        ca_bundle=getattr(args, 'ca_bundle', None))
@@ -185,6 +188,21 @@ def _scope(args):
         client.release_token()
 
 
+def _redact(value, secrets):
+    """Every occurrence of any secret inside any string value becomes
+    [REDACTED]; lists and dicts are walked, everything else passes through."""
+    if isinstance(value, str):
+        for secret in secrets:
+            if secret:
+                value = value.replace(secret, '[REDACTED]')
+        return value
+    if isinstance(value, list):
+        return [_redact(item, secrets) for item in value]
+    if isinstance(value, dict):
+        return {key: _redact(item, secrets) for key, item in value.items()}
+    return value
+
+
 def _run(args):
     """Walk the scope, plan the batch, and fetch every unit: the headless run."""
     import time
@@ -234,6 +252,10 @@ def _run(args):
     if client is None:
         return 1
     try:
+        # Finding 3: the server may reflect credentials back in its metadata.
+        # Neither the password nor the held token survives into any file.
+        secrets = [s for s in (getattr(client, 'token', None),
+                               getattr(args, '_sign_in_password', None)) if s]
         inventory, payloads = cluster_inventory(client)
         if selectors:
             clusters = resolve_from(inventory, selectors)
@@ -246,7 +268,8 @@ def _run(args):
                 print('No clusters selected.', file=sys.stderr)
                 return 1
         prepared = walk_scope(client, clusters, payloads, out)
-        write_provenance(out, scope_provenance(client, clusters, selectors, prepared))
+        write_provenance(out, _redact(scope_provenance(client, clusters, selectors, prepared),
+                                      secrets))
         if prepared['scope_status'] != 'COMPLETE':
             for label in prepared['failed_clusters']:
                 print(f'Scope incomplete for {label}', file=sys.stderr)
@@ -256,7 +279,7 @@ def _run(args):
                           days=args.days)
         plan['server'], plan['tool_version'] = client.server, __version__
         with open(os.path.join(run_dir, 'plan.json'), 'w', encoding='utf-8') as handle:
-            json.dump(plan, handle, sort_keys=True)
+            json.dump(_redact(plan, secrets), handle, sort_keys=True)
             handle.write('\n')
 
         def on_progress(number, total):
