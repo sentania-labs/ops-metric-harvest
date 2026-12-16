@@ -2538,9 +2538,9 @@ def test_package_run_makes_the_zip_and_needs_no_client(tmp_path):
     assert result.status == "COMPLETE" and result.packaged
     assert result.path == os.path.join(str(out), "harvest.zip")
     assert os.path.exists(result.path)
-    # The run folder and the scope files are untouched by packaging itself.
+    # The run folder stays; the loose scope files retire once the ZIP is out.
     assert (out / "harvest.run").is_dir()
-    assert (out / "relationships.csv").exists()
+    assert not (out / "relationships.csv").exists()
 
 
 def test_the_manifest_carries_the_run_info(tmp_path):
@@ -2655,6 +2655,9 @@ def test_the_package_carries_the_scope_rows_from_the_loose_files(tmp_path):
                    "2025-11-29T00:00:00.000Z")],
         root_rows=[("11111111-1111-1111-1111-111111111111",
                     "44444444-4444-4444-4444-444444444444", "0", "0")])
+    # The loose rows, read before packaging retires the loose files.
+    loose_rel = (out / "relationships.csv").read_text(encoding="utf-8").splitlines()
+    loose_roots = (out / "roots.csv").read_text(encoding="utf-8").splitlines()
     plan = {"units": [], "prop_units": [], "days": 1}
     prepared = {"scope_status": "COMPLETE", "scope_details": [], "failed_clusters": [],
                 "object_details": [], "omitted_kinds": []}
@@ -2662,8 +2665,6 @@ def test_the_package_carries_the_scope_rows_from_the_loose_files(tmp_path):
     with zipfile.ZipFile(result.path) as archive:
         rel = archive.read("relationships.csv").decode("utf-8").splitlines()
         roots = archive.read("roots.csv").decode("utf-8").splitlines()
-    loose_rel = (out / "relationships.csv").read_text(encoding="utf-8").splitlines()
-    loose_roots = (out / "roots.csv").read_text(encoding="utf-8").splitlines()
     assert rel == loose_rel
     assert roots == loose_roots
 
@@ -2804,3 +2805,30 @@ def test_the_package_records_when_the_session_expired(tmp_path):
         manifest = json.loads(archive.read("manifest.json"))
     assert "the session expired" in readme
     assert manifest.get("stopped_because") == "the session expired"
+
+
+def test_publishing_the_package_retires_the_loose_scope_files(tmp_path):
+    """Rule 9: after the ZIP is published the loose relationships.csv and
+    roots.csv are gone; the crosswalk, the provenance record and the whole
+    run folder stay, and the provenance gains the ZIP's file name and status."""
+    from ops_metric_harvest.oie_batch import package_run
+    out, run_dir = _run_layout(tmp_path,
+                               rel_rows=[("22222222-2222-2222-2222-222222222222",
+                                          "33333333-3333-3333-3333-333333333333",
+                                          "2025-11-29T00:00:00.000Z")])
+    with open(out / "vm-crosswalk.csv", "w", encoding="utf-8") as handle:
+        handle.write("vcenter_name\n")
+    with open(out / "provenance.json", "w", encoding="utf-8") as handle:
+        json.dump({"scope_status": "COMPLETE", "selectors": ["vc-harbor-01/Quay-A"]}, handle)
+    plan = {"units": [], "prop_units": [], "days": 1}
+    package_run(str(out), "harvest", plan, _prepared(), [], [])
+    assert not (out / "relationships.csv").exists()
+    assert not (out / "roots.csv").exists()
+    assert (out / "vm-crosswalk.csv").exists()
+    assert (out / "provenance.json").exists()
+    assert (run_dir / "units").is_dir()
+    with open(out / "provenance.json", encoding="utf-8") as handle:
+        provenance = json.load(handle)
+    assert provenance["selectors"] == ["vc-harbor-01/Quay-A"]
+    assert provenance["zip_file"] == "harvest.zip"
+    assert provenance["zip_status"] == "COMPLETE"

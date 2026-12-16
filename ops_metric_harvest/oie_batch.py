@@ -840,6 +840,25 @@ def _record_scope(writer: Any, prepared: Dict[str, Any]) -> None:
                  prepared.get("omitted_kinds") or [])
 
 
+def _retire_loose_scope_files(out: str, result: Any) -> None:
+    """After the ZIP is published, the loose relationships.csv and roots.csv
+    are gone; the crosswalk, the provenance record and the run folder stay.
+    The provenance record gains the ZIP's file name and status."""
+    for name in ("relationships.csv", "roots.csv"):
+        path = os.path.join(out, name)
+        if os.path.exists(path):
+            os.remove(path)
+    prov_path = os.path.join(out, "provenance.json")
+    if os.path.exists(prov_path):
+        with open(prov_path, encoding="utf-8") as handle:
+            provenance = json.load(handle)
+        provenance["zip_file"] = os.path.basename(result.path)
+        provenance["zip_status"] = result.status
+        with open(prov_path, "w", encoding="utf-8") as handle:
+            json.dump(provenance, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+
+
 def package_run(out: str, stem: str, plan: Dict[str, Any], prepared: Dict[str, Any],
                 selectors: List[str], coverage_rows: List[Dict[str, Any]],
                 expired: bool = False) -> Any:
@@ -878,4 +897,6 @@ def package_run(out: str, stem: str, plan: Dict[str, Any], prepared: Dict[str, A
         gap = any(row.get("outcome") in ("failed", "denied") for row in coverage_rows or [])
         status = "PARTIAL" if gap or (prepared.get("scope_status") or "COMPLETE") != "COMPLETE" \
             else "COMPLETE"
-        return writer.finish(status, "the session expired" if expired else "")
+        result = writer.finish(status, "the session expired" if expired else "")
+        _retire_loose_scope_files(out, result)
+        return result
