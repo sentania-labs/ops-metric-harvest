@@ -8,6 +8,7 @@ is a separate thing and stays out of this module.
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import os
 import time
@@ -769,6 +770,33 @@ def build_coverage(plan: Dict[str, Any], units_dir: str, statkeys_dir: str,
     return rows
 
 
+def _check_fragment(path: str, unit_id: str, sidecar: Dict[str, Any]) -> None:
+    """One unit CSV must match its sidecar's digest; name the unit in the error."""
+    with open(path, "rb") as handle:
+        digest = hashlib.sha256(handle.read()).hexdigest()
+    if digest != sidecar.get("sha256"):
+        raise ValueError(f"unit {unit_id} does not match its sidecar (sha256 mismatch)")
+
+
+def _import_units(writer: Any, run_dir: str, table: str, units: List[Dict[str, Any]]) -> None:
+    """Append each unit fragment through append_table, in plan order.
+
+    A unit with no sidecar on disk contributes nothing. A fragment whose
+    digest does not match its sidecar fails the packaging.
+    """
+    units_dir = os.path.join(run_dir, "units")
+    for unit in units or []:
+        fragment = os.path.join(units_dir, unit["id"] + ".csv")
+        sidecar_path = os.path.join(units_dir, unit["id"] + ".json")
+        if not os.path.exists(sidecar_path):
+            continue
+        with open(sidecar_path, encoding="utf-8") as handle:
+            sidecar = json.load(handle)
+        _check_fragment(fragment, unit["id"], sidecar)
+        writer.append_table(table, fragment, sidecar.get("rows", 0),
+                            sidecar.get("sha256", ""))
+
+
 def package_run(out: str, stem: str, plan: Dict[str, Any], prepared: Dict[str, Any],
                 selectors: List[str], coverage_rows: List[Dict[str, Any]],
                 expired: bool = False) -> Any:
@@ -792,4 +820,9 @@ def package_run(out: str, stem: str, plan: Dict[str, Any], prepared: Dict[str, A
                 "property_units": len(plan.get("prop_units") or [])}
     with ExportWriter(out, stem, files=files, expanded=True, manifest=True,
                       run_info=run_info) as writer:
+        _import_units(writer, os.path.join(out, stem + ".run"), "metrics.csv",
+                      plan.get("units"))
+        if plan.get("prop_units"):
+            _import_units(writer, os.path.join(out, stem + ".run"), "properties.csv",
+                          plan.get("prop_units"))
         return writer.finish("COMPLETE")

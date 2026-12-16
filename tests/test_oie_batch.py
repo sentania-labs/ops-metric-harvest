@@ -2565,3 +2565,78 @@ def test_the_manifest_carries_the_run_info(tmp_path):
     assert manifest["clusters"] == ["vc-harbor-01/Quay-A"]
     assert manifest["metric_units"] == 1
     assert manifest["property_units"] == 2
+
+
+def _metric_unit_row(object_id, key="cpu|usage_average", value=1.0):
+    return {"pass": 1, "object_id": object_id, "stat_key": key, "base_key": key.split("|")[0],
+            "timestamp": "2025-11-29T00:00:00.000Z", "value": value, "rollup": "AVG"}
+
+
+def _write_unit_file(directory, unit_id, file_name, rows):
+    """One real unit file with its sidecar: rows in, digest out."""
+    from ops_metric_harvest.oie_csv import TableWriter
+    writer = TableWriter(file_name, os.path.join(directory, unit_id + ".csv"))
+    for row in rows:
+        writer.write(**row)
+    digest = writer.close()
+    with open(os.path.join(directory, unit_id + ".json"), "w", encoding="utf-8") as handle:
+        json.dump({"rows": writer.rows, "sha256": digest, "pairs": []}, handle)
+    return digest
+
+
+def test_package_run_imports_unit_fragments_in_plan_order(tmp_path):
+    """Rule 3: metric and property rows enter through append_table, one call
+    per unit that has a sidecar, in plan order, with the sidecar's rows and
+    sha256. A unit without a sidecar contributes nothing."""
+    import zipfile
+    from ops_metric_harvest.oie_batch import package_run
+    out, run_dir = _run_layout(tmp_path)
+    units = run_dir / "units"
+    _write_unit_file(str(units), "metrics-001", "metrics.csv",
+                     [_metric_unit_row(VM_A), _metric_unit_row(VM_B)])
+    _write_unit_file(str(units), "metrics-002", "metrics.csv", [_metric_unit_row(VM_A, value=2.0)])
+    _write_unit_file(str(units), "props-001", "properties.csv",
+                     [{"pass": 1, "object_id": VM_A, "property_key": "summary|hostname",
+                       "value": "web-01.harbor.example", "source_type": "string",
+                       "observed_at": "2025-11-29T00:00:00.000Z"}])
+    # A unit with no sidecar on disk contributes nothing at all.
+    plan = {"units": [{"id": "metrics-001"}, {"id": "metrics-missing"}, {"id": "metrics-002"}],
+            "prop_units": [{"id": "props-001"}], "days": 1}
+    prepared = {"scope_status": "COMPLETE", "scope_details": [], "failed_clusters": [],
+                "object_details": [], "omitted_kinds": []}
+    result = package_run(str(out), "harvest", plan, prepared, [], [])
+    with zipfile.ZipFile(result.path) as archive:
+        metrics = archive.read("metrics.csv").decode("utf-8").splitlines()
+        props = archive.read("properties.csv").decode("utf-8").splitlines()
+    # Header + 3 metric rows in plan order, header + 1 property row.
+    assert len(metrics) == 4 and len(props) == 2
+    assert [line.split(",")[1] for line in metrics[1:]] == [VM_A, VM_B, VM_A]
+    assert manifest_rows(result.path)["metrics.csv"] == 3
+    assert manifest_rows(result.path)["properties.csv"] == 1
+
+
+def manifest_rows(zip_path):
+    import zipfile
+    with zipfile.ZipFile(zip_path) as archive:
+        return {name: entry["rows"] for name, entry in json.loads(archive.read("manifest.json"))["files"].items()}
+
+
+def test_package_run_fails_naming_a_unit_whose_fragment_does_not_match(tmp_path):
+    """Rule 3: a unit CSV whose hash does not match its sidecar fails the
+    packaging with an error naming the unit; no ZIP is published."""
+    from ops_metric_harvest.oie_batch import package_run
+    out, run_dir = _run_layout(tmp_path)
+    units = run_dir / "units"
+    _write_unit_file(str(units), "metrics-001", "metrics.csv", [_metric_unit_row(VM_A)])
+    # Tamper: one byte of the fragment changes behind its sidecar's back.
+    path = units / "metrics-001.csv"
+    path.write_bytes(path.read_bytes().replace(b"1.0", b"9.9"))
+    plan = {"units": [{"id": "metrics-001"}], "prop_units": [], "days": 1}
+    prepared = {"scope_status": "COMPLETE", "scope_details": [], "failed_clusters": [],
+                "object_details": [], "omitted_kinds": []}
+    with pytest.raises(ValueError) as caught:
+        package_run(str(out), "harvest", plan, prepared, [], [])
+    assert "metrics-001" in str(caught.value)
+    assert "\n" not in str(caught.value)
+    assert not (out / "harvest.zip").exists()
+    assert not (out / "harvest-PARTIAL.zip").exists()
