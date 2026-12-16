@@ -259,6 +259,89 @@ def fetch_metric_unit(client: Any, unit: Dict[str, Any], directory: str) -> Dict
         raise
 
 
+def _wildcard_pattern(key: str) -> Tuple[str, str]:
+    """The ``(prefix, suffix)`` a wildcard key matches, both lowercased.
+
+    ``virtualDisk:*|datastore`` matches every name starting with
+    ``virtualDisk:``, ending with ``|datastore`` and with a non-empty
+    instance between - the instance may itself hold colons, like ``scsi0:0``.
+    """
+    group, _, leaf = str(key).partition(":*")
+    return (group + ":").lower(), leaf.lower()
+
+
+def _fetch_wildcard_unit(client: Any, unit: Dict[str, Any], directory: str,
+                         secrets: Optional[List[str]]) -> Dict[str, Any]:
+    """One GET /resources/{id}/properties per object, in order; no POST.
+
+    Every answered property whose name matches one of the unit's wildcard
+    keys becomes one properties.csv row: the answered spelling as its
+    property key, no source timestamp (the GET carries none), and the
+    observation time of THAT object's request. Held secrets are redacted
+    from the values. The sidecar counts the rows per (object, wildcard key).
+    """
+    patterns = [_wildcard_pattern(key) for key in unit["keys"]]
+    stem = os.path.join(directory, unit["id"])
+    csv_tmp, json_tmp, csv_path, json_path = stem + ".csv.tmp", stem + ".json.tmp", stem + ".csv", stem + ".json"
+    writer: Optional[TableWriter] = None
+    try:
+        started = time.perf_counter()
+        response_bytes = 0
+        pairs: List[Dict[str, Any]] = []
+        rows = 0
+        writer = TableWriter("properties.csv", csv_tmp)
+        for object_id in unit["objects"]:
+            observed_at = int(time.time() * 1000)
+            answer = client._request("GET", "/resources/" + quote(object_id, safe="") + "/properties")
+            response_bytes += len(json.dumps(answer).encode("utf-8"))
+            # Only {"property": [...]} is a per-object properties answer.
+            if not isinstance(answer, dict) or not isinstance(answer.get("property"), list):
+                raise ValueError('The properties answer is not an object with a "property" list')
+            matched = {key: 0 for key in unit["keys"]}
+            for prop in answer["property"]:
+                name = prop.get("name")
+                if name is None:
+                    continue
+                lowered = str(name).lower()
+                value = prop.get("value")
+                if secrets:
+                    value = redact_secrets(value, secrets)
+                for key, (prefix, suffix) in zip(unit["keys"], patterns):
+                    if (lowered.startswith(prefix) and lowered.endswith(suffix)
+                            and len(lowered) > len(prefix) + len(suffix)):
+                        matched[key] += 1
+                        writer.write(**{"pass": 1, "object_id": object_id, "property_key": name,
+                                        "value": value, "source_type": "",
+                                        "observed_at": observed_at, "source_timestamp": None})
+                        rows += 1
+            for key in unit["keys"]:
+                pairs.append({"object_id": object_id, "key": key, "rows": matched[key]})
+        digest = writer.close()
+        sidecar = {"rows": rows, "sha256": digest, "pairs": pairs,
+                   "response_bytes": response_bytes,
+                   "seconds": time.perf_counter() - started}
+        with open(json_tmp, "w", encoding="utf-8") as handle:
+            json.dump(sidecar, handle, sort_keys=True)
+            handle.write("\n")
+        os.replace(csv_tmp, csv_path)
+        os.replace(json_tmp, json_path)
+        return sidecar
+    except BaseException:
+        # No half-unit: nothing for this unit remains, whatever went wrong.
+        # Windows cannot delete an open file, so every handle closes FIRST.
+        if writer is not None:
+            try:
+                writer.close()
+            except OSError:
+                pass
+        for path in (csv_path, json_path, csv_tmp, json_tmp):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        raise
+
+
 def fetch_property_unit(client: Any, unit: Dict[str, Any], directory: str,
                         observed_at: Any, secrets: Optional[List[str]] = None) -> Dict[str, Any]:
     """Fetch one property unit and write it: ``<unit>.csv``, then ``<unit>.json``
@@ -272,7 +355,14 @@ def fetch_property_unit(client: Any, unit: Dict[str, Any], directory: str,
     the same redaction the plan and the provenance get. The sidecar
     JSON is the done marker; on any exception no file for the unit remains.
     Returns the sidecar.
+
+    A wildcard unit (``"wildcard": true``) is the exception: it makes one
+    GET /resources/{id}/properties per object instead of one POST, its rows
+    take the answered spelling and no source timestamp, and ``observed_at``
+    is taken at each object's own request, not passed in.
     """
+    if unit.get("wildcard"):
+        return _fetch_wildcard_unit(client, unit, directory, secrets)
     body = {"resourceIds": list(unit["objects"]), "propertyKeys": list(unit["keys"])}
     stem = os.path.join(directory, unit["id"])
     csv_tmp, json_tmp, csv_path, json_path = stem + ".csv.tmp", stem + ".json.tmp", stem + ".csv", stem + ".json"

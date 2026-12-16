@@ -2065,3 +2065,95 @@ def test_a_plan_without_wildcard_keys_is_untouched():
         {"id": "props-VirtualMachine-001", "kind": "VirtualMachine",
          "keys": ["summary|hostname"], "objects": ["a", "b"]}]
     assert all("wildcard" not in unit for unit in plain["prop_units"])
+
+
+def _wildcard_client(answers):
+    class Client:
+        def __init__(self):
+            self.calls = []
+
+        def _request(self, method, path, body=None):
+            self.calls.append((method, path, body))
+            return answers[path]
+    return Client()
+
+
+def test_a_wildcard_unit_asks_one_get_per_object_and_matches_the_instance(tmp_path):
+    """Rules 2, 3, 4 and 6: a wildcard unit makes exactly one GET per object,
+    in order, and no POST. One row per matching answered property, the
+    answered spelling, empty source timestamp, held secrets redacted, and the
+    sidecar counts the rows per (object, wildcard key)."""
+    from ops_metric_harvest.oie_batch import fetch_property_unit
+    from ops_metric_harvest.oie_csv import validate_csv_file
+    answers = {
+        f"/resources/{VM_A}/properties": {"resourceId": VM_A, "property": [
+            {"name": "virtualDisk:scsi0:0|datastore", "value": "ds-one invented-password"},
+            {"name": "virtualDisk:scsi0:1|datastore", "value": "ds-two"},
+            {"name": "virtualdisk:SCSI0:2|datastore", "value": "case-insensitive match"},
+            {"name": "virtualDisk:scsi0:0|capacity", "value": "matches no wildcard"},
+            {"name": "summary|hostname", "value": "matches no wildcard either"},
+        ]},
+        f"/resources/{VM_B}/properties": {"resourceId": VM_B, "property": []},
+    }
+    client = _wildcard_client(answers)
+    unit = {"id": "propsw-VirtualMachine-001", "kind": "VirtualMachine",
+            "keys": ["virtualDisk:*|datastore"],
+            "objects": [VM_A, VM_B], "wildcard": True}
+    sidecar = fetch_property_unit(client, unit, str(tmp_path), EPOCH_MS,
+                                  secrets=["invented-password"])
+    assert [(method, path) for method, path, _ in client.calls] == [
+        ("GET", f"/resources/{VM_A}/properties"), ("GET", f"/resources/{VM_B}/properties")]
+    rows = _csv_rows(str(tmp_path), unit)
+    # In the order the server answered, matching the answered spelling.
+    assert [(row["object_id"], row["property_key"], row["value"], row["source_timestamp"])
+            for row in rows] == [
+        (VM_A, "virtualDisk:scsi0:0|datastore", "ds-one [REDACTED]", ""),
+        (VM_A, "virtualDisk:scsi0:1|datastore", "ds-two", ""),
+        (VM_A, "virtualdisk:SCSI0:2|datastore", "case-insensitive match", ""),
+    ]
+    assert all(row["observed_at"] for row in rows)  # a real observation time per object
+    path = os.path.join(str(tmp_path), unit["id"] + ".csv")
+    assert validate_csv_file(path, file_name="properties.csv") == 3
+    assert sidecar["rows"] == 3
+    assert sidecar["pairs"] == [
+        {"object_id": VM_A, "key": "virtualDisk:*|datastore", "rows": 3},
+        {"object_id": VM_B, "key": "virtualDisk:*|datastore", "rows": 0},
+    ]
+
+
+def test_a_wildcard_unit_fails_wholesale_and_leaves_nothing(tmp_path):
+    """Rule 5: if any object's GET fails, the whole unit fails and no file
+    remains; a session expiry propagates as it does for ordinary units."""
+    from ops_metric_harvest.client import SessionExpiredError
+    from ops_metric_harvest.oie_batch import fetch_property_unit
+
+    class BoomClient:
+        def __init__(self, error):
+            self.error = error
+            self.calls = 0
+
+        def _request(self, method, path, body=None):
+            self.calls += 1
+            if self.calls == 2:
+                raise self.error
+            return {"resourceId": path, "property": []}
+
+    unit = {"id": "propsw-VirtualMachine-001", "kind": "VirtualMachine",
+            "keys": ["virtualDisk:*|datastore"],
+            "objects": [VM_A, VM_B], "wildcard": True}
+    for error, expected in ((RuntimeError("boom"), RuntimeError),
+                            (SessionExpiredError("gone", "server", 0), SessionExpiredError)):
+        directory = tmp_path / f"case-{type(error).__name__}"
+        directory.mkdir()
+        with pytest.raises(expected):
+            fetch_property_unit(BoomClient(error), unit, str(directory), EPOCH_MS)
+        assert os.listdir(directory) == []
+    # A malformed envelope is a failed unit too.
+    client = _wildcard_client({f"/resources/{VM_A}/properties": {"nope": True}})
+    directory = tmp_path / "malformed"
+    directory.mkdir()
+    with pytest.raises(ValueError):
+        fetch_property_unit(client, {"id": "propsw-VirtualMachine-001", "kind": "VirtualMachine",
+                                     "keys": ["virtualDisk:*|datastore"],
+                                     "objects": [VM_A], "wildcard": True}, str(directory), EPOCH_MS)
+    assert os.listdir(directory) == []
