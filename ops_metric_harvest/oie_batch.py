@@ -32,18 +32,20 @@ INTERVAL_SECONDS = 300
 PROP_CAP = 100
 
 
-def load_metric_fields(path: str) -> Dict[str, List[str]]:
-    """``{kind: [stat keys]}`` from a CSV headed ``ResourceKind,statKeys``.
+def load_metric_fields(path: str, keys_header: str = 'statKeys') -> Dict[str, List[str]]:
+    """``{kind: [keys]}`` from a CSV headed ``ResourceKind,<keys_header>``.
 
-    The first cell of a line is the kind; every cell after it is one stat key,
-    kept exactly - keys hold ``|``, ``:`` and spaces. Blank lines and blank
-    cells are skipped and a repeated key for a kind is kept once, in order. A
-    missing header, or a file where no kind carries keys, is a one-line error.
+    The metrics file names its key column ``statKeys`` and the properties file
+    ``propertyKeys``; pass ``keys_header`` for the latter. The first cell of a
+    line is the kind; every cell after it is one key, kept exactly - keys hold
+    ``|``, ``:`` and spaces. Blank lines and blank cells are skipped and a
+    repeated key for a kind is kept once, in order. A missing header, or a file
+    where no kind carries keys, is a one-line error.
     """
     with open(path, newline='', encoding='utf-8-sig') as handle:
         rows = list(csv.reader(handle))
-    if not rows or [cell.strip() for cell in rows[0]] != ['ResourceKind', 'statKeys']:
-        raise ValueError('The metrics file must start with the header ResourceKind,statKeys')
+    if not rows or [cell.strip() for cell in rows[0]] != ['ResourceKind', keys_header]:
+        raise ValueError(f'The metrics file must start with the header ResourceKind,{keys_header}')
     fields: Dict[str, List[str]] = {}
     for number, row in enumerate(rows[1:], start=2):
         cells = [cell.strip() for cell in row]
@@ -324,6 +326,38 @@ def run_metric_units(client: Any, plan: Dict[str, Any], directory: str,
             break
     return {"done": done, "failed": failed, "not_attempted": not_attempted,
             "samples": samples, "errors": errors}
+
+
+def run_property_units(client: Any, plan: Dict[str, Any], directory: str,
+                       observed_at: Any) -> Dict[str, int]:
+    """Fetch the plan's property units, one at a time, in plan order.
+
+    The same discipline as ``run_metric_units``: a unit that raises is counted
+    failed and the run goes on; a session expiry stops it and the remaining
+    units are not attempted, all of them carrying "expired". There are no
+    samples: the tally is done, failed, not_attempted and the errors map.
+    """
+    units = plan.get("prop_units") or []
+    done = failed = not_attempted = 0
+    errors: Dict[str, str] = {}
+    stopped = False
+    for number, unit in enumerate(units, start=1):
+        try:
+            fetch_property_unit(client, unit, directory, observed_at)
+        except SessionExpiredError:
+            failed += 1
+            for later in units[number - 1:]:
+                errors[later["id"]] = "expired"
+            not_attempted = len(units) - number
+            stopped = True
+        except Exception as exc:
+            failed += 1
+            errors[unit["id"]] = "denied" if getattr(exc, "status", None) == 403 else "failed"
+        else:
+            done += 1
+        if stopped:
+            break
+    return {"done": done, "failed": failed, "not_attempted": not_attempted, "errors": errors}
 
 
 def redact_secrets(value: Any, secrets: List[str]) -> Any:

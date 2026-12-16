@@ -134,6 +134,17 @@ session stops it and the rest are not attempted. This build writes those unit fi
 no ZIP yet: packing the run into `harvest.zip` is later work. `--name STEM` renames the
 stem; a run refuses to start when the stem's ZIPs or run folder already exist.
 
+`run --properties FILE` adds latest-property fetches. The properties file has the same
+shape as the metrics file, headed `ResourceKind,propertyKeys`, the first cell a resource
+kind and every cell after it one property key, kept exactly as written. Its keys are
+validated with the same contract check before sign-in. The plan gains one
+`props-<kind>-<chunk>` unit per chunk of at most 100 objects of that kind, after every
+metric unit; the units are fetched after all the metrics units into the same
+`harvest.run/units/` folder as one `props-<kind>-<chunk>.csv` of current values plus a
+JSON sidecar, and the units tally counts both kinds. `coverage.csv` carries one row per
+requested (object, property key): `returned`, `empty` or `unsupported`, or `denied` or
+`failed` when that unit did not come back, with every metric column left empty.
+
 ## Scope and validation
 
 This sprint implements the single-object workflow in the window. The scope resolver

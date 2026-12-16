@@ -1666,3 +1666,86 @@ def test_build_coverage_property_denial_stays_inside_its_unit(tmp_path):
     # Metrics unaffected: the unit ran and came back empty.
     assert by_pair[("metric", VM_A, "cpu|usage_average")] == "empty"
     assert by_pair[("metric", VM_B, "cpu|usage_average")] == "empty"
+
+
+def test_the_loader_takes_its_header_as_a_parameter(tmp_path):
+    """Step 4: one loader for both files; the header name is a parameter."""
+    path = os.path.join(str(tmp_path), 'properties.csv')
+    with open(path, 'w', encoding='utf-8') as handle:
+        handle.write('ResourceKind,propertyKeys\nVirtualMachine,summary|hostname\n')
+    assert load_metric_fields(path, keys_header='propertyKeys') == {
+        "VirtualMachine": ["summary|hostname"]}
+    with pytest.raises(ValueError):
+        load_metric_fields(path)  # the statKeys header is not this file's
+    with open(path, 'w', encoding='utf-8') as handle:
+        handle.write('ResourceKind,statKeys\nVirtualMachine,cpu|usage_average\n')
+    assert load_metric_fields(path) == {"VirtualMachine": ["cpu|usage_average"]}
+
+
+def test_run_with_properties_fetches_their_units_and_covers_them(clustered, tmp_path, capsys,
+                                                                 monkeypatch):
+    """Step 4: run --properties fetches the property units after the metric
+    units, the units line counts both kinds, and coverage.csv carries the
+    property rows and validates (T4)."""
+    from ops_metric_harvest import cli
+    from ops_metric_harvest.oie_csv import validate_csv_file
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    out = tmp_path / 'harvest'
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    props = os.path.join(str(tmp_path), 'properties.csv')
+    with open(props, 'w', encoding='utf-8') as handle:
+        handle.write('ResourceKind,propertyKeys\nVirtualMachine,summary|hostname\n')
+    mark = len(calls)
+    code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
+                     'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
+                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     '--days', '1', '--name', 'harvest', '--properties', props])
+    captured = capsys.readouterr()
+    assert code == 0, captured.out + captured.err
+    with open(out / 'harvest.run' / 'plan.json', encoding='utf-8') as handle:
+        plan = json.load(handle)
+    prop_units = plan['prop_units']
+    assert prop_units and all(unit['id'].startswith('props-') for unit in prop_units)
+    prop_calls = [call for call in calls[mark:]
+                  if call[1] == '/resources/properties/latest/query']
+    # The scope walk also asks latest properties, so the exact count is not
+    # visible in the flat log: every unit must at least have posted, and its
+    # unit file pair must exist.
+    assert len(prop_calls) >= len(prop_units)
+    lines = [line for line in captured.out.splitlines() if line.strip()]
+    total = len(plan['units']) + len(prop_units)
+    assert lines[-2].startswith(f'units: {total} done')  # both kinds counted
+    with open(out / 'harvest.run' / 'coverage.csv', newline='', encoding='utf-8') as handle:
+        coverage = list(csv.DictReader(handle))
+    prop_rows = [row for row in coverage if row['field_type'] == 'property']
+    assert prop_rows and all(row['outcome'] == 'returned' for row in prop_rows)
+    # T4: coverage.csv with both row kinds is a valid coverage.csv, and so is
+    # every property unit file.
+    assert validate_csv_file(str(out / 'harvest.run' / 'coverage.csv')) == len(coverage)
+    for unit in prop_units:
+        assert validate_csv_file(os.path.join(str(out / 'harvest.run' / 'units'),
+                                              unit['id'] + '.csv'),
+                                 file_name='properties.csv') > 0
+
+
+def test_a_rejected_property_key_fails_before_sign_in(clustered, tmp_path, capsys, monkeypatch):
+    """Step 4: property keys are validated with the same contract check as
+    metric keys, before sign-in."""
+    from ops_metric_harvest import cli
+    url, fixture, calls, control = clustered
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    props = os.path.join(str(tmp_path), 'properties.csv')
+    with open(props, 'w', encoding='utf-8') as handle:
+        handle.write('ResourceKind,propertyKeys\nVirtualMachine,=invented-formula\n')
+    mark = len(calls)
+    out = tmp_path / 'harvest'
+    code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
+                     'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
+                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     '--days', '1', '--name', 'harvest', '--properties', props])
+    captured = capsys.readouterr()
+    assert code == 1
+    assert captured.err.strip() and '\n' not in captured.err.strip()
+    assert len(calls) == mark  # refused before any request went out
+    assert not out.exists()  # no folder created

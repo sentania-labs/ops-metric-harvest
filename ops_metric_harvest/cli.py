@@ -203,7 +203,7 @@ def _run(args):
     from ops_metric_harvest.client import OpsClientError
     from ops_metric_harvest.oie_batch import (build_coverage, build_plan,
                                               discover_stat_keys, load_metric_fields,
-                                              run_metric_units)
+                                              run_metric_units, run_property_units)
     from ops_metric_harvest.oie_csv import TableWriter
     from ops_metric_harvest.oie_headless import (ClusterSelectorError, choose_clusters,
                                                  cluster_inventory, resolve_from,
@@ -237,6 +237,26 @@ def _run(args):
                 print(f'The metrics file holds an invalid stat key for {kind}: {exc}',
                       file=sys.stderr)
                 return 1
+    # Batch part 4: the properties file is read and its keys checked with the
+    # same contract check, before any folder is created or sign-in happens.
+    property_fields = None
+    if args.properties:
+        try:
+            property_fields = load_metric_fields(args.properties, keys_header='propertyKeys')
+        except (OSError, ValueError) as exc:
+            print(str(exc).splitlines()[0], file=sys.stderr)
+            return 1
+        for kind in sorted(property_fields):
+            for key in property_fields[kind]:
+                try:
+                    format_row('coverage.csv', {"pass": 1,
+                                                "object_id": "00000000-0000-4000-8000-000000000000",
+                                                "field_type": "property", "field_key": key,
+                                                "outcome": "empty"})
+                except (ValueError, TypeError) as exc:
+                    print(f'The properties file holds an invalid property key for {kind}: {exc}',
+                          file=sys.stderr)
+                    return 1
     for name in (f'{stem}.zip', f'{stem}-PARTIAL.zip', f'{stem}-CANCELLED.zip'):
         if os.path.exists(os.path.join(out, name)):
             print(f'{out}/{name} already exists; the run would overwrite it.', file=sys.stderr)
@@ -294,7 +314,7 @@ def _run(args):
         # Step 3.3: the plan is written once, next to the units it names.
         os.makedirs(os.path.join(run_dir, 'units'))
         plan = build_plan(prepared['object_details'], fields, int(time.time() * 1000),
-                          days=args.days)
+                          days=args.days, property_fields=property_fields)
         plan['server'], plan['tool_version'] = client.server, __version__
         with open(os.path.join(run_dir, 'plan.json'), 'w', encoding='utf-8') as handle:
             json.dump(_redact(plan, secrets), handle, sort_keys=True)
@@ -317,6 +337,14 @@ def _run(args):
                 discovered += 1
         summary = run_metric_units(client, plan, os.path.join(run_dir, 'units'),
                                    progress=on_progress)
+        # Batch part 4: the property units are fetched after every metric
+        # unit, into the same units folder; their errors join the tally's.
+        prop_summary = run_property_units(client, plan, os.path.join(run_dir, 'units'),
+                                          int(time.time() * 1000))
+        summary['done'] += prop_summary['done']
+        summary['failed'] += prop_summary['failed']
+        summary['not_attempted'] += prop_summary['not_attempted']
+        summary['errors'].update(prop_summary['errors'])
         print(f"units: {summary['done']} done, {summary['failed']} failed, "
               f"{summary['not_attempted']} not attempted; samples: {summary['samples']}"
               f"; discovery: {discovered} ok, {len(planned_objects) - discovered} failed")
@@ -397,6 +425,8 @@ def main(argv=None):
     run.add_argument('--out', required=True, help='Output folder')
     run.add_argument('--metrics', required=True, metavar='FILE',
                      help='CSV headed ResourceKind,statKeys listing what to fetch')
+    run.add_argument('--properties', metavar='FILE',
+                     help='CSV headed ResourceKind,propertyKeys listing latest properties to fetch')
     run.add_argument('--cluster', action='append',
                      help='Resource ID, vcenter/cluster or vcenter/object ID; repeatable')
     run.add_argument('--days', type=int, default=30, help='Days of history to fetch')
