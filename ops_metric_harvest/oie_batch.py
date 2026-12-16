@@ -13,9 +13,10 @@ import os
 import time
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
+from urllib.parse import quote
 
 from .client import SessionExpiredError
-from .engine import request_interval, split_key, stat_interval_seconds
+from .engine import decode_stat_keys, request_interval, split_key, stat_interval_seconds
 from .oie_csv import TableWriter
 
 #: The milliseconds one UTC day holds; every unit is exactly this long.
@@ -228,3 +229,37 @@ def run_metric_units(client: Any, plan: Dict[str, Any], directory: str,
             break
     return {"done": done, "failed": failed, "not_attempted": not_attempted,
             "samples": samples}
+
+
+def discover_stat_keys(client: Any, object_id: str, directory: str) -> Optional[List[str]]:
+    """The stat keys one object lists, saved to ``directory/statkeys/<id>.json``.
+
+    One GET /resources/{id}/statkeys per object, decoded with ``decode_stat_keys``
+    and saved atomically. An existing file is read and no request is made. A
+    malformed answer or any HTTP error is None with no file left; a session
+    expiry is raised, never swallowed.
+    """
+    target = os.path.join(directory, 'statkeys', object_id + '.json')
+    if os.path.exists(target):
+        try:
+            with open(target, encoding='utf-8') as handle:
+                return json.load(handle)
+        except (OSError, ValueError):
+            return None
+    tmp = target + '.tmp'
+    try:
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        answer = client._request('GET', '/resources/' + quote(object_id, safe='') + '/statkeys')
+        keys = decode_stat_keys(answer)
+        with open(tmp, 'w', encoding='utf-8') as handle:
+            json.dump(keys, handle)
+        os.replace(tmp, target)
+        return keys
+    except SessionExpiredError:
+        raise
+    except Exception:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        return None

@@ -822,3 +822,63 @@ def test_the_stray_end_sample_belongs_to_no_unit_and_the_next_day_starts_at_its_
         # five-minute buckets at bucket end minus 1 ms - not at the stray.
         assert rows_b[0]["timestamp"] == format_timestamp(second["begin"] + 299999)
         session.logout()
+
+
+# ---------------------------------------------------------------------------
+# Batch part 3: key discovery and coverage rows.
+# ---------------------------------------------------------------------------
+
+
+def _statkeys_calls(calls):
+    return [call for call in calls if call[1].endswith('/statkeys')]
+
+
+def test_discover_stat_keys_requests_once_then_reads_the_saved_file(tmp_path):
+    """Step 1: one GET per object, saved atomically to statkeys/<id>.json; a
+    second discovery reads the file and makes no request."""
+    from ops_metric_harvest.oie_batch import discover_stat_keys
+    with serve_fixture() as (url, fixture, calls, control):
+        session = Session(url, retries=1)
+        session.login('invented-operator', 'invented-password', 'Local Users')
+        obj = _vm_object(session)
+        mark = len(calls)
+        keys = discover_stat_keys(session.client, obj["identifier"], str(tmp_path))
+        assert isinstance(keys, list) and "cpu|usage_average" in keys
+        assert len(_statkeys_calls(calls[mark:])) == 1
+        saved = tmp_path / 'statkeys' / (obj["identifier"] + '.json')
+        assert json.loads(saved.read_text(encoding='utf-8')) == keys
+        # No .tmp remains: the save was tmp-then-rename.
+        assert sorted(os.listdir(tmp_path / 'statkeys')) == [saved.name]
+        mark = len(calls)
+        again = discover_stat_keys(session.client, obj["identifier"], str(tmp_path))
+        assert again == keys
+        assert _statkeys_calls(calls[mark:]) == []  # read from the file, no request
+        session.logout()
+
+
+def test_discover_failures_return_none_and_leave_no_file(tmp_path):
+    """Step 1.3: a malformed answer or any HTTP error is None with no file -
+    never a raise, except a session expiry, which is raised."""
+    from ops_metric_harvest.client import SessionExpiredError
+    from ops_metric_harvest.oie_batch import discover_stat_keys
+    with serve_fixture() as (url, fixture, calls, control):
+        session = Session(url, retries=1)
+        session.login('invented-operator', 'invented-password', 'Local Users')
+        obj = _vm_object(session)
+        # A malformed answer: the wrapper holds no list.
+        control['override'] = (lambda method, path, body: path.endswith('/statkeys'),
+                               {"stat-key": "not-a-list"})
+        assert discover_stat_keys(session.client, obj["identifier"], str(tmp_path)) is None
+        assert not (tmp_path / 'statkeys').exists() or list((tmp_path / 'statkeys').iterdir()) == []
+        control['override'] = None
+        # An HTTP error: 403 is never retried.
+        control['failure'] = (lambda method, path, body: path.endswith('/statkeys'),
+                              403, 'Forbidden')
+        assert discover_stat_keys(session.client, obj["identifier"], str(tmp_path)) is None
+        assert not (tmp_path / 'statkeys').exists() or list((tmp_path / 'statkeys').iterdir()) == []
+        # A session expiry is raised, not swallowed.
+        control['failure'] = (lambda method, path, body: path.endswith('/statkeys'),
+                              401, 'Unauthorized')
+        with pytest.raises(SessionExpiredError):
+            discover_stat_keys(session.client, obj["identifier"], str(tmp_path))
+        session.logout()
