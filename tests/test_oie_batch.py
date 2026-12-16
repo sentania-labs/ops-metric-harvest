@@ -3141,6 +3141,40 @@ def test_the_run_publishes_a_validated_zip(clustered, tmp_path, capsys, monkeypa
     assert len(metrics) - 1 == sidecar_rows
 
 
+def test_the_manifest_carries_when_the_run_started_and_finished(clustered, tmp_path, capsys,
+                                                                monkeypatch):
+    """Finding 12: the manifest's run_info carries run_started_at (captured
+    before sign-in) and run_finished_at (when the last unit finished), both
+    in the contract's timestamp format."""
+    import re
+    from datetime import datetime, timezone
+    import zipfile
+    from ops_metric_harvest import cli
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    out = tmp_path / 'harvest'
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    started_before = datetime.now(timezone.utc)
+    code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
+                     'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
+                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     '--days', '1', '--name', 'harvest'])
+    captured = capsys.readouterr()
+    assert code == 0, captured.out + captured.err
+    with zipfile.ZipFile(out / 'harvest.zip') as archive:
+        manifest = json.loads(archive.read("manifest.json"))
+    pattern = r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$"
+    assert re.match(pattern, manifest["run_started_at"])
+    assert re.match(pattern, manifest["run_finished_at"])
+    started = datetime.strptime(manifest["run_started_at"], "%Y-%m-%dT%H:%M:%S.%fZ") \
+        .replace(tzinfo=timezone.utc)
+    finished = datetime.strptime(manifest["run_finished_at"], "%Y-%m-%dT%H:%M:%S.%fZ") \
+        .replace(tzinfo=timezone.utc)
+    # The start is when the run began (just before this call), the finish
+    # when the last unit finished - never before the start.
+    assert started_before <= started <= finished <= datetime.now(timezone.utc)
+
+
 def test_the_read_me_lists_the_kinds_the_walk_passed_through(clustered, tmp_path, capsys,
                                                              monkeypatch):
     """Finding 3: the walk computes the omitted kinds itself, the run carries

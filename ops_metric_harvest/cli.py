@@ -221,6 +221,9 @@ def _run(args):
                                                  scope_provenance, walk_scope, write_provenance)
     from ops_metric_harvest.oie_scope import failure_line
 
+    # Finding 12: the run clock starts here, before any preflight and any
+    # sign-in; the manifest records it next to when the last unit finished.
+    run_started_at = int(time.time() * 1000)
     out, stem = args.out, args.name
     # Finding 8: a day count outside 1..366 is a one-line error before
     # anything happens - sign-in included.
@@ -384,6 +387,8 @@ def _run(args):
         summary['failed'] += prop_summary['failed']
         summary['not_attempted'] += prop_summary['not_attempted']
         summary['errors'].update(prop_summary['errors'])
+        # The last unit has finished here: the manifest records the moment.
+        run_finished_at = int(time.time() * 1000)
         print(f"units: {summary['done']} done, {summary['failed']} failed, "
               f"{summary['not_attempted']} not attempted; samples: {summary['samples']}"
               f"; discovery: {discovered} ok, {len(planned_objects) - discovered} failed")
@@ -407,7 +412,9 @@ def _run(args):
         expired = any(cause == 'expired' for cause in summary['errors'].values())
         try:
             result = package_run(out, stem, plan, prepared, selectors, rows,
-                                 expired=expired, secrets=secrets)
+                                 expired=expired, secrets=secrets,
+                                 run_started_at=run_started_at,
+                                 run_finished_at=run_finished_at)
         except Exception as exc:
             # Finding 8: a raise with an empty message still prints one line -
             # the exception's class name - never a traceback.

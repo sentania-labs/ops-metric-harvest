@@ -19,7 +19,7 @@ from urllib.parse import quote
 
 from .client import SessionExpiredError
 from .engine import decode_latest_property, decode_stat_keys, request_interval, split_key, stat_interval_seconds
-from .oie_csv import TableWriter, classify_property_value
+from .oie_csv import TableWriter, classify_property_value, format_timestamp
 
 #: The milliseconds one UTC day holds; every unit is exactly this long.
 DAY_MS = 86400000
@@ -884,7 +884,9 @@ def _record_zip_in_provenance(out: str, stem: str, result: Any) -> None:
 
 def package_run(out: str, stem: str, plan: Dict[str, Any], prepared: Dict[str, Any],
                 selectors: List[str], coverage_rows: List[Dict[str, Any]],
-                expired: bool = False, secrets: Optional[List[str]] = None) -> Any:
+                expired: bool = False, secrets: Optional[List[str]] = None,
+                run_started_at: Optional[int] = None,
+                run_finished_at: Optional[int] = None) -> Any:
     """Package a finished run into the deliverable ZIP; no network request.
 
     The whole run - the unit files, the scope files, the objects and the
@@ -911,6 +913,12 @@ def package_run(out: str, stem: str, plan: Dict[str, Any], prepared: Dict[str, A
                 "clusters": selectors,
                 "metric_units": len(plan.get("units") or []),
                 "property_units": len(plan.get("prop_units") or [])}
+    # When the run started (before sign-in) and when its last unit finished,
+    # in the contract's timestamp format.
+    if run_started_at is not None:
+        run_info["run_started_at"] = format_timestamp(run_started_at)
+    if run_finished_at is not None:
+        run_info["run_finished_at"] = format_timestamp(run_finished_at)
     with ExportWriter(out, stem, files=files, expanded=True, manifest=True,
                       run_info=run_info) as writer:
         run_dir = os.path.join(out, stem + ".run")
