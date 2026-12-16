@@ -354,8 +354,13 @@ def _run(args):
     if resume and not os.path.isfile(os.path.join(run_path, 'plan.json')):
         print(f'nothing to resume: {out}/{stem}.run has no plan.json.', file=sys.stderr)
         return 2
-    for name in (f'{stem}.zip', f'{stem}-PARTIAL.zip', f'{stem}-CANCELLED.zip',
-                 *(() if resume else (stem + INCOMPLETE_SUFFIX,))):
+    # Fix 1 (finding 4): a resume refuses only a COMPLETE package - the
+    # PARTIAL ZIP a stopped run published is the one package a resume
+    # REPLACES, so it no longer refuses the run.
+    refused = [f'{stem}.zip', f'{stem}-CANCELLED.zip']
+    if not resume:
+        refused += [f'{stem}-PARTIAL.zip', stem + INCOMPLETE_SUFFIX]
+    for name in refused:
         # lexists, not exists: a dangling symlink named STEM.zip still names
         # a path the package would publish over, so it refuses the run.
         if os.path.lexists(os.path.join(out, name)):
@@ -640,18 +645,47 @@ def _run(args):
         # A packaging raise is a one-line cause and exit 1; the run folder
         # stays exactly as it was.
         expired = any(cause == 'expired' for cause in summary['errors'].values())
+        # Fix 1 (finding 4): a resume REPLACES a stale PARTIAL package. The
+        # writer never overwrites, so the old file steps aside just before
+        # packaging and is deleted only once the new package is published -
+        # a COMPLETE result leaves the PARTIAL gone; a PARTIAL result again
+        # publishes over the freed name. A packaging that fails puts it back.
+        stale = os.path.join(out, stem + '-PARTIAL.zip')
+        hold = stale + '.superseded'
+        moved_aside = False
+        if resume and os.path.lexists(stale):
+            try:
+                if os.path.lexists(hold):
+                    os.unlink(hold)  # a crashed earlier resume's own leftover
+                os.rename(stale, hold)
+                moved_aside = True
+            except OSError as exc:
+                print(str(exc).splitlines()[0], file=sys.stderr)
+                return 1
         try:
             result = package_run(out, stem, plan, prepared, selectors, rows,
                                  expired=expired, secrets=secrets,
                                  run_started_at=run_started_at,
                                  run_finished_at=run_finished_at,
                                  sign_ins=sign_ins[0], resumed=resumed)
-        except Exception as exc:
+        except BaseException as exc:
+            if moved_aside:
+                try:
+                    os.rename(hold, stale)
+                except OSError:
+                    pass
+            if isinstance(exc, KeyboardInterrupt):
+                raise
             # Finding 8: a raise with an empty message still prints one line -
             # the exception's class name - never a traceback.
             lines = str(exc).splitlines()
             print(lines[0] if lines and lines[0] else exc.__class__.__name__, file=sys.stderr)
             return 1
+        if moved_aside:
+            try:
+                os.unlink(hold)
+            except OSError:
+                pass
         print(f'packaged: {result.path} ({result.status})')
         # Step 3.6, step 4: exit 0 only on a complete scope with no failed or
         # denied row; empty and unsupported rows are findings, not failures.

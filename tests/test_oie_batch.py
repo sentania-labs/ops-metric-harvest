@@ -4577,9 +4577,10 @@ def test_a_plan_without_the_new_recorded_fields_still_resumes(clustered, tmp_pat
 
 def test_resume_refuses_an_existing_package_and_clears_a_dead_packaging(clustered, tmp_path,
                                                                         capsys, monkeypatch):
-    """Rule 6 (and 11d): a resume refuses an existing ZIP or PARTIAL ZIP, and
-    removes a STEM.incomplete left by packaging that died - that junk never
-    blocks the resume's own packaging, and a run resumed twice counts twice."""
+    """Rule 6 (and 11d): a resume refuses an existing COMPLETE ZIP - a PARTIAL
+    ZIP is the one package a resume REPLACES (fix 1) - and removes a
+    STEM.incomplete left by packaging that died: that junk never blocks the
+    resume's own packaging, and a run resumed twice counts twice."""
     import zipfile
     from ops_metric_harvest import cli
     import ops_metric_harvest.oie_batch as oie_batch
@@ -4588,13 +4589,13 @@ def test_resume_refuses_an_existing_package_and_clears_a_dead_packaging(clustere
     run_cmd = _cancelled_run(clustered, tmp_path, monkeypatch)
     out = tmp_path / 'harvest'
     capsys.readouterr()
-    # An existing PARTIAL ZIP refuses the resume, naming the file.
-    (out / 'harvest-PARTIAL.zip').write_bytes(b'not really a zip')
+    # An existing COMPLETE ZIP refuses the resume, naming the file.
+    (out / 'harvest.zip').write_bytes(b'not really a zip')
     code = cli.main([*run_cmd, '--resume'])
     captured = capsys.readouterr()
     assert code == 1
-    assert 'harvest-PARTIAL.zip' in (captured.out + captured.err)
-    (out / 'harvest-PARTIAL.zip').unlink()
+    assert 'harvest.zip' in (captured.out + captured.err)
+    (out / 'harvest.zip').unlink()
     # A packaging that dies the way a real one does on Ctrl-C: it leaves its
     # STEM.incomplete behind and the resume exits 1 with the one-line cause.
     real_package = oie_batch.package_run
@@ -4757,3 +4758,85 @@ def test_a_corrupted_unit_is_fetched_again_on_resume(clustered, tmp_path, capsys
     assert all(unit_is_done(unit, str(units_dir)) for unit in plan['units'])
     with zipfile.ZipFile(tmp_path / 'harvest' / 'harvest.zip') as archive:
         assert json.loads(archive.read('manifest.json'))['status'] == 'COMPLETE'
+
+
+def test_a_partial_package_is_resumed_and_replaced(clustered, tmp_path, capsys, monkeypatch):
+    """Fix 1 (finding 4): a run that published STEM-PARTIAL.zip - an expiry
+    that could not recover - CAN be resumed; --resume refuses only a COMPLETE
+    ZIP. The resume refetches the units that are not done and packages again:
+    STEM.zip appears, STEM-PARTIAL.zip is gone afterwards, and every data
+    member is byte-identical to an uninterrupted run."""
+    import datetime as dt
+    import time
+    import zipfile
+    from ops_metric_harvest import cli
+    import ops_metric_harvest.oie_headless as oie_headless
+    import ops_metric_harvest.oie_scope as oie_scope
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    metrics = _metrics_file(tmp_path)
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    monkeypatch.setattr(time, 'time', lambda: EPOCH_MS / 1000)
+
+    class FrozenDatetime(dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return dt.datetime.fromtimestamp(EPOCH_MS / 1000, tz or dt.timezone.utc)
+
+    monkeypatch.setattr(oie_headless, 'datetime', FrozenDatetime)
+    monkeypatch.setattr(oie_scope, 'datetime', FrozenDatetime)
+
+    def run_cmd(out_name):
+        return ['run', '--server', url, '--user', USER, '--password-env',
+                'OMH_TEST_PASSWORD', '--out', str(tmp_path / out_name), '--metrics',
+                metrics, '--cluster', 'vc-harbor-01/Quay-A', '--days', '2',
+                '--name', 'harvest']
+
+    # Run A: uninterrupted, all the way to a COMPLETE ZIP.
+    assert cli.main(run_cmd('whole')) == 0
+    capsys.readouterr()
+    # Run B: the SECOND stats query expires and the healing sign-in is
+    # refused, so the run ends in a PARTIAL package and exits 1.
+    seen = []
+
+    def expire_on_the_second_query(method, path, body):
+        if path == '/resources/stats/query':
+            seen.append(body)
+            if len(seen) == 2:
+                control['expire_after'] = 0    # this request 401s
+                control['refuse_sign_in'] = True
+        return 0
+
+    control['delay'] = expire_on_the_second_query
+    try:
+        code = cli.main(run_cmd('broken'))
+    finally:
+        control['delay'] = 0
+        control['expire_after'] = None
+        control['expire_served'] = 0
+        control['expire_done'] = False
+        control['refuse_sign_in'] = False
+    captured = capsys.readouterr()
+    broken = tmp_path / 'broken'
+    assert code == 1, captured.out + captured.err
+    assert (broken / 'harvest-PARTIAL.zip').exists()
+    assert not (broken / 'harvest.zip').exists()
+    # The resume: the server healthy again, the PARTIAL is replaced.
+    capsys.readouterr()
+    code = cli.main([*run_cmd('broken'), '--resume'])
+    captured = capsys.readouterr()
+    assert code == 0, captured.out + captured.err
+    assert 'resuming: 1 units already done, 3 to fetch.' in captured.out.splitlines()
+    assert (broken / 'harvest.zip').exists()
+    assert not (broken / 'harvest-PARTIAL.zip').exists()
+    assert not (broken / 'harvest-PARTIAL.zip.superseded').exists()
+    # Every data member is what the uninterrupted run holds.
+    with zipfile.ZipFile(tmp_path / 'whole' / 'harvest.zip') as whole, \
+            zipfile.ZipFile(broken / 'harvest.zip') as resumed:
+        assert whole.namelist() == resumed.namelist()
+        for name in whole.namelist():
+            if name != 'manifest.json':
+                assert whole.read(name) == resumed.read(name), name
+        manifest = json.loads(resumed.read('manifest.json'))
+        assert manifest['status'] == 'COMPLETE'
+        assert manifest['resumed'] == 1
