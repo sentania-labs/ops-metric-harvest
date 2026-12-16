@@ -488,7 +488,10 @@ def _run(args):
                 print(f'nothing to resume: {out}/{stem}.run has no saved scope record.',
                       file=sys.stderr)
                 return 2
-            run_started_at = int(plan['run_started_at'])
+            # Rule 9: the ORIGINAL start time the plan froze, when it froze
+            # one; a plan without it packages without one.
+            frozen_start = plan.get('run_started_at')
+            run_started_at = int(frozen_start) if frozen_start is not None else None
             # Rules 4 and 5: temp files from the interrupted attempt go
             # first, then every unit to fetch again starts from nothing.
             clear_temp_files(units_dir)
