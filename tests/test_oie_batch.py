@@ -705,7 +705,11 @@ def test_an_early_failure_writes_failed_provenance_exactly_as_scope_does(cluster
     provenance = json.loads((out / 'harvest.provenance.json').read_text(encoding='utf-8'))
     assert provenance['scope_status'] == 'FAILED'
     assert provenance['scope_details'] and all(line for line in provenance['scope_details'])
-    # And a failed sign-in records FAILED too, as in `scope`.
+    # Finding 4: the FAILED record carries the run's sign-in count - here,
+    # the one sign-in the run made before the inventory request failed.
+    assert provenance['sign_ins'] == 1
+    # And a failed sign-in records FAILED too, as in `scope`, with no
+    # sign-in counted.
     control['failure'] = ('/auth/token/acquire', 401, 'Unauthorized')
     out2 = tmp_path / 'signin'
     code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
@@ -717,6 +721,7 @@ def test_an_early_failure_writes_failed_provenance_exactly_as_scope_does(cluster
     provenance = json.loads((out2 / 'harvest.provenance.json').read_text(encoding='utf-8'))
     assert provenance['scope_status'] == 'FAILED'
     assert provenance['scope_details'] == ['sign-in failed']
+    assert provenance['sign_ins'] == 0
 
 
 # ---------------------------------------------------------------------------
@@ -1841,6 +1846,97 @@ def test_a_discovery_replay_that_returns_nothing_earns_no_further_sign_in(
     # The run failed, exactly as an unrepaired expiry did.
     with open(out / 'harvest.provenance.json', encoding='utf-8') as handle:
         assert json.load(handle)['scope_status'] == 'FAILED'
+
+
+def test_a_refused_discovery_sign_in_reports_the_original_expiry(clustered, tmp_path, capsys,
+                                                                 monkeypatch):
+    """Finding 4: a discovery sign-in that is refused must not replace the
+    expiry - the run reports the ORIGINAL expired discovery request, as the
+    run without relogin did, and the FAILED record carries the sign-ins."""
+    from ops_metric_harvest import cli
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    seen = []
+
+    def hook(method, path, body):
+        if path.startswith('/resources/') and path.endswith('/statkeys'):
+            seen.append(path)
+            if len(seen) == 1:
+                control['expire_after'] = 0
+                control['refuse_sign_in'] = True
+        return 0
+
+    control['delay'] = hook
+    out = tmp_path / 'harvest'
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    try:
+        code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
+                         'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
+                         _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                         '--days', '2', '--name', 'harvest'])
+    finally:
+        control['delay'] = 0
+        control['expire_after'] = None
+        control['expire_served'] = 0
+        control['expire_done'] = False
+        control['refuse_sign_in'] = False
+    captured = capsys.readouterr()
+    assert code == 1
+    # The note names the expired discovery GET, never the sign-in POST.
+    assert '/statkeys' in captured.err
+    assert '/auth/token/acquire' not in captured.err
+    # The refused sign-in is not a sign-in: no line was printed.
+    assert 'Session expired; signed in again.' not in captured.out
+    with open(out / 'harvest.provenance.json', encoding='utf-8') as handle:
+        prov = json.load(handle)
+    assert prov['scope_status'] == 'FAILED'
+    assert prov['sign_ins'] == 1
+
+
+def test_a_discovery_replay_that_expires_again_records_both_sign_ins(clustered, tmp_path,
+                                                                     capsys, monkeypatch):
+    """Finding 4, the other path: the healing sign-in succeeds and the replay
+    expires again - the run reports the expiry and the FAILED record counts
+    both sign-ins the run made."""
+    from ops_metric_harvest import cli
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    seen = []
+
+    def hook(method, path, body):
+        if path.startswith('/resources/') and path.endswith('/statkeys'):
+            seen.append(path)
+            if len(seen) == 1:
+                control['expire_after'] = 0
+            elif len(seen) == 2:
+                # The replay of the same request expires again.
+                control['expire_served'] = 0
+                control['expire_done'] = False
+                control['expire_after'] = 0
+        return 0
+
+    control['delay'] = hook
+    out = tmp_path / 'harvest'
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    try:
+        code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
+                         'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
+                         _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                         '--days', '2', '--name', 'harvest'])
+    finally:
+        control['delay'] = 0
+        control['expire_after'] = None
+        control['expire_served'] = 0
+        control['expire_done'] = False
+    captured = capsys.readouterr()
+    assert code == 1
+    # The healing sign-in happened, and its one line was printed.
+    assert 'Session expired; signed in again.' in captured.out
+    assert '/statkeys' in captured.err
+    with open(out / 'harvest.provenance.json', encoding='utf-8') as handle:
+        prov = json.load(handle)
+    assert prov['scope_status'] == 'FAILED'
+    assert prov['sign_ins'] == 2
 
 
 def test_an_expiry_midway_through_the_metrics_phase_recovers_and_completes(

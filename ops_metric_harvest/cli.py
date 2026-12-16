@@ -124,17 +124,20 @@ def _clear_stale_scope_files(directory, names=('relationships.csv', 'roots.csv',
             pass
 
 
-def _write_failed_provenance(args, selectors, note):
+def _write_failed_provenance(args, selectors, note, sign_ins=None):
     """A provenance.json that says FAILED, for a run that never completed.
 
     The record is named for the run (``STEM.provenance.json``): a failed run
-    never overwrites another run's record in the shared OUT.
+    never overwrites another run's record in the shared OUT. ``sign_ins`` is
+    the run's sign-in count when it has one - a failed run records the
+    sign-ins it made, the first one included, exactly as a finished run's
+    provenance does.
     """
     from ops_metric_harvest.oie_headless import write_provenance
     # `run` names the record for itself; `scope` has no --name and keeps the
     # plain provenance.json.
     stem = getattr(args, "name", None)
-    write_provenance(args.out, {
+    record = {
         "tool_version": __version__,
         "server": args.server,
         "operations": None,
@@ -145,7 +148,11 @@ def _write_failed_provenance(args, selectors, note):
         "failed_clusters": [],
         "inferred_hosts": [],
         "objects": [],
-    }, file_name=f'{stem}.provenance.json' if stem else 'provenance.json')
+    }
+    if sign_ins is not None:
+        record["sign_ins"] = sign_ins
+    write_provenance(args.out, record,
+                     file_name=f'{stem}.provenance.json' if stem else 'provenance.json')
 
 
 def _scope(args):
@@ -327,17 +334,18 @@ def _run(args):
     client = _connect(args)
     if client is None:
         # Finding 9: as `scope` does, a sign-in failure still records FAILED.
-        # No run folder exists yet: a failed attempt blocks no retry.
-        _write_failed_provenance(args, selectors, 'sign-in failed')
+        # No run folder exists yet: a failed attempt blocks no retry. The
+        # record counts the sign-ins the run made: none.
+        _write_failed_provenance(args, selectors, 'sign-in failed', sign_ins=0)
         return 1
+    # The run's one sign-in per expiry: held credentials, no prompt, and the
+    # count that every provenance record - FAILED or packaged - carries.
+    sign_ins = [1]
     try:
         # Finding 3: the server may reflect credentials back in its metadata.
         # Neither the password nor the held token survives into any file.
         secrets = [s for s in (getattr(client, 'token', None),
                                getattr(args, '_sign_in_password', None)) if s]
-        # The run's one sign-in per expiry: held credentials, no prompt, and
-        # the count that the provenance and the manifest record.
-        sign_ins = [1]
         re_sign_in = _build_relogin(client, args, secrets, sign_ins)
         inventory, payloads = cluster_inventory(client)
         if selectors:
@@ -401,14 +409,19 @@ def _run(args):
         for object_id in planned_objects:
             try:
                 keys = discover_stat_keys(client, object_id, run_dir, secrets=secrets)
-            except SessionExpiredError:
+            except SessionExpiredError as expiry:
                 # The same treatment a unit gets: one sign-in and one replay
-                # of THIS object's discovery request. A refusal by the server,
-                # or a replay that expires again, travels on to the run's
-                # failure handling, exactly as an expiry did before.
+                # of THIS object's discovery request. A refusal by the server
+                # must not replace the expiry - the run reports the ORIGINAL
+                # expired request, exactly as a run without relogin did. A
+                # replay that expires again travels on to the run's failure
+                # handling the same way.
                 if not earned:
                     raise
-                re_sign_in()
+                try:
+                    re_sign_in()
+                except Exception:
+                    raise expiry from None
                 earned = False
                 keys = discover_stat_keys(client, object_id, run_dir, secrets=secrets)
             if keys is not None:
@@ -473,13 +486,14 @@ def _run(args):
         return 0 if complete and outcomes["failed"] == 0 and outcomes["denied"] == 0 else 1
     except ClusterSelectorError as exc:
         print(str(exc), file=sys.stderr)
-        # Finding 9: the record says FAILED, exactly as `scope` does.
-        _write_failed_provenance(args, selectors, str(exc))
+        # Finding 9: the record says FAILED, exactly as `scope` does, and
+        # counts the sign-ins the run made.
+        _write_failed_provenance(args, selectors, str(exc), sign_ins=sign_ins[0])
         return 1
     except OpsClientError as exc:
         note = failure_line(exc)
         print(note, file=sys.stderr)
-        _write_failed_provenance(args, selectors, note)
+        _write_failed_provenance(args, selectors, note, sign_ins=sign_ins[0])
         return 1
     finally:
         client.release_token()
