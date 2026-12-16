@@ -816,6 +816,14 @@ def _import_scope_rows(writer: Any, out: str) -> None:
             writer.root(**row)
 
 
+def _import_objects(writer: Any, prepared: Dict[str, Any]) -> None:
+    """One objects.csv row per kept scope object, in id order."""
+    for entry in prepared.get("object_details") or []:
+        writer.object(object_id=entry["id"], name=entry["name"],
+                      kind_key=entry["kind"], adapter_kind_key=entry["adapter_kind"],
+                      selected_as="found_under")
+
+
 def package_run(out: str, stem: str, plan: Dict[str, Any], prepared: Dict[str, Any],
                 selectors: List[str], coverage_rows: List[Dict[str, Any]],
                 expired: bool = False) -> Any:
@@ -845,4 +853,5 @@ def package_run(out: str, stem: str, plan: Dict[str, Any], prepared: Dict[str, A
             _import_units(writer, os.path.join(out, stem + ".run"), "properties.csv",
                           plan.get("prop_units"))
         _import_scope_rows(writer, out)
+        _import_objects(writer, prepared)
         return writer.finish("COMPLETE")

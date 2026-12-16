@@ -2666,3 +2666,25 @@ def test_the_package_carries_the_scope_rows_from_the_loose_files(tmp_path):
     loose_roots = (out / "roots.csv").read_text(encoding="utf-8").splitlines()
     assert rel == loose_rel
     assert roots == loose_roots
+
+
+def test_the_package_carries_one_object_row_per_kept_object(tmp_path):
+    """Rule 5: objects.csv holds one row per scope object_details object,
+    typed the way the writer requires."""
+    import zipfile
+    from ops_metric_harvest.oie_batch import package_run
+    out, _run_dir = _run_layout(tmp_path)
+    details = [{"id": VM_A, "name": "web-01.harbor.example",
+                "adapter_kind": "VirtualMachine", "kind": "VirtualMachine"},
+               {"id": VM_B, "name": "db-01.harbor.example",
+                "adapter_kind": "VirtualMachine", "kind": "VirtualMachine"}]
+    plan = {"units": [], "prop_units": [], "days": 1}
+    prepared = {"scope_status": "COMPLETE", "scope_details": [], "failed_clusters": [],
+                "object_details": details, "omitted_kinds": []}
+    result = package_run(str(out), "harvest", plan, prepared, [], [])
+    with zipfile.ZipFile(result.path) as archive:
+        rows = archive.read("objects.csv").decode("utf-8").splitlines()
+    assert manifest_rows(result.path)["objects.csv"] == 2
+    ids = [line.split(",")[0] for line in rows[1:]]
+    assert ids == [VM_A, VM_B]
+    assert any("web-01.harbor.example" in line for line in rows)
