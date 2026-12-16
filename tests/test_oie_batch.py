@@ -2941,6 +2941,30 @@ def test_the_run_publishes_a_validated_zip(clustered, tmp_path, capsys, monkeypa
     assert len(metrics) - 1 == sidecar_rows
 
 
+def test_the_read_me_lists_the_kinds_the_walk_passed_through(clustered, tmp_path, capsys,
+                                                             monkeypatch):
+    """Finding 3: the walk computes the omitted kinds itself, the run carries
+    them into the package, and the read-me lists them - the supervisor estate
+    holds a Namespace and a GuestCluster under Quay-A that no file names."""
+    import zipfile
+    from ops_metric_harvest import cli
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    out = tmp_path / 'harvest'
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
+                     'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
+                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     '--days', '1', '--name', 'harvest'])
+    captured = capsys.readouterr()
+    assert code == 0, captured.out + captured.err
+    with zipfile.ZipFile(out / 'harvest.zip') as archive:
+        readme = archive.read("README.txt").decode("utf-8")
+    assert "Traversed but not exported" in readme
+    assert "VMWARE/Namespace at depth 1: 1" in readme
+    assert "VMWARE/GuestCluster at depth 1: 1" in readme
+
+
 def test_a_failing_unit_yields_a_partial_zip_and_exit_one(clustered, tmp_path, capsys,
                                                          monkeypatch):
     """Rule 13: with one unit failing, the run publishes STEM-PARTIAL.zip and

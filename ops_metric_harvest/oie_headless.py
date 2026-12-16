@@ -627,10 +627,20 @@ def walk_scope(client: OpsClient, clusters: List[ClusterRow],
     for scope in scopes.values():
         for resource_id, obj in scope.objects.items():
             kept[resource_id] = obj
+    # Every omitted kind, aggregated across the scopes: the same line the
+    # desktop export writes, so the read-me can list them.
+    tally: Dict[tuple, int] = {}
+    for scope in scopes.values():
+        for o in scope.omitted_kinds:
+            key = (o.adapter_kind, o.resource_kind, o.depth)
+            tally[key] = tally.get(key, 0) + o.count
+    omitted_kinds = [f"{adapter}/{kind} at depth {depth}: {count}"
+                     for (adapter, kind, depth), count in sorted(tally.items())]
     return {"scope_status": status, "scope_details": details,
             "failed_clusters": failed_clusters, "scope_files": counts,
             "crosswalk": crosswalk_path, "inferred_hosts": inferred_hosts,
             "not_existing": not_existing,
+            "omitted_kinds": omitted_kinds,
             "objects": sorted({resource_id for scope in scopes.values()
                                for resource_id in scope.objects}),
             "object_details": [{"id": resource_id, "name": obj["name"],
