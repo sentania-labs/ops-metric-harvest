@@ -1484,3 +1484,102 @@ def test_build_plan_cuts_property_chunks_of_at_most_100():
     assert [len(unit["objects"]) for unit in units] == [100, 50]
     assert units[0]["objects"] == sorted(ids)[:100]
     assert units[1]["objects"] == sorted(ids)[100:]
+
+
+def _host_object(session):
+    inv = Inventory(session.client)
+    return next(o for o in inv.search('esx-harbor', kind='HostSystem'))
+
+
+def test_fetch_property_unit_writes_one_row_per_returned_pair(tmp_path):
+    """T1: a host answer with one string and one numeric property: two rows,
+    each with its own source timestamp. Unasked objects and keys are ignored."""
+    from ops_metric_harvest.oie_batch import fetch_property_unit
+    from ops_metric_harvest.oie_csv import validate_csv_file
+    with serve_fixture() as (url, fixture, calls, control):
+        session = Session(url, retries=1)
+        session.login('invented-operator', 'invented-password', 'Local Users')
+        host = _host_object(session)
+        control['override'] = (lambda method, path, body: path == '/resources/properties/latest/query',
+                               {"values": [
+                                   {"resourceId": host["identifier"],
+                                    "property-contents": {"property-content": [
+                                        {"statKey": "summary|hostname",
+                                         "timestamps": [EPOCH_MS], "values": ["host-alpha"]},
+                                        {"statKey": "summary|numCpuCore",
+                                         "timestamps": [EPOCH_MS + 60000], "data": [8.0]},
+                                        {"statKey": "summary|not-asked",
+                                         "timestamps": [EPOCH_MS], "values": ["no"]},
+                                    ]}},
+                                   {"resourceId": "00000000-9999-4999-8999-999999999999",
+                                    "property-contents": {"property-content": [
+                                        {"statKey": "summary|hostname",
+                                         "timestamps": [EPOCH_MS], "values": ["other-object"]},
+                                    ]}},
+                               ]})
+        unit = {"id": "props-HostSystem-001", "kind": "HostSystem",
+                "keys": ["summary|hostname", "summary|numCpuCore"],
+                "objects": [host["identifier"]]}
+        mark = len(calls)
+        sidecar = fetch_property_unit(session.client, unit, str(tmp_path), EPOCH_MS + 123456)
+        control['override'] = None
+        assert [call for call in calls[mark:]
+                if call[1] == '/resources/properties/latest/query'] == [
+            ('POST', '/resources/properties/latest/query')]
+        rows = _csv_rows(str(tmp_path), unit)
+        assert [(row["object_id"], row["property_key"], row["value"], row["value_kind"])
+                for row in rows] == [
+            (host["identifier"], "summary|hostname", "host-alpha", "text"),
+            (host["identifier"], "summary|numCpuCore", "8.0", "number"),
+        ]
+        from ops_metric_harvest.oie_csv import format_timestamp
+        assert [row["source_timestamp"] for row in rows] == [
+            format_timestamp(EPOCH_MS), format_timestamp(EPOCH_MS + 60000)]
+        assert all(row["observed_at"] == format_timestamp(EPOCH_MS + 123456) for row in rows)
+        assert all(row["pass"] == "1" and row["source_type"] == "" for row in rows)
+        # Step 2.4: the sidecar carries the tally, the digest, the size, the time
+        # and every written pair with its emptiness.
+        assert sidecar["rows"] == 2 and sidecar["response_bytes"] > 0
+        assert sidecar["sha256"] == hashlib.sha256(
+            open(os.path.join(str(tmp_path), unit["id"] + ".csv"), "rb").read()).hexdigest()
+        assert sidecar["pairs"] == [
+            {"object_id": host["identifier"], "key": "summary|hostname", "empty": False},
+            {"object_id": host["identifier"], "key": "summary|numCpuCore", "empty": False},
+        ]
+        assert sorted(os.listdir(tmp_path)) == [unit["id"] + ".csv", unit["id"] + ".json"]
+        # T4: the unit file is a valid properties.csv.
+        assert validate_csv_file(os.path.join(str(tmp_path), unit["id"] + ".csv"),
+                                 file_name="properties.csv") == 2
+        session.logout()
+
+
+def test_fetch_property_unit_absent_objects_write_nothing_and_bad_answers_fail(tmp_path):
+    """Step 2.5 and T2's fetch side: an absent object simply writes no rows; an
+    answer that is not an object with a "values" list leaves no file."""
+    from ops_metric_harvest.oie_batch import fetch_property_unit
+    with serve_fixture() as (url, fixture, calls, control):
+        session = Session(url, retries=1)
+        session.login('invented-operator', 'invented-password', 'Local Users')
+        host = _host_object(session)
+        unit = {"id": "props-HostSystem-001", "kind": "HostSystem",
+                "keys": ["summary|hostname"], "objects": [host["identifier"]]}
+        # The object is simply absent from values[].
+        control['override'] = (lambda method, path, body: path == '/resources/properties/latest/query',
+                               {"values": []})
+        sidecar = fetch_property_unit(session.client, unit, str(tmp_path), EPOCH_MS)
+        control['override'] = None
+        assert sidecar["rows"] == 0 and sidecar["pairs"] == []
+        assert _csv_rows(str(tmp_path), unit) == []
+        # A missing or wrong-shaped envelope is a failed unit: nothing remains
+        # of the unit it fetches.
+        control['override'] = (lambda method, path, body: path == '/resources/properties/latest/query',
+                               {"unexpected": []})
+        failed_dir = tmp_path / 'failed'
+        failed_dir.mkdir()
+        with pytest.raises(ValueError):
+            fetch_property_unit(session.client, unit, str(failed_dir), EPOCH_MS)
+        control['override'] = None
+        assert os.listdir(failed_dir) == []
+        assert sorted(n for n in os.listdir(tmp_path) if n != 'failed') == [
+            unit["id"] + ".csv", unit["id"] + ".json"]
+        session.logout()

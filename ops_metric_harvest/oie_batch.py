@@ -16,8 +16,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import quote
 
 from .client import SessionExpiredError
-from .engine import decode_stat_keys, request_interval, split_key, stat_interval_seconds
-from .oie_csv import TableWriter
+from .engine import decode_latest_property, decode_stat_keys, request_interval, split_key, stat_interval_seconds
+from .oie_csv import TableWriter, classify_property_value
 
 #: The milliseconds one UTC day holds; every unit is exactly this long.
 DAY_MS = 86400000
@@ -203,6 +203,71 @@ def fetch_metric_unit(client: Any, unit: Dict[str, Any], directory: str) -> Dict
         # Item 9: the answer's size and the request's time ride in the sidecar,
         # outside the CSV, so neither changes its sha256. The client hands back
         # the parsed answer, so the size is its JSON encoding.
+        sidecar = {"rows": writer.rows, "sha256": digest, "pairs": pairs,
+                   "response_bytes": len(json.dumps(answer).encode("utf-8")),
+                   "seconds": seconds}
+        with open(json_tmp, "w", encoding="utf-8") as handle:
+            json.dump(sidecar, handle, sort_keys=True)
+            handle.write("\n")
+        os.replace(csv_tmp, csv_path)
+        os.replace(json_tmp, json_path)
+        return sidecar
+    except BaseException:
+        # No half-unit: nothing for this unit remains, whatever went wrong.
+        for path in (csv_path, json_path, csv_tmp, json_tmp):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        raise
+
+
+def fetch_property_unit(client: Any, unit: Dict[str, Any], directory: str,
+                        observed_at: Any) -> Dict[str, Any]:
+    """Fetch one property unit and write it: ``<unit>.csv``, then ``<unit>.json``
+    last.
+
+    Exactly one POST /resources/properties/latest/query. One properties.csv row
+    per (requested object, requested key) that came back, with the value the
+    LAST element of the entry's ``values`` or ``data`` carries; unasked objects
+    and keys are ignored and an absent object simply has no rows. The sidecar
+    JSON is the done marker; on any exception no file for the unit remains.
+    Returns the sidecar.
+    """
+    body = {"resourceIds": list(unit["objects"]), "propertyKeys": list(unit["keys"])}
+    stem = os.path.join(directory, unit["id"])
+    csv_tmp, json_tmp, csv_path, json_path = stem + ".csv.tmp", stem + ".json.tmp", stem + ".csv", stem + ".json"
+    try:
+        started = time.perf_counter()
+        answer = client._request("POST", "/resources/properties/latest/query", body=body)
+        seconds = time.perf_counter() - started
+        # Only {"values": [...]} is a latest-property answer: a missing or
+        # wrong-shaped envelope is a failed unit. {"values": []} is empty.
+        if not isinstance(answer, dict) or not isinstance(answer.get("values"), list):
+            raise ValueError('The latest-property answer is not an object with a "values" list')
+        wanted_ids, wanted_keys = set(unit["objects"]), set(unit["keys"])
+        written: Dict[Tuple[str, str], Tuple[Any, Any]] = {}
+        for row in answer["values"]:
+            identifier = row.get("resourceId")
+            if identifier not in wanted_ids:
+                continue
+            for entry in (row.get("property-contents") or {}).get("property-content") or []:
+                key = entry.get("statKey")
+                if key not in wanted_keys:
+                    continue
+                value, stamp = decode_latest_property(entry)
+                written[(identifier, key)] = (value, stamp)
+        writer = TableWriter("properties.csv", csv_tmp)
+        pairs: List[Dict[str, Any]] = []
+        for (identifier, key) in sorted(written):
+            value, stamp = written[(identifier, key)]
+            kind, _text = classify_property_value(value)
+            writer.write(**{"pass": 1, "object_id": identifier, "property_key": key,
+                            "value": value, "source_type": "", "observed_at": observed_at,
+                            "source_timestamp": stamp})
+            pairs.append({"object_id": identifier, "key": key,
+                          "empty": kind in ("null", "empty")})
+        digest = writer.close()
         sidecar = {"rows": writer.rows, "sha256": digest, "pairs": pairs,
                    "response_bytes": len(json.dumps(answer).encode("utf-8")),
                    "seconds": seconds}
