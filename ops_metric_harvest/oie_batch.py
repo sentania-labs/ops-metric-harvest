@@ -28,6 +28,9 @@ SAMPLES_PER_DAY = 288
 #: The one cadence the batch fetches: five-minute AVG.
 INTERVAL_SECONDS = 300
 
+#: The chunk size of a property unit: one latest-property POST per chunk.
+PROP_CAP = 100
+
 
 def load_metric_fields(path: str) -> Dict[str, List[str]]:
     """``{kind: [stat keys]}`` from a CSV headed ``ResourceKind,statKeys``.
@@ -62,13 +65,18 @@ def load_metric_fields(path: str) -> Dict[str, List[str]]:
 
 
 def build_plan(objects: List[Dict[str, Any]], fields: Dict[str, List[str]], now_ms: int,
-               days: int = 30, sample_budget: int = 200000) -> Dict[str, Any]:
+               days: int = 30, sample_budget: int = 200000,
+               property_fields: Optional[Dict[str, List[str]]] = None) -> Dict[str, Any]:
     """The whole fetch as plain data: no network, no clock, no files.
 
     ``objects`` are ``{"id", "adapter_kind", "kind"}`` records and ``fields`` maps
     a kind to its stat keys. The window is ``days`` UTC days ending at ``now_ms``
     rounded down to midnight. Objects of one kind sort by id and cut into chunks
     small enough for the sample budget; each kind-day-chunk is one unit.
+
+    ``property_fields``, when given, maps a kind to its property keys and adds
+    one unit per kind-chunk of at most 100 objects to ``prop_units``, after all
+    the metric units. With no property_fields the plan has no ``prop_units``.
     """
     end = now_ms - now_ms % DAY_MS
     begin = end - days * DAY_MS
@@ -99,8 +107,24 @@ def build_plan(objects: List[Dict[str, Any]], fields: Dict[str, List[str]], now_
                     "keys": list(keys),
                     "objects": list(chunk),
                 })
-    return {"begin": begin, "end": end, "days": days, "sample_budget": sample_budget,
+    plan = {"begin": begin, "end": end, "days": days, "sample_budget": sample_budget,
             "kinds": kinds, "units": units}
+    prop_units: List[Dict[str, Any]] = []
+    for kind in sorted(property_fields or {}):
+        keys = list(property_fields[kind] or [])
+        ids = sorted(set(by_kind.get(kind) or []))
+        if not keys or not ids:
+            continue
+        for number, index in enumerate(range(0, len(ids), PROP_CAP), start=1):
+            prop_units.append({
+                "id": f"props-{kind}-{number:03d}",
+                "kind": kind,
+                "keys": keys,
+                "objects": ids[index:index + PROP_CAP],
+            })
+    if prop_units:
+        plan["prop_units"] = prop_units
+    return plan
 
 
 def fetch_metric_unit(client: Any, unit: Dict[str, Any], directory: str) -> Dict[str, Any]:

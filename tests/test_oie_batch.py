@@ -1445,3 +1445,42 @@ def test_run_coverage_says_session_expired_after_a_401_on_a_stats_query(clustere
         coverage = list(csv.DictReader(handle))
     assert coverage and all(row["outcome"] == "failed" and row["detail"] == "session expired"
                             for row in coverage)
+
+
+# ---------------------------------------------------------------------------
+# Batch part 4: latest properties.
+# ---------------------------------------------------------------------------
+
+
+def test_build_plan_adds_property_units_after_every_metric_unit():
+    """Step 1: property units come after all metric units, and with no
+    property_fields the plan is byte-identical to before."""
+    objects = _objects("a", "b")
+    fields = {"VirtualMachine": ["cpu|usage_average"]}
+    plain = build_plan(objects, fields, EPOCH_MS, days=2)
+    assert "prop_units" not in plain
+    plan = build_plan(objects, fields, EPOCH_MS, days=2,
+                      property_fields={"VirtualMachine": ["summary|hostname"]})
+    assert plan["units"] == plain["units"]  # the metric units are untouched
+    assert plan["prop_units"] == [
+        {"id": "props-VirtualMachine-001", "kind": "VirtualMachine",
+         "keys": ["summary|hostname"], "objects": ["a", "b"]}]
+    # No keys or no objects plans nothing, as the metric units do.
+    empty = build_plan(objects, fields, EPOCH_MS, days=2,
+                       property_fields={"VirtualMachine": [], "HostSystem": ["x"]})
+    assert "prop_units" not in empty
+
+
+def test_build_plan_cuts_property_chunks_of_at_most_100():
+    """Step 1.1: objects sort by id and cut into chunks of at most 100; the
+    unit id is props-<kind>-<chunk number, 3 digits>."""
+    ids = [f"obj-{n:03d}" for n in range(150)]
+    plan = build_plan(_objects(*ids), {"VirtualMachine": ["cpu|usage_average"]},
+                      EPOCH_MS, days=1,
+                      property_fields={"VirtualMachine": ["summary|hostname"]})
+    units = plan["prop_units"]
+    assert [unit["id"] for unit in units] == ["props-VirtualMachine-001",
+                                              "props-VirtualMachine-002"]
+    assert [len(unit["objects"]) for unit in units] == [100, 50]
+    assert units[0]["objects"] == sorted(ids)[:100]
+    assert units[1]["objects"] == sorted(ids)[100:]
