@@ -208,7 +208,9 @@ def serve_fixture(size='small', delay=0, ssl_context=None, version="9.1.2"):
                     data['type'] = 'Error'
             override = control['override']
             if override and override[0](self.command, path, body):
-                data = override[1]
+                # The answer may be a callable of the request body, so a test
+                # can echo identifiers back into the answer.
+                data = override[1](body) if callable(override[1]) else override[1]
             # A real server sometimes answers a statKey in a different letter
             # case than was asked; the opt-in mangle reproduces that.
             if status == 200 and control['case_mangle'] and path == '/resources/properties/latest/query':

@@ -1797,3 +1797,41 @@ def test_two_asked_keys_differing_only_by_case_each_take_their_answer(tmp_path):
         control['case_mangle'] = None
         rows = _csv_rows(str(tmp_path), unit)
         assert sorted(row["property_key"] for row in rows) == ["Summary|hostname", "summary|hostname"]
+
+
+def test_run_redacts_held_credentials_from_property_values(clustered, tmp_path, capsys,
+                                                           monkeypatch):
+    """Finding 1: a property value echoing the sign-in password or the session
+    token is written with those occurrences replaced by [REDACTED], exactly as
+    the plan and the provenance already are."""
+    from ops_metric_harvest import cli
+    from ops_metric_harvest.oie_fixtures import EPOCH_MS, FIXTURE_TOKEN
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+
+    def tainted(body):
+        identifier = (body.get('resourceIds') or [None])[0]
+        return {"values": [{"resourceId": identifier,
+                            "property-contents": {"property-content": [
+                                {"statKey": "summary|hostname", "timestamps": [EPOCH_MS],
+                                 "values": [f"host {USER} holds {PASSWORD} and {FIXTURE_TOKEN}"]}]}}]}
+    control['override'] = (lambda method, path, request_body:
+                           path == '/resources/properties/latest/query', tainted)
+    out = tmp_path / 'harvest'
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    props = os.path.join(str(tmp_path), 'properties.csv')
+    with open(props, 'w', encoding='utf-8') as handle:
+        handle.write('ResourceKind,propertyKeys\nVirtualMachine,summary|hostname\n')
+    code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
+                     'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
+                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     '--days', '1', '--name', 'harvest', '--properties', props])
+    control['override'] = None
+    captured = capsys.readouterr()
+    assert code == 0, captured.out + captured.err
+    written = ''
+    for name in os.listdir(out / 'harvest.run' / 'units'):
+        if name.startswith('props-') and name.endswith('.csv'):
+            written += open(out / 'harvest.run' / 'units' / name, encoding='utf-8').read()
+    assert '[REDACTED]' in written
+    assert PASSWORD not in written and FIXTURE_TOKEN not in written

@@ -225,14 +225,16 @@ def fetch_metric_unit(client: Any, unit: Dict[str, Any], directory: str) -> Dict
 
 
 def fetch_property_unit(client: Any, unit: Dict[str, Any], directory: str,
-                        observed_at: Any) -> Dict[str, Any]:
+                        observed_at: Any, secrets: Optional[List[str]] = None) -> Dict[str, Any]:
     """Fetch one property unit and write it: ``<unit>.csv``, then ``<unit>.json``
     last.
 
     Exactly one POST /resources/properties/latest/query. One properties.csv row
     per (requested object, requested key) that came back, with the value the
     LAST element of the entry's ``values`` or ``data`` carries; unasked objects
-    and keys are ignored and an absent object simply has no rows. The sidecar
+    and keys are ignored and an absent object simply has no rows. Any held
+    credential in ``secrets`` is replaced by [REDACTED] inside a written value,
+    the same redaction the plan and the provenance get. The sidecar
     JSON is the done marker; on any exception no file for the unit remains.
     Returns the sidecar.
     """
@@ -272,7 +274,12 @@ def fetch_property_unit(client: Any, unit: Dict[str, Any], directory: str,
                     lowered = str(key).lower()
                     entry = next((e for e in entries if e[0].lower() == lowered), None)
                 if entry is not None:
-                    written[(identifier, key)] = entry[1:]
+                    value, stamp = entry[1:]
+                    if secrets:
+                        # A server may echo a held credential into a value; it
+                        # never reaches a written file.
+                        value = redact_secrets(value, secrets)
+                    written[(identifier, key)] = (value, stamp)
         writer = TableWriter("properties.csv", csv_tmp)
         pairs: List[Dict[str, Any]] = []
         for (identifier, key) in sorted(written):
@@ -343,13 +350,14 @@ def run_metric_units(client: Any, plan: Dict[str, Any], directory: str,
 
 
 def run_property_units(client: Any, plan: Dict[str, Any], directory: str,
-                       observed_at: Any) -> Dict[str, int]:
+                       observed_at: Any, secrets: Optional[List[str]] = None) -> Dict[str, int]:
     """Fetch the plan's property units, one at a time, in plan order.
 
     The same discipline as ``run_metric_units``: a unit that raises is counted
     failed and the run goes on; a session expiry stops it and the remaining
     units are not attempted, all of them carrying "expired". There are no
     samples: the tally is done, failed, not_attempted and the errors map.
+    ``secrets`` rides through to every unit for value redaction.
     """
     units = plan.get("prop_units") or []
     done = failed = not_attempted = 0
@@ -357,7 +365,7 @@ def run_property_units(client: Any, plan: Dict[str, Any], directory: str,
     stopped = False
     for number, unit in enumerate(units, start=1):
         try:
-            fetch_property_unit(client, unit, directory, observed_at)
+            fetch_property_unit(client, unit, directory, observed_at, secrets=secrets)
         except SessionExpiredError:
             failed += 1
             for later in units[number - 1:]:

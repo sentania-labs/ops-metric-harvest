@@ -340,7 +340,7 @@ def _run(args):
         # Batch part 4: the property units are fetched after every metric
         # unit, into the same units folder; their errors join the tally's.
         prop_summary = run_property_units(client, plan, os.path.join(run_dir, 'units'),
-                                          int(time.time() * 1000))
+                                          int(time.time() * 1000), secrets=secrets)
         summary['done'] += prop_summary['done']
         summary['failed'] += prop_summary['failed']
         summary['not_attempted'] += prop_summary['not_attempted']
