@@ -439,7 +439,12 @@ class OpsClient:
             body["hierarchyDepth"] = max_depth
         data = self._request("POST", "/resources/bulk/relationships",
                              params={"page": page, "pageSize": page_size}, body=body)
-        rows = data.get("resourcesRelations", [])
+        rows = data.get("resourcesRelations")
+        if not isinstance(rows, list):
+            # A response without the expected list is an error, never an
+            # empty result that would silently erase the walk.
+            raise OpsClientError(
+                "Unrecognized bulk relationship response: no resourcesRelations list")
         info = data.get("pageInfo", {})
         size = info.get("pageSize") or page_size
         total = info.get("totalCount")

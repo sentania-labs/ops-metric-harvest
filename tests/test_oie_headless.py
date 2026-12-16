@@ -652,6 +652,32 @@ def test_a_failed_rerun_never_leaves_a_complete_provenance(estate, tmp_path, cap
     assert sorted(os.listdir(out)) == ['provenance.json']
 
 
+def test_an_unrecognized_bulk_response_is_an_error_not_an_empty_walk(estate, tmp_path, capsys,
+                                                                     monkeypatch):
+    """Finding 5: a relationships response without the expected list is an
+    error - exit non-zero, the cluster named, PARTIAL provenance - never a
+    silently emptied walk that claims COMPLETE."""
+    url, _, _, control = estate
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    control['override'] = (lambda command, path, body:
+                           command == 'POST' and path == '/resources/bulk/relationships', {})
+    out = tmp_path / 'unrecognized'
+    try:
+        code = cli.main(['scope', '--server', url, '--user', USER,
+                         '--password-env', 'OMH_TEST_PASSWORD', '--out', str(out),
+                         '--cluster', 'vc-harbor-01/Quay-A'])
+    finally:
+        control['override'] = None
+    captured = capsys.readouterr()
+    assert code == 1, captured.out + captured.err
+    assert 'vc-harbor-01/Quay-A' in captured.out + captured.err
+    record = json.loads((out / 'provenance.json').read_text(encoding='utf-8'))
+    assert record['scope_status'] == 'PARTIAL'
+    assert record['failed_clusters'] == ['vc-harbor-01/Quay-A']
+    rows = read_csv(str(out / 'vm-crosswalk.csv'))
+    assert rows == []
+
+
 def test_cli_scope_marks_a_failed_scope_partial_and_exits_non_zero(estate, tmp_path, capsys,
                                                                   monkeypatch):
     """Rule 7: a 403 on one cluster's CHILD query - exit 1, the cluster named on

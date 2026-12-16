@@ -49,7 +49,7 @@ def _recast_identifiers(value):
 def serve_fixture(size='small', delay=0, ssl_context=None):
     fixture = make_server(size)
     calls = []
-    control = {'delay': delay, 'failure': None, 'shapes': set()}
+    control = {'delay': delay, 'failure': None, 'shapes': set(), 'override': None}
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -78,6 +78,9 @@ def serve_fixture(size='small', delay=0, ssl_context=None):
                 data = fixture.handle(self.command, path, query, body)
             except FixtureError as exc:
                 status, headers, data = exc.status, exc.headers, {'message': exc.reason}
+            override = control['override']
+            if override and override[0](self.command, path, body):
+                data = override[1]
             if status == 200 and control['shapes']:
                 data = _reference_shape(data, path, control['shapes'])
             data = json.dumps(data).encode()
