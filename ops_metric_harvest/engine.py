@@ -75,6 +75,22 @@ def _reporter(obj):
 reporter = _reporter
 
 
+def stat_interval_seconds(stat):
+    """Seconds per sample of a rolled stat, from the real ``intervalUnit`` object.
+
+    ``{"intervalType": "MINUTES", "quantifier": 5}`` is 300 seconds; HOURS/1 is
+    3600 and DAYS/1 is 86400. The old flat shape - a unit string beside a
+    top-level ``intervalQuantifier`` counted in seconds - still decodes.
+    """
+    unit = stat.get('intervalUnit')
+    if isinstance(unit, dict):
+        seconds = {'SECONDS': 1, 'MINUTES': 60, 'HOURS': 3600, 'DAYS': 86400}.get(unit.get('intervalType'))
+        quantifier = unit.get('quantifier')
+        return seconds * int(quantifier) if seconds and quantifier else None
+    quantifier = stat.get('intervalQuantifier')
+    return int(quantifier) if quantifier else None
+
+
 def decode_latest_property(prop):
     """``(value, timestamp)`` from one latest-property entry, both wire shapes.
 
@@ -368,11 +384,7 @@ def export_object(client, plan: ExportPlan, stop: Callable = lambda: False, prog
                             actual_rollup = stat.get('rollUpType')
                             if actual_rollup is None:
                                 raise ValueError('History response omitted rollUpType')
-                            seconds = None
-                            if actual_rollup != 'NONE':
-                                units = {'SECONDS': 1, 'MINUTES': 60, 'HOURS': 3600, 'DAYS': 86400}
-                                quant = stat.get('intervalQuantifier')
-                                seconds = quant * units[stat['intervalUnit']] if quant is not None else None
+                            seconds = stat_interval_seconds(stat) if actual_rollup != 'NONE' else None
                             writer.metric(**{'pass': 1}, object_id=obj['identifier'], stat_key=key,
                                 base_key=base, instance=instance, timestamp=stamp, value=value,
                                 unit=field['unit'], rollup=actual_rollup, interval_seconds=seconds, conflict=conflict)

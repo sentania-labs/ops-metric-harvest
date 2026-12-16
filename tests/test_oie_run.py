@@ -319,6 +319,9 @@ def test_real_fixture_boundary_conflict_and_retention_gaps(tmp_path):
         assert coverage['requested_interval_seconds'] == '3600'
         assert coverage['actual_interval_seconds'] == '300'
         assert int(coverage['largest_gap_seconds']) > 3600
+        # The rolled rows carry the response's own cadence, never blank: this
+        # object collects 5-minute samples throughout, holes aside.
+        assert {r['interval_seconds'] for r in rows(result, 'metrics.csv')} == {'300'}
         run.close()
         session.logout()
 

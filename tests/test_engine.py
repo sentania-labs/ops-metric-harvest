@@ -209,6 +209,30 @@ def test_latest_properties_write_strings_and_numbers_alike(connected):
     assert got['config|hardware|numVirtualPhysDisk'] == (2.0, EPOCH_MS)
 
 
+def test_stat_interval_seconds_reads_the_nested_interval_unit():
+    from ops_metric_harvest.engine import stat_interval_seconds
+    assert stat_interval_seconds({'intervalUnit': {'intervalType': 'MINUTES', 'quantifier': 5}}) == 300
+    assert stat_interval_seconds({'intervalUnit': {'intervalType': 'HOURS', 'quantifier': 1}}) == 3600
+    assert stat_interval_seconds({'intervalUnit': {'intervalType': 'DAYS', 'quantifier': 1}}) == 86400
+    # The old flat shape counted its top-level quantifier in seconds.
+    assert stat_interval_seconds({'intervalUnit': 'MINUTES', 'intervalQuantifier': 300}) == 300
+    assert stat_interval_seconds({'rollUpType': 'NONE'}) is None
+
+
+def test_rolled_metrics_carry_the_interval_from_the_response(connected, tmp_path):
+    session, _, _, _ = connected
+    inv = Inventory(session.client)
+    obj = next(o for o in inv.search('web-01') if o['resourceKey']['resourceKindKey'] == 'VirtualMachine')
+    metric = next(m for m in inv.fields(obj)[0] if m['key'] == 'cpu|usage_average')
+    plan = ExportPlan(obj, (metric,), (), EPOCH_MS - 86400000, EPOCH_MS, 'AVG', 300,
+                      str(tmp_path), 'rolled')
+    result, _detail = export_object(session.client, plan)
+    metrics = read_zip(result)['metrics.csv']
+    # A rolled export never writes a blank interval: the response's own
+    # intervalUnit object says MINUTES 5, which is 300 seconds.
+    assert metrics and {r['interval_seconds'] for r in metrics} == {'300'}
+
+
 def test_samples_deduplicate_trim_and_keep_conflicts():
     stats = [{'timestamps': [0, 1, 1, 2, 3], 'data': [9, 10, 10, 12, 13]},
              {'timestamps': [1, 2], 'data': [11, 12]}]
