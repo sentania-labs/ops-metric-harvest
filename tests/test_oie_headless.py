@@ -113,6 +113,53 @@ def test_ambiguous_and_missing_selectors_error_with_candidates(client):
     assert len(match_selector(clusters, 'VC-HARBOR-01/quay-a')) == 1
 
 
+def test_tls_flags_reach_the_client(estate, tmp_path, capsys, monkeypatch):
+    """Step 3: ``--ca-bundle FILE`` and ``--insecure`` parse on both commands
+    and reach the client; --insecure prints exactly one warning line."""
+    import argparse
+
+    import ops_metric_harvest.client as client_module
+    from ops_metric_harvest.client import OpsClient as RealClient
+    url, _, _, _ = estate
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+
+    # Both commands parse the flags into their arguments.
+    captured = []
+    with monkeypatch.context() as parsing:
+        parsing.setattr(cli, '_connect', lambda args: captured.append(args))
+        for command, extra in (('clusters', []), ('scope', ['--out', str(tmp_path / 'tls')])):
+            cli.main([command, '--server', url, '--user', USER,
+                      '--password-env', 'OMH_TEST_PASSWORD',
+                      '--ca-bundle', str(tmp_path / 'ca.pem'), '--insecure'] + extra)
+            assert captured, f'{command} parsed no arguments'
+            assert captured[-1].ca_bundle == str(tmp_path / 'ca.pem')
+            assert captured[-1].insecure
+
+    # _connect passes them to the client; --insecure warns once on stderr.
+    seen = []
+
+    class _Client:
+        def __init__(self, server, **kwargs):
+            seen.append(dict(kwargs, server=server))
+
+        def login(self, *args):
+            pass
+
+    monkeypatch.setattr(client_module, 'OpsClient', _Client)
+    base = dict(auth_source=None, user=USER, password_env='OMH_TEST_PASSWORD')
+    assert cli._connect(argparse.Namespace(server=url, ca_bundle=str(tmp_path / 'ca.pem'),
+                                           insecure=False, **base)) is not None
+    assert seen[-1] == {'server': url, 'verify': True, 'ca_bundle': str(tmp_path / 'ca.pem')}
+    capsys.readouterr()
+    assert cli._connect(argparse.Namespace(server=url, ca_bundle=None, insecure=True,
+                                           **base)) is not None
+    assert seen[-1] == {'server': url, 'verify': False, 'ca_bundle': None}
+    # The client itself prints exactly one warning line when verification is off.
+    RealClient(url, verify=False)
+    warnings = [line for line in capsys.readouterr().err.splitlines() if line.strip()]
+    assert len(warnings) == 1 and 'insecure' in warnings[0]
+
+
 def test_interactive_pick_lists_and_accepts_numbers(client):
     clusters = list_clusters(client)
     printed, answers = [], iter(['9', 'oops', '1, 3'])

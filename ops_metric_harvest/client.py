@@ -285,7 +285,9 @@ class OpsClient:
 
             except (urllib.error.URLError, TimeoutError, ConnectionError, ssl.SSLError) as e:
                 if isinstance(e, ssl.SSLCertVerificationError) or "certificate verify failed" in str(e):
-                    raise OpsClientError(f"TLS certificate verification failed connecting to {self.server}. Add a CA bundle or trust this certificate until log out.") from None
+                    raise OpsClientError(f"TLS certificate verification failed connecting to {self.server}. "
+                                         "Pass --ca-bundle FILE to trust your CA file, or --insecure "
+                                         "to skip certificate checks.") from None
 
                 if attempt == attempts:
                     clean = self._redact(str(e))

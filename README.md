@@ -112,7 +112,9 @@ naming the tool and Operations versions, the selectors used, the scope status, t
 inferred template-host links and the object list every file ID resolves against. It
 fetches no metrics. A failed cluster query names the cluster on stderr, records
 `scope_status: PARTIAL` and exits non-zero. Passwords come from `--password-env NAME`
-or an interactive prompt; there is no `--password` argument.
+or an interactive prompt; there is no `--password` argument. Both commands take
+`--ca-bundle FILE` to trust a private CA and `--insecure` to skip certificate checks
+(one warning on stderr).
 
 ## Scope and validation
 

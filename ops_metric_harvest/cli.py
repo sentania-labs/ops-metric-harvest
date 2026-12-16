@@ -41,7 +41,9 @@ def _connect(args):
         return None
     if password is None:
         password = getpass("Password: ")
-    client = OpsClient(args.server)
+    client = OpsClient(args.server,
+                       verify=not getattr(args, 'insecure', False),
+                       ca_bundle=getattr(args, 'ca_bundle', None))
     try:
         client.login(user, password, args.auth_source)
     except OpsClientError as exc:
@@ -199,6 +201,10 @@ def main(argv=None):
     clusters.add_argument('--user', help='User name; prompted when missing')
     clusters.add_argument('--password-env', help='Read the password from this environment variable')
     clusters.add_argument('--csv', help='Also write the listing to this CSV file')
+    clusters.add_argument('--ca-bundle', metavar='FILE',
+                          help='Trust this CA bundle file for the server certificate')
+    clusters.add_argument('--insecure', action='store_true',
+                          help='Skip TLS certificate checks (one warning on stderr)')
     scope = sub.add_parser('scope', help='Walk cluster scope into an output folder',
                            allow_abbrev=False)
     scope.add_argument('--server', required=True, help='VCF Operations server address')
@@ -208,6 +214,10 @@ def main(argv=None):
     scope.add_argument('--out', required=True, help='Output folder')
     scope.add_argument('--cluster', action='append',
                        help='Resource ID, vcenter/cluster or vcenter/object ID; repeatable')
+    scope.add_argument('--ca-bundle', metavar='FILE',
+                      help='Trust this CA bundle file for the server certificate')
+    scope.add_argument('--insecure', action='store_true',
+                      help='Skip TLS certificate checks (one warning on stderr)')
     args = parser.parse_args(argv)
     if args.command == 'recipe-check':
         try:

@@ -56,3 +56,17 @@ def test_trust_does_not_disable_hostname_validation(certificate):
         with pytest.raises(OpsClientError, match='TLS certificate verification failed'):
             session.login('reader', 'invented-password', 'Local Users')
         assert calls == []
+
+
+def test_the_cli_tls_error_names_the_two_flags(certificate, tmp_path, capsys, monkeypatch):
+    """Step 3: on an untrusted certificate the command line error names
+    --ca-bundle and --insecure, never a GUI action."""
+    from ops_metric_harvest import cli
+    _cert, context = certificate
+    monkeypatch.setenv('OMH_TEST_PASSWORD', 'invented-password')
+    with serve_fixture(ssl_context=context) as (url, _, calls, _):
+        code = cli.main(['clusters', '--server', url, '--user', 'invented-operator',
+                         '--password-env', 'OMH_TEST_PASSWORD'])
+    assert code == 1
+    text = capsys.readouterr().err
+    assert '--ca-bundle' in text and '--insecure' in text
