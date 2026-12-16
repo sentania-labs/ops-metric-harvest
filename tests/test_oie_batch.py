@@ -2863,3 +2863,106 @@ def test_an_unfinished_package_folder_stops_the_run_before_sign_in(clustered, tm
     assert 'harvest.incomplete' in captured.err
     # No request reached the server: the refusal comes before sign-in.
     assert calls[mark:] == []
+
+
+def test_a_packaging_raise_is_a_one_line_cause_and_leaves_the_run_intact(clustered, tmp_path,
+                                                                         capsys, monkeypatch):
+    """Rule 11: a packaging raise is one line on stderr, exit 1, and the run
+    folder stays exactly as it was."""
+    from ops_metric_harvest import cli, oie_batch
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    out = tmp_path / 'harvest'
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+
+    def boom(*args, **kwargs):
+        raise ValueError('the disk is full\nand then some more')
+
+    monkeypatch.setattr(oie_batch, 'package_run', boom)
+    code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
+                     'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
+                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     '--days', '1', '--name', 'harvest'])
+    captured = capsys.readouterr()
+    assert code == 1
+    assert captured.err.strip() == 'the disk is full'
+    run_dir = out / 'harvest.run'
+    assert (run_dir / 'plan.json').exists()
+    assert (run_dir / 'coverage.csv').exists()
+    assert (run_dir / 'units').is_dir()
+    assert not (out / 'harvest.zip').exists()
+
+
+def test_the_run_publishes_a_validated_zip(clustered, tmp_path, capsys, monkeypatch):
+    """Rule 13: the e2e package - open the ZIP, check its file list, validate
+    every CSV inside, the metric rows equal the sum of the unit sidecars, and
+    the ZIP comment carries the status."""
+    import zipfile
+    from ops_metric_harvest import cli
+    from ops_metric_harvest.oie_csv import validate_csv_file
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    out = tmp_path / 'harvest'
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
+                     'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
+                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     '--days', '2', '--name', 'harvest'])
+    captured = capsys.readouterr()
+    assert code == 0, captured.out + captured.err
+    with zipfile.ZipFile(out / 'harvest.zip') as archive:
+        assert archive.comment == b'oie-csv/1.0 COMPLETE'
+        names = set(archive.namelist())
+        assert names == {'README.txt', 'manifest.json', 'metrics.csv', 'relationships.csv',
+                         'roots.csv', 'objects.csv', 'coverage.csv'}
+        extract = tmp_path / 'extracted'
+        archive.extractall(extract)
+        rows_total = 0
+        for name in sorted(n for n in names if n.endswith('.csv')):
+            rows_total += validate_csv_file(str(extract / name), file_name=name)
+        with open(out / 'harvest.run' / 'plan.json', encoding='utf-8') as handle:
+            plan = json.load(handle)
+        sidecar_rows = 0
+        for unit in plan['units']:
+            with open(out / 'harvest.run' / 'units' / (unit['id'] + '.json'),
+                      encoding='utf-8') as handle:
+                sidecar_rows += json.load(handle)['rows']
+    assert rows_total > 0
+    with zipfile.ZipFile(out / 'harvest.zip') as archive:
+        metrics = archive.read('metrics.csv').decode('utf-8').splitlines()
+    assert len(metrics) - 1 == sidecar_rows
+
+
+def test_a_failing_unit_yields_a_partial_zip_and_exit_one(clustered, tmp_path, capsys,
+                                                         monkeypatch):
+    """Rule 13: with one unit failing, the run publishes STEM-PARTIAL.zip and
+    exits 1; the ZIP is still the complete package of everything fetched."""
+    import zipfile
+    from ops_metric_harvest import cli
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    out = tmp_path / 'harvest'
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    # The HostSystem unit fails with 403 (never retried, so it lands as a
+    # denied pair); the VM units succeed.
+    control['failure'] = (lambda method, path, body: path == '/resources/stats/query'
+                          and 'sys|uptime' in (body.get('statKey') or []),
+                          403, 'Forbidden')
+    code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
+                     'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
+                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     '--days', '1', '--name', 'harvest'])
+    captured = capsys.readouterr()
+    control['failure'] = None
+    assert code == 1, captured.out + captured.err
+    assert (out / 'harvest-PARTIAL.zip').exists()
+    assert not (out / 'harvest.zip').exists()
+    lines = [line for line in captured.out.splitlines() if line.strip()]
+    assert lines[-1] == f'packaged: {out / "harvest-PARTIAL.zip"} (PARTIAL)'
+    with zipfile.ZipFile(out / 'harvest-PARTIAL.zip') as archive:
+        assert archive.comment == b'oie-csv/1.0 PARTIAL'
+        with open(out / 'harvest.run' / 'coverage.csv', newline='', encoding='utf-8') as handle:
+            coverage = list(csv.DictReader(handle))
+    # The failing unit's pairs are denied; the healthy units' pairs are not.
+    assert any(row['outcome'] == 'denied' for row in coverage)
+    assert any(row['outcome'] != 'denied' for row in coverage)
