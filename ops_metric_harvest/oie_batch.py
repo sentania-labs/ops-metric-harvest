@@ -481,6 +481,31 @@ class _UnitExpired(Exception):
     the unit failed and the rest are not attempted."""
 
 
+def _one_sign_in_between_completions(relogin: Optional[Callable[[], Any]]):
+    """The run's re-sign-in with rule 3's guard against sign-in spins.
+
+    After a sign-in, the next expiry earns another sign-in only if a unit
+    completed in between - whatever the replay failed with. A replay that
+    fails for any reason completes no unit, so with one still outstanding
+    the guarded callable raises ``_UnitExpired``: the expiry stops the run
+    as an expiry, and two sign-ins with nothing completed between them can
+    never happen. Returns the (possibly None) callable to hand the fetcher
+    and the state the runner marks when a unit completes.
+    """
+    state = {'signed': False, 'completed': True}
+    if relogin is None:
+        return None, state
+
+    def guarded():
+        if state['signed'] and not state['completed']:
+            raise _UnitExpired()
+        state['signed'] = True
+        state['completed'] = False
+        relogin()
+
+    return guarded, state
+
+
 def _fetch_with_one_relogin(relogin: Optional[Callable[[], Any]],
                             attempt: Callable[[], Any]) -> Any:
     """Run one unit's fetch, with at most one sign-in and one replay.
@@ -518,7 +543,9 @@ def run_metric_units(client: Any, plan: Dict[str, Any], directory: str,
     expiry stops it and the remaining units are not attempted. ``relogin``,
     when given, signs the run back in once on an expiry and the SAME unit is
     replayed; if that sign-in fails or the replay expires again the unit is
-    exactly what an expiry was before. ``progress``
+    exactly what an expiry was before. A replay that completes no unit earns
+    no further sign-in: two sign-ins with no completed unit between them
+    stop the run as an expiry. ``progress``
     is called with (number, total) after each unit that got its turn, the
     expired one included. Returns the run's tally, with the id of every
     failed unit mapped to "denied" (HTTP 403) or "failed".
@@ -527,6 +554,7 @@ def run_metric_units(client: Any, plan: Dict[str, Any], directory: str,
     done = failed = not_attempted = samples = 0
     errors: Dict[str, str] = {}
     stopped = False
+    relogin, guard = _one_sign_in_between_completions(relogin)
     for number, unit in enumerate(units, start=1):
         try:
             sidecar = _fetch_with_one_relogin(
@@ -545,6 +573,7 @@ def run_metric_units(client: Any, plan: Dict[str, Any], directory: str,
         else:
             done += 1
             samples += sidecar["rows"]
+            guard["completed"] = True
         if progress is not None:
             progress(number, len(units))
         if stopped:
@@ -561,7 +590,8 @@ def run_property_units(client: Any, plan: Dict[str, Any], directory: str,
     The same discipline as ``run_metric_units``, ``relogin`` included: a unit
     that raises is counted failed and the run goes on; a session expiry stops
     it and the remaining units are not attempted, all of them carrying
-    "expired". There are no
+    "expired". A replay that completes no unit earns no further sign-in, as
+    in the metric phase. There are no
     samples: the tally is done, failed, not_attempted and the errors map.
     ``secrets`` rides through to every unit for value redaction. Each unit's
     ``observed_at`` is taken when THAT unit's request is made.
@@ -570,6 +600,7 @@ def run_property_units(client: Any, plan: Dict[str, Any], directory: str,
     done = failed = not_attempted = 0
     errors: Dict[str, str] = {}
     stopped = False
+    relogin, guard = _one_sign_in_between_completions(relogin)
     for number, unit in enumerate(units, start=1):
         try:
             _fetch_with_one_relogin(
@@ -587,6 +618,7 @@ def run_property_units(client: Any, plan: Dict[str, Any], directory: str,
             errors[unit["id"]] = "denied" if getattr(exc, "status", None) == 403 else "failed"
         else:
             done += 1
+            guard["completed"] = True
         if stopped:
             break
     return {"done": done, "failed": failed, "not_attempted": not_attempted, "errors": errors}

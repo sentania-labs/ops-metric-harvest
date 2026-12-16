@@ -1595,6 +1595,62 @@ def test_a_later_expiry_after_a_success_gets_its_own_single_sign_in(tmp_path):
     assert summary["errors"] == {} and summary["not_attempted"] == 0
 
 
+def test_a_replay_that_earns_nothing_stops_the_next_expiry_without_a_sign_in(tmp_path):
+    """Finding 3: a replay that fails for any reason completes no unit, so a
+    later expiry earns no second sign-in - two sign-ins with no completed
+    unit between them stop the run, as an expiry."""
+    from ops_metric_harvest.client import SessionExpiredError
+    from ops_metric_harvest.oie_batch import run_metric_units
+    plan = {"units": [{"id": f"u-{n:03d}", "objects": ["x"], "keys": ["k"],
+                       "begin": 0, "end": DAY_MS} for n in range(3)]}
+    calls, sign_ins = [], []
+
+    class Client:
+        def _request(self, method, path, body=None):
+            calls.append(path)
+            if len(calls) in (1, 3):
+                raise SessionExpiredError('expired', 'server', 0)
+            if len(calls) == 2:
+                # The replay of u-000 fails for a reason that is not an
+                # expiry: the unit fails and the run goes on.
+                raise RuntimeError('the replay was refused')
+            return {"values": []}
+
+    summary = run_metric_units(Client(), plan, str(tmp_path),
+                               relogin=lambda: sign_ins.append(1))
+    # One sign-in only: with nothing completed since it, u-001's expiry
+    # stops the run instead of earning a second sign-in.
+    assert sign_ins == [1] and len(calls) == 3
+    assert summary["done"] == 0 and summary["failed"] == 2
+    assert summary["not_attempted"] == 1
+    assert summary["errors"] == {"u-000": "failed", "u-001": "expired", "u-002": "expired"}
+
+
+def test_a_property_replay_that_earns_nothing_stops_the_next_expiry_without_a_sign_in(tmp_path):
+    """Finding 3 in the property phase: same guard, same tally."""
+    from ops_metric_harvest.client import SessionExpiredError
+    from ops_metric_harvest.oie_batch import run_property_units
+    plan = {"prop_units": [{"id": f"props-x-{n:03d}", "objects": ["x"], "keys": ["k"]}
+                           for n in range(3)]}
+    calls, sign_ins = [], []
+
+    class Client:
+        def _request(self, method, path, body=None):
+            calls.append(path)
+            if len(calls) in (1, 3):
+                raise SessionExpiredError('expired', 'server', 0)
+            if len(calls) == 2:
+                raise RuntimeError('the replay was refused')
+            return {"values": []}
+
+    summary = run_property_units(Client(), plan, str(tmp_path),
+                                 relogin=lambda: sign_ins.append(1))
+    assert sign_ins == [1] and len(calls) == 3
+    assert summary["done"] == 0 and summary["failed"] == 2
+    assert summary["errors"] == {"props-x-000": "failed",
+                                 "props-x-001": "expired", "props-x-002": "expired"}
+
+
 def test_relogin_none_is_exactly_the_behaviour_without_it(tmp_path):
     """Rule 4: ``relogin=None`` changes nothing - the expiry is final and the
     tally is the one the runner has always produced."""
@@ -1729,6 +1785,62 @@ def test_an_expiry_during_discovery_replays_that_object_and_the_run_finishes(
         assert json.loads(archive.read('manifest.json'))['sign_ins'] == 2
     with open(out / 'harvest.provenance.json', encoding='utf-8') as handle:
         assert json.load(handle)['sign_ins'] == 2
+
+
+def test_a_discovery_replay_that_returns_nothing_earns_no_further_sign_in(
+        clustered, tmp_path, capsys, monkeypatch):
+    """Finding 3: a discovery replay that returns nothing completes no
+    object, so the next object's expiry earns no sign-in: the run stops as
+    the expiry it is, having made the one healing sign-in only."""
+    from ops_metric_harvest import cli
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    seen = []
+
+    def hook(method, path, body):
+        if path.startswith('/resources/') and path.endswith('/statkeys'):
+            seen.append(path)
+            n = len(seen)
+            if n == 1:
+                control['expire_after'] = 0             # this request 401s
+            elif n == 2:
+                # The replay: the server refuses it, so the replay
+                # returns nothing and earns no next sign-in.
+                control['failure'] = (lambda m, p, b: p.endswith('/statkeys'),
+                                      403, 'Forbidden')
+            elif n == 3:
+                # The next object's discovery request expires too.
+                control['failure'] = None
+                control['expire_served'] = 0
+                control['expire_done'] = False
+                control['expire_after'] = 0
+        return 0
+
+    control['delay'] = hook
+    out = tmp_path / 'harvest'
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    mark = len(calls)
+    try:
+        code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
+                         'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
+                         _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                         '--days', '2', '--name', 'harvest'])
+    finally:
+        control['delay'] = 0
+        control['failure'] = None
+        control['expire_after'] = None
+        control['expire_served'] = 0
+        control['expire_done'] = False
+    captured = capsys.readouterr()
+    run_calls = calls[mark:]
+    # Only the one healing sign-in: the second expiry earns no second one.
+    assert sum(1 for _m, p in run_calls if p == '/auth/token/acquire') == 2
+    assert code == 1, captured.out + captured.err
+    lines = [line for line in captured.out.splitlines() if line.strip()]
+    assert lines.count('Session expired; signed in again.') == 1
+    # The run failed, exactly as an unrepaired expiry did.
+    with open(out / 'harvest.provenance.json', encoding='utf-8') as handle:
+        assert json.load(handle)['scope_status'] == 'FAILED'
 
 
 def test_an_expiry_midway_through_the_metrics_phase_recovers_and_completes(

@@ -394,6 +394,10 @@ def _run(args):
                 if object_id not in planned_objects:
                     planned_objects.append(object_id)
         discovered = 0
+        # Rule 3's guard here too: a discovery replay that returns nothing
+        # completes no object, so the next expiry earns no sign-in - the
+        # expiry travels on to the run's failure handling as it always did.
+        earned = True
         for object_id in planned_objects:
             try:
                 keys = discover_stat_keys(client, object_id, run_dir, secrets=secrets)
@@ -402,10 +406,14 @@ def _run(args):
                 # of THIS object's discovery request. A refusal by the server,
                 # or a replay that expires again, travels on to the run's
                 # failure handling, exactly as an expiry did before.
+                if not earned:
+                    raise
                 re_sign_in()
+                earned = False
                 keys = discover_stat_keys(client, object_id, run_dir, secrets=secrets)
             if keys is not None:
                 discovered += 1
+                earned = True
         summary = run_metric_units(client, plan, os.path.join(run_dir, 'units'),
                                    progress=on_progress, relogin=re_sign_in)
         # Batch part 4: the property units are fetched after every metric
