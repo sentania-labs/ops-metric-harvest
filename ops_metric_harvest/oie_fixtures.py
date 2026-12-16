@@ -99,6 +99,7 @@ QUIRKS: Dict[str, str] = {
 _KINDEX: Dict[str, Tuple[str, str]] = {
     "ClusterComputeResource": ("Compute resource", "VMWARE"),
     "VirtualSANDCCluster": ("vSAN Cluster", "VirtualAndPhysicalSANAdapter"),
+    "VsanDisk": ("vSAN disk", "VirtualAndPhysicalSANAdapter"),
     "HostSystem": ("Host System", "VMWARE"),
     "VirtualMachine": ("Virtual Machine", "VMWARE"),
     "Datastore": ("Datastore", "VMWARE"),
@@ -903,7 +904,7 @@ class _ClusteredWorld:
         ]
         self.resource_kinds = {
             "VMWARE": ["ClusterComputeResource", "HostSystem", "VirtualMachine", "Datastore"],
-            "VirtualAndPhysicalSANAdapter": ["VirtualSANDCCluster"],
+            "VirtualAndPhysicalSANAdapter": ["VirtualSANDCCluster", "VsanDisk"],
         }
         #: id -> (name, adapter kind), the instances ``GET /adapters`` and the resource
         #: rows refer to.
@@ -1104,6 +1105,12 @@ class _ClusteredWorld:
             self.parents[ds["identifier"]].append(vm_id)
             self.children[vm_id].append(ds["identifier"])
             self.children[ds["identifier"]].append(vm_id)
+        # An other-adapter object hanging under the shared datastore, as real
+        # clusters hold: a kind outside the export's kept list must never reach
+        # the scope files, and the cross-check must not read it as a gap.
+        self._add("VsanDisk", "vsandisk-harbor-01", "vsandisk-9001",
+                  "VirtualAndPhysicalSANAdapter", parents=(ds1["identifier"],),
+                  instance="ai-0004")
 
 
 _SMALL: Optional[_World] = None

@@ -21,15 +21,24 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 from .client import OpsClient, OpsClientError, SessionExpiredError
 from .oie_csv import TableWriter, format_timestamp, guard_text
-from .oie_scope import (Membership, RelationshipFailure, ScopeResult, failure_line,
-                        resolve_scope)
+from .oie_scope import (Membership, RelationshipFailure, ScopeResult, cross_check_lines,
+                        failure_line, resolve_scope)
 from .version import __version__
 
 VMWARE = "VMWARE"
+SAN_ADAPTER = "VirtualAndPhysicalSANAdapter"
 CLUSTER_KIND = "ClusterComputeResource"
 VM_KIND = "VirtualMachine"
 HOST_KIND = "HostSystem"
 DATASTORE_KIND = "Datastore"
+
+#: The kinds a sizing export keeps; the walk holds nothing else, wherever it
+#: hangs. Everything else stays out of relationships.csv, roots.csv and the
+#: provenance object list, and out of the CHILD-vs-DESCENDANT cross-check.
+SCOPE_KEEP_KINDS = ((VMWARE, CLUSTER_KIND), (VMWARE, HOST_KIND), (VMWARE, VM_KIND),
+                    (VMWARE, DATASTORE_KIND), (VMWARE, "Pod"), (VMWARE, "ResourcePool"),
+                    (SAN_ADAPTER, "VirtualSANDCCluster"), (SAN_ADAPTER, "StoragePool"),
+                    (SAN_ADAPTER, "Vsan2Disk"))
 
 #: The inventory properties the crosswalk reads for every virtual machine.
 POWER_KEY = "summary|runtime|powerState"
@@ -280,12 +289,14 @@ def expand_cluster(client: OpsClient, cluster: ClusterRow, raw_root: Optional[di
 
     Datastores are end points: they join the scope, but nothing under a datastore
     is ever walked, so a datastore shared with another cluster brings in no VM
-    that does not belong to this one.
+    that does not belong to this one. Only the kinds a sizing export keeps enter
+    the result; the cross-check compares those kinds too.
     """
     root = {"resourceId": cluster.resource_id, "name": cluster.cluster_name,
             "adapterKind": VMWARE, "resourceKind": CLUSTER_KIND}
     return resolve_scope(client, [root], direction="down", max_depth=max_depth,
                          end_kinds={(VMWARE, DATASTORE_KIND)},
+                         export_kinds=SCOPE_KEEP_KINDS, crosscheck_kinds=SCOPE_KEEP_KINDS,
                          should_stop=should_stop,
                          root_payloads={cluster.resource_id: raw_root} if raw_root else None)
 
@@ -570,14 +581,22 @@ def walk_scope(client: OpsClient, clusters: List[ClusterRow],
             if hosts:
                 row["host_name"] = ";".join(sorted(hosts))
             crosswalk.append(row)
+    # A cross-check difference the run has explained - an object that hangs
+    # under a datastore end point and entered the scope by inference, or that
+    # another selected cluster's scope holds - is no longer a gap. What still
+    # differs is named in the details, never left as a silent PARTIAL.
+    held = {object_id for scope in scopes.values() for object_id in scope.objects}
     for cluster in ordered:
-        scopes[cluster.resource_id].write_csv(tables)
+        scope = scopes[cluster.resource_id]
+        scope.reconcile_cross_checks(held)
+        scope.write_csv(tables)
     counts = tables.close()
     crosswalk_path = write_crosswalk(directory, crosswalk)
     status = "CANCELLED" if any(s.cancelled for s in scopes.values()) else (
         "COMPLETE" if all(s.complete for s in scopes.values()) else "PARTIAL")
     details = [f"Relationship query failed: {f.object_id} ({f.relationship}, {f.detail})"
                for s in scopes.values() for f in s.failures]
+    details += [line for s in scopes.values() for line in cross_check_lines(s.cross_checks)]
     failed_clusters = [cluster.label for cluster in ordered
                        if not scopes[cluster.resource_id].complete]
     return {"scope_status": status, "scope_details": details,
@@ -631,7 +650,8 @@ def scope_provenance(client: OpsClient, clusters: List[ClusterRow], selectors: L
 
 
 __all__ = ["CLUSTER_CSV_COLUMNS", "CLUSTER_MAX_DEPTH", "PARENT_HOST_KEY", "POWER_KEY",
-           "TEMPLATE_FLAG_KEY", "ClusterRow", "ClusterSelectorError", "ScopeTables",
+           "SCOPE_KEEP_KINDS", "TEMPLATE_FLAG_KEY", "ClusterRow", "ClusterSelectorError",
+           "ScopeTables",
            "choose_clusters", "cluster_inventory", "clusters_csv_rows", "crosswalk_rows",
            "expand_cluster", "find_templates", "list_clusters", "match_selector",
            "merge_templates", "properties_latest", "resolve_clusters", "resolve_from",

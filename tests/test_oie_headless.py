@@ -307,11 +307,13 @@ def test_templates_enter_only_through_the_parent_host_property(client):
     assert {e['row']['resourceKey']['name'] for e in found2.values()} == {'tpl-harbor-33'}
 
 
-def test_templates_report_their_host_and_datastore_from_plain_string_values(client, tmp_path):
+def test_templates_report_their_host_and_datastore_from_plain_string_values(estate, client,
+                                                                            tmp_path):
     """Step 1: a plain-string property value is the value itself - the last one
     in values[]. A cluster with templates reports each template with its
     parent-host property's host and its datastore, and the record's inferred
     hosts lists those links."""
+    _, fixture, _, _ = estate
     out = tmp_path / 'plain-strings'
     inventory, payloads = cluster_inventory(client)
     resolved = resolve_from(inventory, ['vc-harbor-01/Quay-A'])
@@ -325,7 +327,53 @@ def test_templates_report_their_host_and_datastore_from_plain_string_values(clie
     # The template's datastore, fetched as an observed edge once it is found.
     assert json.loads(tpl['datastores']) == ['ds-harbor-31']
     recorded = {(entry['resource_id'], entry['host']) for entry in prepared['inferred_hosts']}
-    assert recorded == {('vm-3100', 'esx-harbor-12'), ('vm-3104', 'esx-harbor-15')}
+    assert recorded == {(fixture._public_ids['vm-3100'], 'esx-harbor-12'),
+                        (fixture._public_ids['vm-3104'], 'esx-harbor-15')}
+
+
+def test_other_adapter_objects_under_datastores_stay_out_and_the_scope_completes(
+        estate, tmp_path, capsys, monkeypatch):
+    """Step 4: a real cluster holds extra objects of other adapters under its
+    datastores. The walk keeps only the one list of kinds - they reach no file,
+    and the cross-check, comparing kept kinds only, still ends COMPLETE, exit 0."""
+    url, fixture, _, _ = estate
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    out = tmp_path / 'kept-kinds'
+    code = cli.main(['scope', '--server', url, '--user', USER,
+                     '--password-env', 'OMH_TEST_PASSWORD', '--out', str(out),
+                     '--cluster', 'vc-harbor-01/Quay-A'])
+    captured = capsys.readouterr()
+    assert code == 0, captured.out + captured.err
+    record = json.loads((out / 'provenance.json').read_text(encoding='utf-8'))
+    assert record['scope_status'] == 'COMPLETE'
+    junk = fixture._public_ids['vsandisk-9001']
+    for name in ('relationships.csv', 'roots.csv', 'vm-crosswalk.csv'):
+        assert junk not in (out / name).read_text(encoding='utf-8')
+    assert junk not in record['objects']
+
+
+def test_a_cross_check_difference_names_the_objects_in_scope_details(client, tmp_path):
+    """Step 4: when the cross-check still finds a difference after the run has
+    explained what it can, scope_details says what differed - never an empty
+    detail list with a PARTIAL status."""
+    cluster = cluster_named(client, 'vc-harbor-01', 'Quay-A')
+    web32 = next(resource_id for resource_id, row in vm_payloads(client).items()
+                 if row['resourceKey']['name'] == 'web-32')
+    real = client.bulk_relationship_page
+
+    def hide_one_descendant(ids, relationship, **kwargs):
+        data = real(ids, relationship, **kwargs)
+        if relationship == 'DESCENDANT':
+            data = dict(data, relations=[row for row in data['relations']
+                                         if (row['resource'].get('resourceKey') or {}).get('name')
+                                         != 'web-32'])
+        return data
+
+    client.bulk_relationship_page = hide_one_descendant
+    prepared = walk_scope(client, [cluster], {}, str(tmp_path / 'difference'))
+    assert prepared['scope_status'] == 'PARTIAL'
+    assert any('Scope cross-check' in detail and web32 in detail
+               for detail in prepared['scope_details'])
 
 
 def test_a_template_of_another_vcenter_stays_out_when_the_adapter_names_match(estate, tmp_path,
