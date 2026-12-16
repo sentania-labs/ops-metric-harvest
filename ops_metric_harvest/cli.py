@@ -185,6 +185,89 @@ def _scope(args):
         client.release_token()
 
 
+def _run(args):
+    """Walk the scope, plan the batch, and fetch every unit: the headless run."""
+    import time
+    from ops_metric_harvest.client import OpsClientError
+    from ops_metric_harvest.oie_batch import build_plan, load_metric_fields, run_metric_units
+    from ops_metric_harvest.oie_headless import (ClusterSelectorError, choose_clusters,
+                                                 cluster_inventory, resolve_from,
+                                                 scope_provenance, walk_scope, write_provenance)
+    from ops_metric_harvest.oie_scope import failure_line
+
+    out, stem = args.out, args.name
+    # Step 3.1: the metrics file is read before signing in, and an existing
+    # output - a previous ZIP of any status or a run folder - is refused.
+    try:
+        fields = load_metric_fields(args.metrics)
+    except (OSError, ValueError) as exc:
+        print(str(exc).splitlines()[0], file=sys.stderr)
+        return 1
+    for name in (f'{stem}.zip', f'{stem}-PARTIAL.zip', f'{stem}-CANCELLED.zip'):
+        if os.path.exists(os.path.join(out, name)):
+            print(f'{out}/{name} already exists; the run would overwrite it.', file=sys.stderr)
+            return 1
+    if os.path.exists(os.path.join(out, f'{stem}.run')):
+        print(f'{out}/{stem}.run already exists; the run would overwrite it.', file=sys.stderr)
+        return 1
+    try:
+        os.makedirs(out, exist_ok=True)
+    except OSError as exc:
+        print(str(exc).splitlines()[0], file=sys.stderr)
+        return 1
+    selectors = list(args.cluster or [])
+    _clear_stale_scope_files(out)
+    client = _connect(args)
+    if client is None:
+        return 1
+    try:
+        inventory, payloads = cluster_inventory(client)
+        if selectors:
+            clusters = resolve_from(inventory, selectors)
+        else:
+            if not sys.stdin.isatty():
+                print('No --cluster given and no terminal to pick from.', file=sys.stderr)
+                return 1
+            clusters = choose_clusters(inventory)
+            if not clusters:
+                print('No clusters selected.', file=sys.stderr)
+                return 1
+        prepared = walk_scope(client, clusters, payloads, out)
+        write_provenance(out, scope_provenance(client, clusters, selectors, prepared))
+        if prepared['scope_status'] != 'COMPLETE':
+            for label in prepared['failed_clusters']:
+                print(f'Scope incomplete for {label}', file=sys.stderr)
+        # Step 3.3: the plan is written once, next to the units it names.
+        run_dir = os.path.join(out, f'{stem}.run')
+        os.makedirs(os.path.join(run_dir, 'units'))
+        plan = build_plan(prepared['object_details'], fields, int(time.time() * 1000),
+                          days=args.days)
+        plan['server'], plan['tool_version'] = client.server, __version__
+        with open(os.path.join(run_dir, 'plan.json'), 'w', encoding='utf-8') as handle:
+            json.dump(plan, handle, sort_keys=True)
+            handle.write('\n')
+
+        def on_progress(number, total):
+            if number % 10 == 0:
+                print(f'Fetched {number} of {total} units.')
+
+        summary = run_metric_units(client, plan, os.path.join(run_dir, 'units'),
+                                   progress=on_progress)
+        print(f"units: {summary['done']} done, {summary['failed']} failed, "
+              f"{summary['not_attempted']} not attempted; samples: {summary['samples']}")
+        # Step 3.6: exit 0 only on a complete scope and every unit done.
+        complete = prepared['scope_status'] == 'COMPLETE'
+        return 0 if complete and not summary['failed'] and not summary['not_attempted'] else 1
+    except ClusterSelectorError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    except OpsClientError as exc:
+        print(failure_line(exc), file=sys.stderr)
+        return 1
+    finally:
+        client.release_token()
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Operations Inventory Explorer')
     parser.add_argument('--version', action='version', version=__version__)
@@ -218,6 +301,24 @@ def main(argv=None):
                       help='Trust this CA bundle file for the server certificate')
     scope.add_argument('--insecure', action='store_true',
                       help='Skip TLS certificate checks (one warning on stderr)')
+    run = sub.add_parser('run', help='Walk scope, plan and fetch metric batches',
+                         allow_abbrev=False)
+    run.add_argument('--server', required=True, help='VCF Operations server address')
+    run.add_argument('--auth-source', help='Authentication source name')
+    run.add_argument('--user', help='User name; prompted when missing')
+    run.add_argument('--password-env', help='Read the password from this environment variable')
+    run.add_argument('--ca-bundle', metavar='FILE',
+                     help='Trust this CA bundle file for the server certificate')
+    run.add_argument('--insecure', action='store_true',
+                     help='Skip TLS certificate checks (one warning on stderr)')
+    run.add_argument('--out', required=True, help='Output folder')
+    run.add_argument('--metrics', required=True, metavar='FILE',
+                     help='CSV headed ResourceKind,statKeys listing what to fetch')
+    run.add_argument('--cluster', action='append',
+                     help='Resource ID, vcenter/cluster or vcenter/object ID; repeatable')
+    run.add_argument('--days', type=int, default=30, help='Days of history to fetch')
+    run.add_argument('--name', default='harvest',
+                     help='Stem for the run folder and future ZIP names')
     args = parser.parse_args(argv)
     if args.command == 'recipe-check':
         try:
@@ -233,6 +334,8 @@ def main(argv=None):
         return _clusters(args)
     if args.command == 'scope':
         return _scope(args)
+    if args.command == 'run':
+        return _run(args)
     from ops_metric_harvest.gui.app import run_gui
     return run_gui(theme=getattr(args, 'theme', 'light'), screenshot=getattr(args, 'screenshot', None))
 

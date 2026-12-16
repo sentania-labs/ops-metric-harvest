@@ -202,6 +202,37 @@ def test_a_bad_metrics_file_is_a_one_line_error(tmp_path, text):
     assert '\n' not in str(caught.value)
 
 
+def test_run_metric_units_goes_on_after_a_failure_and_stops_at_expiry(tmp_path):
+    from ops_metric_harvest.client import SessionExpiredError
+    from ops_metric_harvest.oie_batch import run_metric_units
+    plan = {"units": [{"id": f"u-{n:03d}", "objects": ["x"], "keys": ["k"],
+                       "begin": 0, "end": DAY_MS} for n in range(5)]}
+    seen = []
+
+    class Client:
+        def _request(self, method, path, body=None):
+            seen.append(path)
+            if len(seen) == 2:
+                raise ValueError('a bad answer')
+            if len(seen) == 4:
+                raise SessionExpiredError('expired', 'server', 0)
+            return {"values": []}
+
+    progress = []
+    summary = run_metric_units(Client(), plan, str(tmp_path),
+                               progress=lambda number, total: progress.append(number))
+    # Unit 2 fails and the run goes on; unit 4 expires and the last is not attempted.
+    assert seen == ['/resources/stats/query'] * 4
+    assert summary == {"done": 2, "failed": 2, "not_attempted": 1, "samples": 0}
+    assert progress == [1, 2, 3, 4]
+
+
+def test_run_metric_units_with_no_units_makes_no_requests(tmp_path):
+    from ops_metric_harvest.oie_batch import run_metric_units
+    summary = run_metric_units(None, {"units": []}, str(tmp_path))
+    assert summary == {"done": 0, "failed": 0, "not_attempted": 0, "samples": 0}
+
+
 def test_an_http_error_raises_and_leaves_no_files(tmp_path):
     with serve_fixture() as (url, fixture, calls, control):
         session = Session(url, retries=1)
@@ -271,3 +302,146 @@ def test_the_same_input_gives_a_byte_identical_plan():
     assert {key: plan[key] for key in ("begin", "end", "days", "sample_budget")} == {
         "begin": 2 * DAY_MS, "end": 4 * DAY_MS, "days": 2, "sample_budget": 200000}
     assert plan["kinds"]["VirtualMachine"]["keys"] == ["cpu|usage_average"]
+
+
+# ---------------------------------------------------------------------------
+# The run command, against the clustered estate.
+# ---------------------------------------------------------------------------
+
+USER = 'invented-operator'
+PASSWORD = 'invented-password'
+
+
+@pytest.fixture(scope='module')
+def clustered():
+    with serve_fixture('clustered') as made:
+        yield made
+
+
+def _metrics_file(directory):
+    path = os.path.join(str(directory), 'metrics.csv')
+    with open(path, 'w', encoding='utf-8') as handle:
+        handle.write('ResourceKind,statKeys\n'
+                     'VirtualMachine,cpu|usage_average,cpu|not-a-real-key\n'
+                     'HostSystem,sys|uptime\n'
+                     'BorgKind,some|key\n')
+    return path
+
+
+def test_run_walks_scope_writes_one_plan_and_fetches_every_unit(clustered, tmp_path, capsys,
+                                                                monkeypatch):
+    from ops_metric_harvest import cli
+    url, fixture, calls, control = clustered
+    # The fake answers the 3rd stats call of a session with a throttling 429;
+    # that retry story has its own tests. Here every unit must POST exactly once.
+    fixture.throttle_served = True
+    out = tmp_path / 'harvest'
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    # The estate is module-scoped, so only the calls this run makes are counted.
+    mark = len(calls)
+    code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
+                     'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
+                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     '--days', '2', '--name', 'harvest'])
+    captured = capsys.readouterr()
+    # Step 3.8: a key with no data, powered-off VMs and a kind with no objects
+    # are all normal - the run still exits 0.
+    assert code == 0, captured.out + captured.err
+    # Step 3.2: the same four scope files `scope` writes.
+    assert {name for name in os.listdir(out)} >= {'relationships.csv', 'roots.csv',
+                                                   'vm-crosswalk.csv', 'provenance.json'}
+    # Step 3.3: the plan, written once, with the server and the tool version.
+    run_dir = out / 'harvest.run'
+    with open(run_dir / 'plan.json', encoding='utf-8') as handle:
+        plan = json.load(handle)
+    assert plan['server'] == url and plan['days'] == 2 and plan['units']
+    # Step 3.4: one stats request per unit, one file pair per unit.
+    queries = [call for call in calls[mark:] if call[1] == '/resources/stats/query']
+    assert len(queries) == len(plan['units'])
+    unit_files = sorted(os.listdir(run_dir / 'units'))
+    assert unit_files == sorted([name for unit in plan['units']
+                                 for name in (unit['id'] + '.csv', unit['id'] + '.json')])
+    # Step 3.6: the last line is the tally; a short run shows no progress lines.
+    lines = [line for line in captured.out.splitlines() if line.strip()]
+    done = sum(1 for name in unit_files if name.endswith('.json'))
+    rows = sum(json.load(open(run_dir / 'units' / name))['rows']
+               for name in unit_files if name.endswith('.json'))
+    assert lines[-1] == f'units: {done} done, 0 failed, 0 not attempted; samples: {rows}'
+    assert len(lines) == 1  # under ten units: the tally line is the only output line
+    # Step 3.7: neither the password nor the session token in any file under out.
+    from ops_metric_harvest.oie_fixtures import FIXTURE_TOKEN
+    for root, _dirs, files in os.walk(out):
+        for name in files:
+            text = open(os.path.join(root, name), encoding='utf-8', errors='replace').read()
+            assert PASSWORD not in text and FIXTURE_TOKEN not in text
+
+
+def test_run_refuses_before_signing_in_when_an_output_already_exists(clustered, tmp_path,
+                                                                     monkeypatch, capsys):
+    from ops_metric_harvest import cli
+    url, fixture, calls, control = clustered
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    for name in ('harvest.zip', 'harvest-PARTIAL.zip', 'harvest-CANCELLED.zip'):
+        out = tmp_path / name.split('.')[0]
+        out.mkdir()
+        (out / name).write_text('x', encoding='utf-8')
+        before = len(calls)
+        code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
+                         'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
+                         _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A'])
+        captured = capsys.readouterr()
+        assert code == 1
+        assert captured.out == ''
+        assert captured.err.count('\n') == 1 and captured.err.strip()
+        assert len(calls) == before, name  # refused before any request went out
+    out = tmp_path / 'rerun'
+    out.mkdir()
+    (out / 'harvest.run').mkdir()
+    before = len(calls)
+    code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
+                     'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
+                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A'])
+    assert code == 1
+    assert len(calls) == before
+
+
+def test_run_refuses_a_bad_metrics_file_before_signing_in(clustered, tmp_path, capsys,
+                                                          monkeypatch):
+    from ops_metric_harvest import cli
+    url, fixture, calls, control = clustered
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    before = len(calls)
+    bad = tmp_path / 'bad.csv'
+    bad.write_text('wrong,header\nVirtualMachine,cpu|usage_average\n', encoding='utf-8')
+    code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
+                     'OMH_TEST_PASSWORD', '--out', str(tmp_path / 'never'), '--metrics',
+                     str(bad), '--cluster', 'vc-harbor-01/Quay-A'])
+    assert code == 1
+    assert not (tmp_path / 'never').exists()
+    assert len(calls) == before
+
+
+def test_a_failed_unit_stops_nothing_but_expiry_stops_the_run(clustered, tmp_path, capsys,
+                                                              monkeypatch):
+    from ops_metric_harvest import cli
+    url, fixture, calls, control = clustered
+    out = tmp_path / 'harvest'
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    mark = len(calls)
+    # A failed unit: the run goes on and exits 1 because not every unit is done.
+    # 403 is never retried, so every unit gets exactly one request.
+    control['failure'] = (lambda method, path, body: path == '/resources/stats/query',
+                          403, 'Forbidden')
+    code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
+                     'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
+                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     '--days', '1', '--name', 'harvest'])
+    captured = capsys.readouterr()
+    control['failure'] = None
+    assert code == 1
+    with open(out / 'harvest.run' / 'plan.json', encoding='utf-8') as handle:
+        plan = json.load(handle)
+    queries = [call for call in calls[mark:] if call[1] == '/resources/stats/query']
+    assert len(queries) == len(plan['units'])  # every unit got its turn despite failures
+    assert 'failed' in captured.out.splitlines()[-1]
+    assert not list((out / 'harvest.run' / 'units').iterdir())

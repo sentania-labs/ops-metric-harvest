@@ -11,8 +11,9 @@ import csv
 import json
 import os
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from .client import SessionExpiredError
 from .engine import request_interval, split_key, stat_interval_seconds
 from .oie_csv import TableWriter
 
@@ -177,3 +178,36 @@ def fetch_metric_unit(client: Any, unit: Dict[str, Any], directory: str) -> Dict
             except OSError:
                 pass
         raise
+
+
+def run_metric_units(client: Any, plan: Dict[str, Any], directory: str,
+                     progress: Optional[Callable[[int, int], None]] = None) -> Dict[str, int]:
+    """Fetch every unit of the plan, one at a time, in plan order.
+
+    A unit that raises is counted failed and the run goes on; a session
+    expiry stops it and the remaining units are not attempted. ``progress``
+    is called with (number, total) after each unit that got its turn, the
+    expired one included. Returns the run's tally.
+    """
+    units = plan["units"]
+    done = failed = not_attempted = samples = 0
+    stopped = False
+    for number, unit in enumerate(units, start=1):
+        try:
+            sidecar = fetch_metric_unit(client, unit, directory)
+        except SessionExpiredError:
+            # The token is gone: this unit failed and the rest are not attempted.
+            failed += 1
+            not_attempted = len(units) - number
+            stopped = True
+        except Exception:
+            failed += 1
+        else:
+            done += 1
+            samples += sidecar["rows"]
+        if progress is not None:
+            progress(number, len(units))
+        if stopped:
+            break
+    return {"done": done, "failed": failed, "not_attempted": not_attempted,
+            "samples": samples}
