@@ -123,8 +123,15 @@ def _clear_stale_scope_files(directory, names=('relationships.csv', 'roots.csv',
 
 
 def _write_failed_provenance(args, selectors, note):
-    """A provenance.json that says FAILED, for a run that never completed."""
+    """A provenance.json that says FAILED, for a run that never completed.
+
+    The record is named for the run (``STEM.provenance.json``): a failed run
+    never overwrites another run's record in the shared OUT.
+    """
     from ops_metric_harvest.oie_headless import write_provenance
+    # `run` names the record for itself; `scope` has no --name and keeps the
+    # plain provenance.json.
+    stem = getattr(args, "name", None)
     write_provenance(args.out, {
         "tool_version": __version__,
         "server": args.server,
@@ -136,7 +143,7 @@ def _write_failed_provenance(args, selectors, note):
         "failed_clusters": [],
         "inferred_hosts": [],
         "objects": [],
-    })
+    }, file_name=f'{stem}.provenance.json' if stem else 'provenance.json')
 
 
 def _scope(args):
@@ -325,11 +332,14 @@ def _run(args):
         except OSError as exc:
             print(str(exc).splitlines()[0], file=sys.stderr)
             return 1
-        _clear_stale_scope_files(out, names=('vm-crosswalk.csv', 'provenance.json'))
+        _clear_stale_scope_files(out, names=(f'{stem}.vm-crosswalk.csv',
+                                             f'{stem}.provenance.json'))
         prepared = walk_scope(client, clusters, payloads, out,
-                              tables_directory=os.path.join(run_dir, 'scope'))
+                              tables_directory=os.path.join(run_dir, 'scope'),
+                              crosswalk_name=f'{stem}.vm-crosswalk.csv')
         write_provenance(out, _redact(scope_provenance(client, clusters, selectors, prepared),
-                                      secrets))
+                                      secrets),
+                         file_name=f'{stem}.provenance.json')
         if prepared['scope_status'] != 'COMPLETE':
             for label in prepared['failed_clusters']:
                 print(f'Scope incomplete for {label}', file=sys.stderr)

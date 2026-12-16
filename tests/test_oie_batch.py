@@ -428,7 +428,8 @@ def test_run_walks_scope_writes_one_plan_and_fetches_every_unit(clustered, tmp_p
     assert code == 0, captured.out + captured.err
     # Step 3.2: the scope files live in the run folder from the walk onward;
     # OUT keeps the crosswalk, the provenance record and the ZIP itself.
-    assert {name for name in os.listdir(out)} >= {'vm-crosswalk.csv', 'provenance.json',
+    assert {name for name in os.listdir(out)} >= {'harvest.vm-crosswalk.csv',
+                                                   'harvest.provenance.json',
                                                    'harvest.zip'}
     assert not (out / 'relationships.csv').exists() and not (out / 'roots.csv').exists()
     run_dir = out / 'harvest.run'
@@ -642,7 +643,7 @@ def test_reflected_credentials_are_redacted_before_any_file_is_written(clustered
     captured = capsys.readouterr()
     control['override'] = None
     assert code == 0, captured.out + captured.err
-    provenance = json.loads((out / 'provenance.json').read_text(encoding='utf-8'))
+    provenance = json.loads((out / 'harvest.provenance.json').read_text(encoding='utf-8'))
     assert '[REDACTED]' in provenance['operations']['release']
     for root, _dirs, files in os.walk(out):
         for name in files:
@@ -695,7 +696,7 @@ def test_an_early_failure_writes_failed_provenance_exactly_as_scope_does(cluster
                      '--days', '1', '--name', 'harvest'])
     control['failure'] = None
     assert code == 1
-    provenance = json.loads((out / 'provenance.json').read_text(encoding='utf-8'))
+    provenance = json.loads((out / 'harvest.provenance.json').read_text(encoding='utf-8'))
     assert provenance['scope_status'] == 'FAILED'
     assert provenance['scope_details'] and all(line for line in provenance['scope_details'])
     # And a failed sign-in records FAILED too, as in `scope`.
@@ -707,7 +708,7 @@ def test_an_early_failure_writes_failed_provenance_exactly_as_scope_does(cluster
                      '--days', '1', '--name', 'harvest'])
     control['failure'] = None
     assert code == 1
-    provenance = json.loads((out2 / 'provenance.json').read_text(encoding='utf-8'))
+    provenance = json.loads((out2 / 'harvest.provenance.json').read_text(encoding='utf-8'))
     assert provenance['scope_status'] == 'FAILED'
     assert provenance['scope_details'] == ['sign-in failed']
 
@@ -843,7 +844,7 @@ def test_a_partial_scope_exits_one_even_when_every_unit_is_done(clustered, tmp_p
     captured = capsys.readouterr()
     control['failure'] = None
     assert code == 1
-    provenance = json.loads((out / 'provenance.json').read_text(encoding='utf-8'))
+    provenance = json.loads((out / 'harvest.provenance.json').read_text(encoding='utf-8'))
     assert provenance['scope_status'] == 'PARTIAL'
     with open(out / 'harvest.run' / 'plan.json', encoding='utf-8') as handle:
         plan = json.load(handle)
@@ -2463,7 +2464,7 @@ def test_a_run_that_fails_before_the_first_unit_does_not_block_the_retry(cluster
     control['failure'] = None
     captured = capsys.readouterr()
     assert code == 1, captured.out
-    provenance = json.loads((out / 'provenance.json').read_text(encoding='utf-8'))
+    provenance = json.loads((out / 'harvest.provenance.json').read_text(encoding='utf-8'))
     assert provenance['scope_status'] == 'FAILED'
     # No run folder was created: nothing blocks the retry.
     assert not (out / 'harvest.run').exists()
@@ -2479,16 +2480,16 @@ def test_a_run_that_fails_before_the_first_unit_does_not_block_the_retry(cluster
 
 def test_an_existing_run_folder_is_refused_even_beside_a_failed_record(clustered, tmp_path,
                                                                        capsys, monkeypatch):
-    """provenance.json is shared by every run in OUT: a FAILED record from
-    another run never licenses deleting this run folder. An existing STEM.run
-    always refuses the run and is left untouched, before any request."""
+    """A FAILED record - this run's or another's - never licenses deleting
+    the run folder. An existing STEM.run always refuses the run and is left
+    untouched, before any request."""
     from ops_metric_harvest import cli
     url, fixture, calls, control = clustered
     out = tmp_path / 'harvest'
     out.mkdir()
-    (out / 'provenance.json').write_text(json.dumps({"scope_status": "FAILED",
-                                                     "scope_details": ["sign-in failed"]}),
-                                         encoding='utf-8')
+    (out / 'harvest.provenance.json').write_text(json.dumps({"scope_status": "FAILED",
+                                                              "scope_details": ["sign-in failed"]}),
+                                                 encoding='utf-8')
     leftover = out / 'harvest.run' / 'units'
     leftover.mkdir(parents=True)
     (leftover / 'stale.json').write_text('{}', encoding='utf-8')
@@ -2528,7 +2529,7 @@ def _run_layout(tmp_path, *, rel_rows=(), root_rows=(), unit_files=(), provenanc
         writer.writerow(["root_id", "object_id", "depth", "via_unexported"])
         writer.writerows(root_rows)
     if provenance:
-        with open(out / "provenance.json", "w", encoding="utf-8") as handle:
+        with open(out / "harvest.provenance.json", "w", encoding="utf-8") as handle:
             json.dump({"scope_status": "COMPLETE"}, handle)
     for unit_id, rows, sidecar in unit_files:
         with open(run_dir / "units" / (unit_id + ".csv"), "w", encoding="utf-8") as handle:
@@ -2864,7 +2865,7 @@ def test_a_failed_provenance_update_leaves_the_old_record_whole(tmp_path, monkey
     from ops_metric_harvest import oie_batch
     out, _run_dir = _run_layout(tmp_path, provenance=False)
     old = {"scope_status": "COMPLETE", "selectors": ["vc-harbor-01/Quay-A"]}
-    with open(out / "provenance.json", "w", encoding="utf-8") as handle:
+    with open(out / "harvest.provenance.json", "w", encoding="utf-8") as handle:
         json.dump(old, handle)
 
     def no_replace(*args, **kwargs):
@@ -2876,9 +2877,9 @@ def test_a_failed_provenance_update_leaves_the_old_record_whole(tmp_path, monkey
                 "object_details": [], "omitted_kinds": []}
     with pytest.raises(OSError):
         oie_batch.package_run(str(out), "harvest", plan, prepared, [], [])
-    with open(out / "provenance.json", encoding="utf-8") as handle:
+    with open(out / "harvest.provenance.json", encoding="utf-8") as handle:
         assert json.load(handle) == old
-    assert sorted(os.listdir(out)) == ["harvest.run", "harvest.zip", "provenance.json"]
+    assert sorted(os.listdir(out)) == ["harvest.provenance.json", "harvest.run", "harvest.zip"]
 
 
 def test_the_package_records_when_the_session_expired(tmp_path):
@@ -2911,22 +2912,69 @@ def test_publishing_the_package_keeps_the_scope_files_in_the_run_folder(tmp_path
                                rel_rows=[("22222222-2222-2222-2222-222222222222",
                                           "33333333-3333-3333-3333-333333333333",
                                           "2025-11-29T00:00:00.000Z")])
-    with open(out / "vm-crosswalk.csv", "w", encoding="utf-8") as handle:
+    with open(out / "harvest.vm-crosswalk.csv", "w", encoding="utf-8") as handle:
         handle.write("vcenter_name\n")
-    with open(out / "provenance.json", "w", encoding="utf-8") as handle:
+    with open(out / "harvest.provenance.json", "w", encoding="utf-8") as handle:
         json.dump({"scope_status": "COMPLETE", "selectors": ["vc-harbor-01/Quay-A"]}, handle)
     plan = {"units": [], "prop_units": [], "days": 1}
     package_run(str(out), "harvest", plan, _prepared(), [], [])
     assert (run_dir / "scope" / "relationships.csv").exists()
     assert (run_dir / "scope" / "roots.csv").exists()
-    assert (out / "vm-crosswalk.csv").exists()
-    assert (out / "provenance.json").exists()
+    assert (out / "harvest.vm-crosswalk.csv").exists()
+    assert (out / "harvest.provenance.json").exists()
     assert (run_dir / "units").is_dir()
-    with open(out / "provenance.json", encoding="utf-8") as handle:
+    with open(out / "harvest.provenance.json", encoding="utf-8") as handle:
         provenance = json.load(handle)
     assert provenance["selectors"] == ["vc-harbor-01/Quay-A"]
     assert provenance["zip_file"] == "harvest.zip"
     assert provenance["zip_status"] == "COMPLETE"
+
+
+def test_two_runs_in_one_out_never_touch_each_other(clustered, tmp_path, capsys,
+                                                    monkeypatch):
+    """LIVE DEFECT: runs with different --name in one --out must not touch
+    each other. Run A completes; run B with another name and the wrong
+    password fails at sign-in; every byte run A left is unchanged, and the
+    failure record names run B."""
+    from ops_metric_harvest import cli
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    out = tmp_path / 'harvest'
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
+                     'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
+                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     '--days', '1', '--name', 'harvest'])
+    captured = capsys.readouterr()
+    assert code == 0, captured.out + captured.err
+    assert (out / 'harvest.provenance.json').exists()
+    assert (out / 'harvest.vm-crosswalk.csv').exists()
+
+    def snapshot():
+        state = {}
+        for root, _dirs, files in os.walk(out):
+            for name in sorted(files):
+                path = os.path.join(root, name)
+                state[os.path.relpath(path, out)] = open(path, 'rb').read()
+        return state
+
+    before = snapshot()
+    # Run B: a different name, the wrong password. It fails at sign-in.
+    control['failure'] = ('/auth/token/acquire', 401, 'Unauthorized')
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD + '-wrong')
+    code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
+                     'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
+                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     '--days', '1', '--name', 'other'])
+    control['failure'] = None
+    captured = capsys.readouterr()
+    assert code == 1, captured.out
+    assert (out / 'other.provenance.json').exists()  # the failure names run B
+    assert not (out / 'other.run').exists()
+    after = snapshot()
+    # Every file run A left is byte-identical; run B added only its own record.
+    assert {name: after[name] for name in before} == before
+    assert set(after) - set(before) == {'other.provenance.json'}
 
 
 def test_a_refused_stem_is_a_usage_error_before_sign_in(clustered, tmp_path, capsys,

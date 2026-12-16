@@ -503,7 +503,8 @@ def walk_scope(client: OpsClient, clusters: List[ClusterRow],
                cluster_payloads: Dict[str, dict], directory: str, *,
                max_depth: int = CLUSTER_MAX_DEPTH,
                should_stop: Optional[Callable[[], bool]] = None,
-               tables_directory: Optional[str] = None) -> dict:
+               tables_directory: Optional[str] = None,
+               crosswalk_name: str = "vm-crosswalk.csv") -> dict:
     """Walk every selected cluster, write the scope files and the crosswalk.
 
     Two phases keep the output independent of the order the clusters were
@@ -613,7 +614,7 @@ def walk_scope(client: OpsClient, clusters: List[ClusterRow],
     for cluster in ordered:
         scopes[cluster.resource_id].write_csv(tables)
     counts = tables.close()
-    crosswalk_path = write_crosswalk(directory, crosswalk)
+    crosswalk_path = write_crosswalk(directory, crosswalk, path_name=crosswalk_name)
     status = "CANCELLED" if any(s.cancelled for s in scopes.values()) else (
         "COMPLETE" if all(s.complete for s in scopes.values()) else "PARTIAL")
     details = [f"Relationship query failed: {f.object_id} ({f.relationship}, {f.detail})"
@@ -649,9 +650,11 @@ def walk_scope(client: OpsClient, clusters: List[ClusterRow],
             "crosswalk_rows": len(crosswalk)}
 
 
-def write_crosswalk(directory: str, rows: List[dict]) -> str:
-    """Write vm-crosswalk.csv beside the scope files; returns its path."""
-    path = os.path.join(directory, "vm-crosswalk.csv")
+def write_crosswalk(directory: str, rows: List[dict], path_name: str = "vm-crosswalk.csv") -> str:
+    """Write the vm-crosswalk table; returns its path. ``path_name`` lets a
+    run name the file for itself (``STEM.vm-crosswalk.csv``) beside the
+    scope command's plain ``vm-crosswalk.csv``."""
+    path = os.path.join(directory, path_name)
     writer = TableWriter("vm-crosswalk.csv", path)
     for row in rows:
         writer.write(**row)
@@ -659,9 +662,11 @@ def write_crosswalk(directory: str, rows: List[dict]) -> str:
     return path
 
 
-def write_provenance(directory: str, provenance: dict) -> str:
-    """Write the scope's provenance record; returns its path."""
-    path = os.path.join(directory, "provenance.json")
+def write_provenance(directory: str, provenance: dict,
+                     file_name: str = "provenance.json") -> str:
+    """Write the scope's provenance record; returns its path. ``file_name``
+    lets a run name the record for itself (``STEM.provenance.json``)."""
+    path = os.path.join(directory, file_name)
     with open(path, "w", encoding="utf-8") as handle:
         json.dump(provenance, handle, indent=2, sort_keys=True)
         handle.write("\n")

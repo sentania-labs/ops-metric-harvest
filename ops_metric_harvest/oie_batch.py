@@ -852,16 +852,16 @@ def _record_scope(writer: Any, prepared: Dict[str, Any]) -> None:
                  prepared.get("omitted_kinds") or [])
 
 
-def _record_zip_in_provenance(out: str, result: Any) -> None:
-    """The provenance record gains the ZIP's file name and status. Nothing
-    else in OUT is touched: the crosswalk, the run folder and its scope
-    files stay for as long as the operator keeps them.
+def _record_zip_in_provenance(out: str, stem: str, result: Any) -> None:
+    """The run's provenance record gains the ZIP's file name and status.
+    Nothing else in OUT is touched: the crosswalk, the run folder and its
+    scope files stay for as long as the operator keeps them.
 
     The update is written to a temp file in the same folder and renamed
     over the old record, so a write that fails part-way leaves the old
     provenance whole.
     """
-    prov_path = os.path.join(out, "provenance.json")
+    prov_path = os.path.join(out, stem + ".provenance.json")
     if not os.path.exists(prov_path):
         return
     with open(prov_path, encoding="utf-8") as handle:
@@ -928,5 +928,5 @@ def package_run(out: str, stem: str, plan: Dict[str, Any], prepared: Dict[str, A
         status = "PARTIAL" if gap or (prepared.get("scope_status") or "COMPLETE") != "COMPLETE" \
             else "COMPLETE"
         result = writer.finish(status, "the session expired" if expired else "")
-        _record_zip_in_provenance(out, result)
+        _record_zip_in_provenance(out, stem, result)
         return result
