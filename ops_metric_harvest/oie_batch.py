@@ -722,6 +722,11 @@ def build_coverage(plan: Dict[str, Any], units_dir: str, statkeys_dir: str,
                     row["detail"] = {"failed": "unit failed",
                                      "not_attempted": "not attempted",
                                      "expired": "session expired"}[status]
+                elif unit.get("wildcard"):
+                    # A wildcard pair always came back; its count says returned
+                    # or empty - there is no "unsupported" for a wildcard key.
+                    pair = written.get((object_id, key)) or {}
+                    row["outcome"] = "returned" if int(pair.get("rows") or 0) > 0 else "empty"
                 elif (object_id, key) in written and not written[(object_id, key)].get("empty"):
                     row["outcome"] = "returned"
                 elif (object_id, key) in written:

@@ -2157,3 +2157,32 @@ def test_a_wildcard_unit_fails_wholesale_and_leaves_nothing(tmp_path):
                                      "keys": ["virtualDisk:*|datastore"],
                                      "objects": [VM_A], "wildcard": True}, str(directory), EPOCH_MS)
     assert os.listdir(directory) == []
+
+
+def test_build_coverage_tells_wildcard_units_returned_and_empty(tmp_path):
+    """Rule 7: one property row per planned (object, wildcard key), field_key
+    the wildcard as asked. A wildcard sidecar counts rows per pair: >= 1 is
+    "returned", the unit done with 0 is "empty" - never "unsupported". The
+    denied/failed/not-attempted/expired rules stand as they are."""
+    from ops_metric_harvest.oie_batch import build_plan, build_coverage
+    units_dir, statkeys_dir = tmp_path / "units", tmp_path / "run"
+    units_dir.mkdir()
+    plan = build_plan(_objects(VM_A, VM_B), {"VirtualMachine": ["cpu|usage_average"]},
+                      EPOCH_MS, days=1,
+                      property_fields={"VirtualMachine": ["virtualDisk:*|datastore"]})
+    unit = plan["prop_units"][0]
+    _write_prop_sidecar(str(units_dir), unit, [
+        {"object_id": VM_A, "key": "virtualDisk:*|datastore", "rows": 3},
+        {"object_id": VM_B, "key": "virtualDisk:*|datastore", "rows": 0},
+    ])
+    rows = [row for row in build_coverage(plan, str(units_dir), str(statkeys_dir), {})
+            if row["field_type"] == "property"]
+    assert [(row["object_id"], row["outcome"]) for row in rows] == [
+        (VM_A, "returned"), (VM_B, "empty")]
+    assert {row["field_key"] for row in rows} == {"virtualDisk:*|datastore"}
+    # An expired unit's wildcard pairs are failed, exactly like ordinary ones.
+    rows = [row for row in build_coverage(plan, str(units_dir), str(statkeys_dir),
+                                          {unit["id"]: "expired"})
+            if row["field_type"] == "property"]
+    assert {row["outcome"] for row in rows} == {"failed"}
+    assert {row["detail"] for row in rows} == {"session expired"}
