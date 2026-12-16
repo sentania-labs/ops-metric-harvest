@@ -602,3 +602,55 @@ def test_cli_scope_never_prints_or_writes_a_server_error_body(estate, tmp_path, 
     assert code == 1, text
     assert PASSWORD not in text and 'echoed by the server' not in text
     assert 'HTTP 403 on GET /resources' in text
+
+
+def test_cli_turns_http_errors_and_timeouts_into_one_line_errors(estate, tmp_path, capsys,
+                                                                 monkeypatch):
+    """Rule 9: 503 at login, 403 and 401 at inventory, a response slower than
+    the client timeout - each ends as one console line with the status, exit 1,
+    and never a Python traceback."""
+    from ops_metric_harvest import client as client_module
+    url, _, _, control = estate
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    base = ['scope', '--server', url, '--user', USER, '--password-env', 'OMH_TEST_PASSWORD',
+            '--out', str(tmp_path / 'out'), '--cluster', 'vc-harbor-01/Quay-A']
+    for path, status in (('/auth/token/acquire', 503), ('/resources', 403), ('/resources', 401)):
+        control['failure'] = (path, status, 'injected')
+        try:
+            code = cli.main(base)
+        except Exception as exc:
+            pytest.fail(f'the CLI raised {type(exc).__name__} instead of a code: {exc}')
+        finally:
+            control['failure'] = None
+        captured = capsys.readouterr()
+        text = captured.out + captured.err
+        assert code == 1, text
+        assert 'Traceback' not in text, text
+        lines = [line for line in text.splitlines() if line.strip()]
+        assert len(lines) == 1, text
+        assert str(status) in lines[0], text
+    capsys.readouterr()
+
+    class QuickClient(client_module.OpsClient):
+        def __init__(self, *args, **kwargs):
+            kwargs.setdefault('timeout', 1)
+            kwargs.setdefault('retries', 1)
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(client_module, 'OpsClient', QuickClient)
+    # Only the inventory query stalls; sign-in stays fast.
+    control['delay'] = lambda command, path, body: 3 if path == '/resources' else 0
+    try:
+        code = cli.main(['clusters', '--server', url, '--user', USER,
+                         '--password-env', 'OMH_TEST_PASSWORD'])
+    except Exception as exc:
+        pytest.fail(f'the CLI raised {type(exc).__name__} instead of a code: {exc}')
+    finally:
+        control['delay'] = 0
+    captured = capsys.readouterr()
+    text = captured.out + captured.err
+    assert code == 1, text
+    assert 'Traceback' not in text, text
+    lines = [line for line in text.splitlines() if line.strip()]
+    assert len(lines) == 1, text
+    assert 'Network error' in lines[0], text
