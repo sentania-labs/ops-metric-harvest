@@ -309,6 +309,24 @@ def test_templates_enter_only_through_the_parent_host_property(client):
     assert {e['row']['resourceKey']['name'] for e in found2.values()} == {'tpl-harbor-33'}
 
 
+def test_walk_scope_returns_one_object_detail_entry_per_kept_object(client, estate, tmp_path):
+    """Batch part 2, step 1: the scope walk also hands back what the batch plan
+    needs - one {"id", "name", "adapter_kind", "kind"} entry per kept object,
+    nothing more, and nothing else about the walk changes."""
+    _, fixture, _, _ = estate
+    inventory, payloads = cluster_inventory(client)
+    resolved = resolve_from(inventory, ['vc-harbor-01/Quay-A'])
+    prepared = walk_scope(client, resolved, payloads, str(tmp_path / 'details'))
+    details = prepared['object_details']
+    by_id = {entry['id']: entry for entry in details}
+    # One entry per kept object, and exactly the object list the record names.
+    assert len(by_id) == len(details)
+    assert sorted(by_id) == prepared['objects']
+    assert all(set(entry) == {'id', 'name', 'adapter_kind', 'kind'} for entry in details)
+    off = by_id[fixture._public_ids['vm-3002']]
+    assert (off['name'], off['adapter_kind'], off['kind']) == ('web-32', 'VMWARE', 'VirtualMachine')
+
+
 def test_templates_report_their_host_and_datastore_from_plain_string_values(estate, client,
                                                                             tmp_path):
     """Step 1: a plain-string property value is the value itself - the last one

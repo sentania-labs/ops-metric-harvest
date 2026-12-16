@@ -616,12 +616,21 @@ def walk_scope(client: OpsClient, clusters: List[ClusterRow],
     details += [line for s in scopes.values() for line in cross_check_lines(s.cross_checks)]
     failed_clusters = [cluster.label for cluster in ordered
                        if not scopes[cluster.resource_id].complete]
+    # What a batch fetch needs to plan from: one entry per kept object, whatever
+    # scope saw it first.
+    kept: Dict[str, dict] = {}
+    for scope in scopes.values():
+        for resource_id, obj in scope.objects.items():
+            kept[resource_id] = obj
     return {"scope_status": status, "scope_details": details,
             "failed_clusters": failed_clusters, "scope_files": counts,
             "crosswalk": crosswalk_path, "inferred_hosts": inferred_hosts,
             "not_existing": not_existing,
             "objects": sorted({resource_id for scope in scopes.values()
                                for resource_id in scope.objects}),
+            "object_details": [{"id": resource_id, "name": obj["name"],
+                                "adapter_kind": obj["adapterKind"], "kind": obj["resourceKind"]}
+                               for resource_id, obj in sorted(kept.items())],
             "crosswalk_rows": len(crosswalk)}
 
 
