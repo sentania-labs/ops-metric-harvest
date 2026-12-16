@@ -1608,6 +1608,36 @@ def test_relogin_none_is_exactly_the_behaviour_without_it(tmp_path):
         "errors": {"props-x-000": "expired", "props-x-001": "expired"}}
 
 
+def test_an_expired_unit_leaves_nothing_behind_and_the_replay_writes_it_once(tmp_path):
+    """Rule 7: the unit that dies on its first request leaves no file of its
+    own at that moment, and the replay after the one sign-in writes its file
+    pair exactly once - no leftovers, no .tmp, no duplicate."""
+    from ops_metric_harvest.client import SessionExpiredError
+    from ops_metric_harvest.oie_batch import run_metric_units
+    directory = str(tmp_path)
+    plan = {"units": [{"id": f"u-{n:03d}", "objects": ["x"], "keys": ["k"],
+                       "begin": 0, "end": DAY_MS} for n in range(3)]}
+    calls, snapshots = [], []
+
+    class Client:
+        def _request(self, method, path, body=None):
+            calls.append(path)
+            if len(calls) == 2:
+                # At the failed request's own moment: only the unit that
+                # finished before it has files.
+                snapshots.append(sorted(os.listdir(directory)))
+                raise SessionExpiredError('expired', 'server', 0)
+            return {"values": []}
+
+    summary = run_metric_units(Client(), plan, directory, relogin=lambda: None)
+    assert summary["done"] == 3
+    assert snapshots == [["u-000.csv", "u-000.json"]]
+    # Every unit holds its pair exactly once, and nothing else is in the folder.
+    assert sorted(os.listdir(directory)) == sorted(
+        name for unit in plan["units"]
+        for name in (unit["id"] + ".csv", unit["id"] + ".json"))
+
+
 def test_run_coverage_says_session_expired_after_a_401_on_a_stats_query(clustered, tmp_path,
                                                                        capsys, monkeypatch):
     """Fix 7, end to end: discovery succeeds, the first stats query of a
