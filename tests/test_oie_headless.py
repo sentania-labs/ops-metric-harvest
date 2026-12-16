@@ -763,6 +763,37 @@ def test_a_401_during_a_cluster_query_is_handled_like_a_403(estate, tmp_path, ca
     assert record['failed_clusters'] == ['vc-harbor-01/Quay-A']
 
 
+class _StubClient:
+    """Answers one frozen latest-properties payload; nothing else is called."""
+
+    def __init__(self, payload):
+        self.payload = payload
+
+    def _request(self, method, path, params=None, body=None):
+        assert path == '/resources/properties/latest/query'
+        return self.payload
+
+
+def test_null_property_samples_are_skipped_in_both_envelopes():
+    """Finding 9: a null sample in a latest-property response is skipped, not
+    a crash - in the property-list envelope and the reference
+    property-contents envelope alike."""
+    envelope = {'values': [{'objectId': 'vm-1', 'resourceId': 'vm-1',
+                            'property-list': [
+                                {'key': POWER_KEY, 'values': [None]},
+                                {'key': TEMPLATE_FLAG_KEY,
+                                 'values': [{'timestamp': 1, 'data': ['true']}]}]}]}
+    reference = {'values': [{'resourceId': 'vm-1',
+                             'property-contents': {'property-content': [
+                                 {'statKey': POWER_KEY, 'values': [None]},
+                                 {'statKey': TEMPLATE_FLAG_KEY,
+                                  'values': [{'timestamp': 1, 'data': ['true']}]}]}}]}
+    for payload in (envelope, reference):
+        got = properties_latest(_StubClient(payload), ['vm-1'],
+                                (POWER_KEY, TEMPLATE_FLAG_KEY))
+        assert got == {'vm-1': {POWER_KEY: None, TEMPLATE_FLAG_KEY: 'true'}}
+
+
 def test_an_unrecognized_bulk_response_is_an_error_not_an_empty_walk(estate, tmp_path, capsys,
                                                                      monkeypatch):
     """Finding 5: a relationships response without the expected list is an

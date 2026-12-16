@@ -235,6 +235,10 @@ def properties_latest(client: OpsClient, resource_ids: List[str], keys,
                     found[key] = None
                     continue
                 sample = samples[-1]
+                if not isinstance(sample, dict):
+                    # A null sample carries no value; the key stays null.
+                    found[key] = None
+                    continue
                 carried = sample.get("data", sample.get("values", [None]))
                 found[key] = carried[-1] if carried else None
     return values
