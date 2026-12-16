@@ -3003,6 +3003,29 @@ def test_a_packaging_raise_is_a_one_line_cause_and_leaves_the_run_intact(cluster
     assert not (out / 'harvest.zip').exists()
 
 
+def test_a_packaging_raise_without_a_message_still_prints_one_line(clustered, tmp_path,
+                                                                   capsys, monkeypatch):
+    """Finding 8: a packaging exception whose message is empty must still be
+    one line on stderr - the exception's class name - and exit 1."""
+    from ops_metric_harvest import cli, oie_batch
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    out = tmp_path / 'harvest'
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+
+    def boom(*args, **kwargs):
+        raise RuntimeError()
+
+    monkeypatch.setattr(oie_batch, 'package_run', boom)
+    code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
+                     'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
+                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     '--days', '1', '--name', 'harvest'])
+    captured = capsys.readouterr()
+    assert code == 1
+    assert captured.err.strip() == 'RuntimeError'
+
+
 def test_the_run_publishes_a_validated_zip(clustered, tmp_path, capsys, monkeypatch):
     """Rule 13: the e2e package - open the ZIP, check its file list, validate
     every CSV inside, the metric rows equal the sum of the unit sidecars, and

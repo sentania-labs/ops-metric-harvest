@@ -392,7 +392,10 @@ def _run(args):
             result = package_run(out, stem, plan, prepared, selectors, rows,
                                  expired=expired, secrets=secrets)
         except Exception as exc:
-            print(str(exc).splitlines()[0] or exc.__class__.__name__, file=sys.stderr)
+            # Finding 8: a raise with an empty message still prints one line -
+            # the exception's class name - never a traceback.
+            lines = str(exc).splitlines()
+            print(lines[0] if lines and lines[0] else exc.__class__.__name__, file=sys.stderr)
             return 1
         print(f'packaged: {result.path} ({result.status})')
         # Step 3.6, step 4: exit 0 only on a complete scope with no failed or
