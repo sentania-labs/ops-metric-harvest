@@ -410,11 +410,17 @@ class TableWriter:
             self._buffered = 0
 
     def close(self) -> str:
-        """Flush and close; returns the SHA-256 of the file."""
+        """Flush and close; returns the SHA-256 of the file.
+
+        The handle closes even when the flush raises: cleanup must always be
+        able to delete the file, which Windows forbids while a handle is open.
+        """
         if self._handle is not None:
-            self._flush()
-            self._handle.close()
-            self._handle = None
+            try:
+                self._flush()
+            finally:
+                self._handle.close()
+                self._handle = None
         return self._sha.hexdigest()
 
 

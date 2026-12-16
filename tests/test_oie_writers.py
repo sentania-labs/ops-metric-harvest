@@ -785,3 +785,29 @@ def test_fallback_publish_keeps_a_part_file_it_did_not_create(tmp_path, monkeypa
     with pytest.raises(FileExistsError):
         writer.finish("COMPLETE")
     assert other.read_text() == "another export's output"
+
+
+def test_close_closes_the_handle_even_when_a_flush_raises(tmp_path):
+    """Finding 6: if the flush fails, close() still closes the handle, so
+    cleanup can always delete the tmp file (Windows cannot delete an open
+    one); the error itself still propagates."""
+    path = tmp_path / "properties.csv"
+    writer = TableWriter("properties.csv", str(path))
+    writer.write(**property_row())
+
+    class Broken:
+        closed = False
+
+        def write(self, _data):
+            raise OSError("flush fails")
+
+        def close(self):
+            self.closed = True
+
+    broken = Broken()
+    writer._handle = broken
+    with pytest.raises(OSError):
+        writer.close()
+    assert broken.closed
+    assert writer._handle is None
+    os.remove(path)  # the tmp file is deletable: nothing holds it open
