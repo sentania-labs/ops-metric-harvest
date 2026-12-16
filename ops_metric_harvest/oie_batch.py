@@ -625,11 +625,14 @@ def run_property_units(client: Any, plan: Dict[str, Any], directory: str,
 
 
 def redact_secrets(value: Any, secrets: List[str]) -> Any:
-    """Every occurrence of any secret inside any string value becomes
-    [REDACTED]; lists and dicts are walked, everything else passes through.
+    """Every occurrence of any secret inside any string value AND any
+    dictionary key becomes [REDACTED]; lists and dicts are walked, everything
+    else passes through.
 
     The one redaction behind provenance, the plan and the statkeys cache:
-    whatever a server reflects, no held credential reaches a written file.
+    whatever a server reflects, no held credential reaches a written file -
+    a secret reflected into a structured answer's KEYS is redacted exactly as
+    one reflected into a value is.
     """
     if isinstance(value, str):
         for secret in secrets:
@@ -639,7 +642,8 @@ def redact_secrets(value: Any, secrets: List[str]) -> Any:
     if isinstance(value, list):
         return [redact_secrets(item, secrets) for item in value]
     if isinstance(value, dict):
-        return {key: redact_secrets(item, secrets) for key, item in value.items()}
+        return {redact_secrets(key, secrets): redact_secrets(item, secrets)
+                for key, item in value.items()}
     return value
 
 

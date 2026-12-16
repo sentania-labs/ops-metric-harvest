@@ -2133,6 +2133,76 @@ def test_an_expiry_during_the_property_phase_recovers(clustered, tmp_path, capsy
         assert json.load(handle)['sign_ins'] == 2
 
 
+def test_secrets_in_property_answer_keys_reach_no_file_after_a_re_sign_in(
+        clustered, tmp_path, capsys, monkeypatch):
+    """Finding 1 end to end: after a real re-sign-in, a latest-property
+    answer whose structured value carries the password and BOTH tokens as
+    dictionary keys reaches no unit file and no ZIP member - the keys are
+    redacted exactly as the values are."""
+    import zipfile
+    from ops_metric_harvest import cli
+    from ops_metric_harvest.oie_fixtures import EPOCH_MS
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    queries = []
+
+    def expire_on_the_second_query(method, path, body):
+        if path == '/resources/stats/query':
+            queries.append(body)
+            if len(queries) == 2:
+                control['expire_after'] = 0
+        return 0
+
+    def tainted(body):
+        # The keys are the password and whatever tokens the run has held by
+        # the time the answer is served - the walk asks before the re-sign-in,
+        # the property units after it.
+        keys = {PASSWORD: 'host-a'}
+        for number, token in enumerate(control['tokens']):
+            keys[token] = f'host-b{number}'
+        identifier = (body.get('resourceIds') or [None])[0]
+        return {"values": [{"resourceId": identifier,
+                            "property-contents": {"property-content": [
+                                {"statKey": "summary|hostname", "timestamps": [EPOCH_MS],
+                                 "values": [{"data": [keys]}]}]}}]}
+
+    control['delay'] = expire_on_the_second_query
+    control['tokens'] = []
+    control['override'] = (lambda method, path, body: path == '/resources/properties/latest/query',
+                           tainted)
+    out = tmp_path / 'harvest'
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    props = os.path.join(str(tmp_path), 'properties.csv')
+    with open(props, 'w', encoding='utf-8') as handle:
+        handle.write('ResourceKind,propertyKeys\nVirtualMachine,summary|hostname\n')
+    try:
+        code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
+                         'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
+                         _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                         '--days', '1', '--name', 'harvest', '--properties', props])
+        issued = list(control['tokens'])
+    finally:
+        control['delay'] = 0
+        control['expire_after'] = None
+        control['expire_served'] = 0
+        control['expire_done'] = False
+        control['tokens'] = None
+        control['override'] = None
+    captured = capsys.readouterr()
+    assert code == 0, captured.out + captured.err
+    # The run re-signed in once, so both tokens and the password were held.
+    first, second = issued
+    written = ''
+    for name in os.listdir(out / 'harvest.run' / 'units'):
+        if name.startswith('props-') and name.endswith('.csv'):
+            written += open(out / 'harvest.run' / 'units' / name, encoding='utf-8').read()
+    with zipfile.ZipFile(out / 'harvest.zip') as archive:
+        written += archive.read('properties.csv').decode('utf-8')
+    assert '[REDACTED]' in written
+    for held in (PASSWORD, first, second):
+        assert held not in written
+
+
 # ---------------------------------------------------------------------------
 # Batch part 4: latest properties.
 # ---------------------------------------------------------------------------
@@ -3288,6 +3358,20 @@ def test_the_package_records_how_many_sign_ins_the_run_needed(tmp_path):
         assert json.loads(archive.read("manifest.json"))["sign_ins"] == 1
     with open(other / "harvest.provenance.json", encoding="utf-8") as handle:
         assert json.load(handle)["sign_ins"] == 1
+
+
+def test_the_redactor_redacts_dictionary_keys_as_well_as_values():
+    """Finding 1: a secret reflected in a structured answer's dictionary KEYS
+    is redacted too - the review's case wrote the password and both tokens
+    into a unit CSV and the ZIP through property keys."""
+    from ops_metric_harvest.oie_batch import redact_secrets
+    secrets = ['invented-password', 'first-invented-token', 'second-invented-token']
+    redacted = redact_secrets({
+        'invented-password': {'second-invented-token': 'value invented-password'},
+        'plain': [{'invented-password': 1, 'ok': 'x'}],
+    }, secrets)
+    assert redacted == {'[REDACTED]': {'[REDACTED]': 'value [REDACTED]'},
+                        'plain': [{'[REDACTED]': 1, 'ok': 'x'}]}
 
 
 def _metric_unit_row(object_id, key="cpu|usage_average", value=1.0):
