@@ -4447,15 +4447,15 @@ def test_a_cancelled_run_resumes_and_finishes(clustered, tmp_path, capsys, monke
     assert len(stats) == 3
     # The frozen plan is byte-for-byte untouched.
     assert (run_dir / 'plan.json').read_bytes() == plan_bytes
-    # Rule 9: the manifest and the provenance record how many units this
-    # resume fetched and the ORIGINAL start time.
+    # Rule 9: the manifest and the provenance record how many times this run
+    # was resumed and the ORIGINAL start time.
     with zipfile.ZipFile(out / 'harvest.zip') as archive:
         manifest = json.loads(archive.read('manifest.json'))
     assert manifest['status'] == 'COMPLETE'
-    assert manifest['resumed'] == 3
+    assert manifest['resumed'] == 1
     assert manifest['run_started_at'] == format_timestamp(plan['run_started_at'])
     with open(out / 'harvest.provenance.json', encoding='utf-8') as handle:
-        assert json.load(handle)['resumed'] == 3
+        assert json.load(handle)['resumed'] == 1
     # Every unit holds its pair; the finished run is a whole run.
     with open(run_dir / 'plan.json', encoding='utf-8') as handle:
         assert sorted(os.listdir(run_dir / 'units')) == sorted(
@@ -4577,10 +4577,12 @@ def test_a_plan_without_the_new_recorded_fields_still_resumes(clustered, tmp_pat
 
 def test_resume_refuses_an_existing_package_and_clears_a_dead_packaging(clustered, tmp_path,
                                                                         capsys, monkeypatch):
-    """Rule 6: a resume refuses an existing ZIP or PARTIAL ZIP, and removes a
-    STEM.incomplete left by packaging that died - that junk never blocks the
-    resume's own packaging."""
+    """Rule 6 (and 11d): a resume refuses an existing ZIP or PARTIAL ZIP, and
+    removes a STEM.incomplete left by packaging that died - that junk never
+    blocks the resume's own packaging, and a run resumed twice counts twice."""
+    import zipfile
     from ops_metric_harvest import cli
+    import ops_metric_harvest.oie_batch as oie_batch
     url, fixture, calls, control = clustered
     fixture.throttle_served = True
     run_cmd = _cancelled_run(clustered, tmp_path, monkeypatch)
@@ -4593,15 +4595,33 @@ def test_resume_refuses_an_existing_package_and_clears_a_dead_packaging(clustere
     assert code == 1
     assert 'harvest-PARTIAL.zip' in (captured.out + captured.err)
     (out / 'harvest-PARTIAL.zip').unlink()
-    # A dead packaging's leftover STEM.incomplete is removed and the resume
-    # packages as a normal run does.
-    junk = out / 'harvest.incomplete'
-    junk.mkdir()
-    (junk / 'metrics.csv').write_text('half-written', encoding='utf-8')
+    # A packaging that dies the way a real one does on Ctrl-C: it leaves its
+    # STEM.incomplete behind and the resume exits 1 with the one-line cause.
+    real_package = oie_batch.package_run
+
+    def dead_packaging(*args, **kwargs):
+        junk = out / 'harvest.incomplete'
+        junk.mkdir(exist_ok=True)
+        (junk / 'metrics.csv').write_text('half-written', encoding='utf-8')
+        raise KeyboardInterrupt  # the packaging step is where the operator stopped
+
+    monkeypatch.setattr(oie_batch, 'package_run', dead_packaging)
+    with pytest.raises(KeyboardInterrupt):
+        cli.main([*run_cmd, '--resume'])
+    monkeypatch.setattr(oie_batch, 'package_run', real_package)
+    # The next resume removes the dead packaging's leftover and packages as a
+    # normal run does: nothing blocks it, and the run has now been resumed
+    # twice - the manifest and provenance say so.
     code = cli.main([*run_cmd, '--resume'])
     captured = capsys.readouterr()
     assert code == 0, captured.out + captured.err
-    assert not junk.exists()
+    assert not (out / 'harvest.incomplete').exists()
+    with zipfile.ZipFile(out / 'harvest.zip') as archive:
+        manifest = json.loads(archive.read('manifest.json'))
+    assert manifest['status'] == 'COMPLETE'
+    assert manifest['resumed'] == 2
+    with open(out / 'harvest.provenance.json', encoding='utf-8') as handle:
+        assert json.load(handle)['resumed'] == 2
     assert (out / 'harvest.zip').exists()
 
 
@@ -4708,7 +4728,7 @@ def test_a_resumed_run_packages_exactly_what_an_uninterrupted_run_would(clustere
         assert manifest_a['status'] == manifest_b['status'] == 'COMPLETE'
         assert manifest_a['run_started_at'] == manifest_b['run_started_at']
         assert 'resumed' not in manifest_a
-        assert manifest_b['resumed'] == 3
+        assert manifest_b['resumed'] == 1
 
 
 def test_a_corrupted_unit_is_fetched_again_on_resume(clustered, tmp_path, capsys, monkeypatch):

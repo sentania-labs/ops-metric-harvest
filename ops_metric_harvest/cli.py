@@ -532,7 +532,19 @@ def _run(args):
             summary['failed'] += prop_summary['failed']
             summary['not_attempted'] += prop_summary['not_attempted']
             summary['errors'].update(prop_summary['errors'])
-            resumed = len(pending_units)
+            # Rule 9: how many times this run has been resumed, this one
+            # included. The count rides in the run folder, so a run resumed
+            # again keeps counting.
+            counter = os.path.join(run_path, 'resumed')
+            try:
+                with open(counter, encoding='utf-8') as handle:
+                    times = int(handle.read().strip() or 0)
+            except (OSError, ValueError):
+                times = 0
+            times += 1
+            with open(counter, 'w', encoding='utf-8') as handle:
+                handle.write(f'{times}\n')
+            resumed = times
         else:
             inventory, payloads = cluster_inventory(client)
             if selectors:
