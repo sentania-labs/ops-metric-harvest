@@ -22,6 +22,18 @@ class RelationshipFailure:
     detail: str
 
 
+def failure_line(exc):
+    """One line naming a failed query - status, method and path - never its body.
+
+    Errors that carry the request they failed, from the client's HTTP error
+    paths, are reduced to that line; anything else falls back to its message.
+    """
+    status = getattr(exc, 'status', None)
+    if status is not None:
+        return f"HTTP {status} on {getattr(exc, 'method', '?')} {getattr(exc, 'path', '?')}"
+    return str(exc)
+
+
 @dataclass(frozen=True)
 class Membership:
     root_id: str
@@ -223,7 +235,7 @@ def resolve_scope(client, roots, *, direction: str, max_depth: int,
                 # A failed batch must not hide successful neighbours.
                 middle = len(ids) // 2
                 return fetch(ids[:middle]) + fetch(ids[middle:])
-            result.failures.append(RelationshipFailure(ids[0], relation, str(exc)))
+            result.failures.append(RelationshipFailure(ids[0], relation, failure_line(exc)))
             return []
 
     frontier = list(root_objects)
@@ -266,7 +278,7 @@ def resolve_scope(client, roots, *, direction: str, max_depth: int,
             except SessionExpiredError:
                 raise
             except OpsClientError as exc:
-                result.failures.append(RelationshipFailure(root, deep_relation, str(exc)))
+                result.failures.append(RelationshipFailure(root, deep_relation, failure_line(exc)))
                 result.cross_checks.append(CrossCheck(root, len(walked), None))
     except _Cancelled:
         result.cancelled = True

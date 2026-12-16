@@ -557,3 +557,48 @@ def test_cli_scope_marks_a_failed_scope_partial_and_exits_non_zero(estate, tmp_p
     # The healthy cluster's rows still ship.
     rows = read_csv(str(out / 'vm-crosswalk.csv'))
     assert {row['vcenter_name'] for row in rows} == {'vc-harbor-01'}
+
+
+def test_cli_scope_never_prints_or_writes_a_server_error_body(estate, tmp_path, capsys,
+                                                              monkeypatch):
+    """Rule 8: a 403 body echoing the password - neither the password nor any
+    fragment of the body reaches stdout, stderr or a file; only the HTTP status
+    and the failed query are reported."""
+    url, _, _, control = estate
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    out = tmp_path / 'echo'
+    argv = ['scope', '--server', url, '--user', USER, '--password-env', 'OMH_TEST_PASSWORD',
+            '--out', str(out), '--cluster', 'vc-harbor-01/Quay-A']
+    # The body echoes the password plus a marker, so a redacted leak of the
+    # password alone would still show up through the marker.
+    control['failure'] = (lambda command, path, body:
+                          command == 'POST' and path == '/resources/properties/latest/query',
+                          403, PASSWORD + ' echoed by the server')
+    try:
+        code = cli.main(argv)
+    finally:
+        control['failure'] = None
+    captured = capsys.readouterr()
+    text = captured.out + captured.err
+    assert code == 1, text
+    assert PASSWORD not in text
+    assert 'echoed by the server' not in text
+    for path in out.iterdir():
+        assert PASSWORD not in path.read_text(encoding='utf-8', errors='ignore')
+        assert 'echoed by the server' not in path.read_text(encoding='utf-8', errors='ignore')
+    # What is reported instead: the status and the query that failed.
+    assert 'HTTP 403' in captured.err and '/resources/properties/latest/query' in captured.err
+    capsys.readouterr()
+    # The same body on the inventory query: a one-line error, nothing echoed.
+    control['failure'] = (lambda command, path, body:
+                          command == 'GET' and path == '/resources',
+                          403, PASSWORD + ' echoed by the server')
+    try:
+        code = cli.main(argv)
+    finally:
+        control['failure'] = None
+    captured = capsys.readouterr()
+    text = captured.out + captured.err
+    assert code == 1, text
+    assert PASSWORD not in text and 'echoed by the server' not in text
+    assert 'HTTP 403 on GET /resources' in text

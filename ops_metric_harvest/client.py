@@ -156,6 +156,18 @@ class OpsClient:
         redacted = re.sub(r'(Authorization:\s*(?:OpsToken|vRealizeOpsToken|Bearer|Basic)\s+)([^\r\n]+)', r'\1[REDACTED]', redacted, flags=re.IGNORECASE)
         return redacted
 
+    @staticmethod
+    def _annotate_failure(exc, code, method, path):
+        """Name the failed request on the error.
+
+        Callers that must never echo a response body report the status and the
+        query instead, and can take both from these attributes.
+        """
+        exc.status = code
+        exc.method = method
+        exc.path = path
+        return exc
+
     def _request(
         self,
         method: str,
@@ -220,11 +232,14 @@ class OpsClient:
                         self._expire()
                         err = SessionExpiredError(
                             f"HTTP 401 on {method} {path}: token rejected by {self.server}", self.server, self._clock())
+                        self._annotate_failure(err, e.code, method, path)
                         if self.on_session_expired:
                             self.on_session_expired(err)
                         raise err from None
                     msg = "Unauthorized: Invalid credentials" if e.code == 401 else "Forbidden: Access denied"
-                    raise OpsAuthError(f"HTTP {e.code} on {method} {path}: {msg}. Details: {clean}") from None
+                    raise self._annotate_failure(
+                        OpsAuthError(f"HTTP {e.code} on {method} {path}: {msg}. Details: {clean}"),
+                        e.code, method, path) from None
 
                 # Retry on 429 (rate limiting) or 5xx server errors
                 if e.code in (429, 500, 502, 503, 504) and attempt < attempts:
@@ -241,7 +256,9 @@ class OpsClient:
 
                 raw = e.read().decode("utf-8", "replace")[:400]
                 clean = self._redact(raw)
-                raise OpsClientError(f"HTTP {e.code} on {method} {path}: {clean}") from None
+                raise self._annotate_failure(
+                    OpsClientError(f"HTTP {e.code} on {method} {path}: {clean}"),
+                    e.code, method, path) from None
 
             except (urllib.error.URLError, TimeoutError, ConnectionError, ssl.SSLError) as e:
                 if isinstance(e, ssl.SSLCertVerificationError) or "certificate verify failed" in str(e):

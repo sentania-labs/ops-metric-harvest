@@ -21,7 +21,8 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 from .client import OpsClient, OpsClientError, SessionExpiredError
 from .oie_csv import TableWriter, format_timestamp
-from .oie_scope import Membership, RelationshipFailure, ScopeResult, resolve_scope
+from .oie_scope import (Membership, RelationshipFailure, ScopeResult, failure_line,
+                        resolve_scope)
 from .version import __version__
 
 VMWARE = "VMWARE"
@@ -335,7 +336,7 @@ def walk_template_datastores(client: OpsClient, cluster: ClusterRow, scope: Scop
         except SessionExpiredError:
             raise
         except OpsClientError as exc:
-            scope.failures.append(RelationshipFailure(resource_id, "CHILD", str(exc)))
+            scope.failures.append(RelationshipFailure(resource_id, "CHILD", failure_line(exc)))
             continue
         observed_at = format_timestamp(datetime.now(timezone.utc))
         for row in rows:
@@ -488,7 +489,7 @@ def walk_scope(client: OpsClient, clusters: List[ClusterRow],
             # A failed template query marks the cluster incomplete, like any
             # failed relationship query; the walk still writes what it saw.
             scope.failures.append(RelationshipFailure(cluster.resource_id,
-                                                      "TEMPLATE_PROPERTIES", str(exc)))
+                                                      "TEMPLATE_PROPERTIES", failure_line(exc)))
             templates = {}
         inferred_hosts.extend(merge_templates(scope, cluster, templates))
         walk_template_datastores(client, cluster, scope, templates)
@@ -500,7 +501,7 @@ def walk_scope(client: OpsClient, clusters: List[ClusterRow],
             raise
         except OpsClientError as exc:
             scope.failures.append(RelationshipFailure(cluster.resource_id,
-                                                      "VM_PROPERTIES", str(exc)))
+                                                      "VM_PROPERTIES", failure_line(exc)))
             rows = []
         for row in rows:
             if row["vm_resource_id"] in seen_vms:

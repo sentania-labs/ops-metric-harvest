@@ -47,6 +47,7 @@ def _clusters(args):
     from ops_metric_harvest.client import OpsClientError
     from ops_metric_harvest.oie_headless import (ClusterSelectorError, list_clusters,
                                                  write_clusters_csv)
+    from ops_metric_harvest.oie_scope import failure_line
 
     client = _connect(args)
     if client is None:
@@ -66,8 +67,8 @@ def _clusters(args):
         print(str(exc), file=sys.stderr)
         return 1
     except OpsClientError as exc:
-        # A failed request is a one-line CLI error, never a traceback.
-        print(str(exc), file=sys.stderr)
+        # A failed request is one line - status and query, never a body.
+        print(failure_line(exc), file=sys.stderr)
         return 1
     finally:
         client.release_token()
@@ -78,6 +79,7 @@ def _scope(args):
     from ops_metric_harvest.oie_headless import (ClusterSelectorError, choose_clusters,
                                                  cluster_inventory, resolve_from,
                                                  scope_provenance, walk_scope, write_provenance)
+    from ops_metric_harvest.oie_scope import failure_line
 
     client = _connect(args)
     if client is None:
@@ -109,9 +111,9 @@ def _scope(args):
         print(str(exc), file=sys.stderr)
         return 1
     except OpsClientError as exc:
-        # A failed request - at sign-in, inventory or scope - is a one-line
-        # CLI error, never a Python traceback.
-        print(str(exc), file=sys.stderr)
+        # A failed request - at sign-in, inventory or scope - is one line:
+        # status and query, never a body and never a traceback.
+        print(failure_line(exc), file=sys.stderr)
         return 1
     finally:
         client.release_token()
