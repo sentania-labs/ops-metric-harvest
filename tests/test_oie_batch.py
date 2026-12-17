@@ -5767,3 +5767,40 @@ def test_a_resume_of_a_complete_run_says_so_before_sign_in(clustered, tmp_path, 
     assert (captured.out + captured.err).strip() == \
         'This run is already complete: harvest.zip exists.'
     assert calls[mark:] == []
+
+
+def test_the_list_label_in_the_manifest_is_redacted_like_every_other_text(clustered, tmp_path,
+                                                                          capsys, monkeypatch):
+    """Fix 1 (finding 1): the manifest's and the provenance's list label (a
+    user file's base name) passes through the run's full secrets at
+    packaging time - a file name that carries the held password must not
+    reach the ZIP, and every credential held at packaging redacts it.
+    """
+    import time
+    import zipfile
+    from ops_metric_harvest import cli
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    # The input files' names carry the held password.
+    metrics = tmp_path / f'metrics-{PASSWORD}.csv'
+    metrics.write_text('ResourceKind,statKeys\nVirtualMachine,cpu|usage_average\n',
+                       encoding='utf-8')
+    props = tmp_path / f'props-{PASSWORD}.csv'
+    props.write_text('ResourceKind,propertyKeys\nVirtualMachine,summary|hostname\n',
+                     encoding='utf-8')
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    monkeypatch.setattr(time, 'time', lambda: EPOCH_MS / 1000)
+    out = tmp_path / 'harvest'
+    code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
+                     'OMH_TEST_PASSWORD', '--out', str(out),
+                     '--metrics', str(metrics), '--properties', str(props),
+                     '--cluster', 'vc-harbor-01/Quay-A', '--days', '2',
+                     '--name', 'harvest'])
+    assert code == 0
+    with zipfile.ZipFile(out / 'harvest.zip') as archive:
+        manifest = archive.read('manifest.json').decode('utf-8')
+        assert PASSWORD not in manifest, 'the manifest leaks the file name'
+        assert 'metrics_source' in json.loads(manifest)
+    with open(out / 'harvest.provenance.json', encoding='utf-8') as handle:
+        provenance = handle.read()
+        assert PASSWORD not in provenance

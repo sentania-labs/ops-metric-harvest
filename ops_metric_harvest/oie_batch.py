@@ -1149,8 +1149,11 @@ def package_run(out: str, stem: str, plan: Dict[str, Any], prepared: Dict[str, A
                 "property_units": len(plan.get("prop_units") or [])}
     # Rule 4: the manifest names which list each phase used - the shipped
     # list with this run's tool version, a user file by BASE name only.
-    run_info["metrics_source"] = _source_label(plan, "metrics")
-    run_info["properties_source"] = _source_label(plan, "properties")
+    # Fix 1 (finding 1): the label is text the run writes, so it passes
+    # through the same redaction as everything else - a file name carrying a
+    # held credential must not reach the ZIP.
+    run_info["metrics_source"] = redact_secrets(_source_label(plan, "metrics"), held)
+    run_info["properties_source"] = redact_secrets(_source_label(plan, "properties"), held)
     # When the run started (before sign-in) and when its last unit finished,
     # in the contract's timestamp format.
     if run_started_at is not None:
