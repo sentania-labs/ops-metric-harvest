@@ -1403,12 +1403,21 @@ def test_readme_documents_only_the_headless_commands_and_runs_when_pasted(estate
 
 
 def test_readme_run_section_describes_the_defaults_and_the_resume():
-    """Rule 7: the README's run section matches the tool - the shipped
-    defaults, the three list flags, the defaults command, the ZIPs, --resume
-    and the sign-in-again - and no stale sentence saying no ZIP is written."""
+    """Rule 7 + fix 6 (finding 8): the README's run section matches the tool -
+    the shipped defaults, the three list flags, the defaults command with its
+    exit codes, the consolidated ZIP contents, the expiry replay, the
+    resume's checksum re-fetch - and no stale sentence saying no ZIP is
+    written."""
     from pathlib import Path
     text = (Path(__file__).resolve().parents[1] / 'README.md').read_text(encoding='utf-8')
     assert 'no ZIP yet' not in text, 'the README still says no ZIP is written'
     for phrase in ('ops-metric-harvest defaults', '--no-properties', '--resume',
-                   '-PARTIAL.zip', 'ships', 'signs the run in again'):
+                   '-PARTIAL.zip', 'ships', 'signs the run in again',
+                   # Fix 6 (finding 8):
+                   'also fetches the shipped properties',
+                   'restores the earlier behaviour',
+                   'exit 0', 'exit 2',
+                   'consolidated',
+                   'stops the run only',
+                   'fails its sidecar checksum'):
         assert phrase in text, f'the run section does not mention {phrase!r}'

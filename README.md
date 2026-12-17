@@ -123,30 +123,39 @@ or an interactive prompt; there is no `--password` argument. Both commands take
 `run` does the same walk, then fetches metrics. With neither `--metrics` nor
 `--properties` it fetches the key lists the package ships;
 `ops-metric-harvest defaults --out DIR` writes the shipped `metrics.csv` and
-`properties.csv` to DIR for editing and refuses to overwrite an existing file.
+`properties.csv` to DIR for editing and refuses to overwrite an existing file:
+exit 0 when it wrote both, exit 2 when any target already exists and it wrote
+nothing.
 `--metrics FILE` replaces the metrics list: a CSV headed `ResourceKind,statKeys`
 whose first cell on a line is a resource kind and every cell after it is one stat
 key, kept exactly as written - keys hold `|`, `:` and spaces, as in
 `virtualDisk:Aggregate of all instances|commandsAveraged_average`. Blank lines and
-cells are skipped. It walks the scope exactly as `scope` does, writes the same four
+cells are skipped. The run with `--metrics FILE` also fetches the shipped properties;
+`--no-properties` restores the earlier behaviour of metrics alone.
+It walks the scope exactly as `scope` does, writes the same four
 scope files, then plans the fetch: objects sort by ID and cut into chunks under a
 200,000-sample budget, one chunk per UTC day per kind is one unit, `--days N` days back
 from today at midnight UTC. The plan lands once in `./harvest-out/harvest.run/plan.json`
 with the server, the tool version and which key list each phase used, and every unit
 is fetched into `harvest.run/units/` as one `metrics-<day>-<kind>-<chunk>.csv` plus a
 JSON sidecar with its row count, sha256 and per-object stats. A unit that fails is
-counted and the run goes on; an expired session stops it and the rest are not
-attempted. When the last unit finishes the run publishes `harvest.zip`: the unit
-files, the scope files, `coverage.csv`, a read-me and `manifest.json`, which names
+counted and the run goes on; an expired session is answered with one sign-in on the
+credentials the run already holds and a replay of the failed request, and it
+stops the run only if that sign-in fails, leaving the rest not attempted. When the last unit
+finishes the run publishes `harvest.zip`: one consolidated `metrics.csv` (and one
+`properties.csv` when the run fetched properties - the ZIP holds the consolidated
+files, not the per-unit ones), the scope files, `coverage.csv`, a read-me and
+`manifest.json`, which names
 the key lists the run used - the shipped list with its tool version, or a user
 file by base name. A run that stopped on a failed unit or an incomplete scope
 publishes `harvest-PARTIAL.zip` instead, and its read-me and manifest say why.
 `--resume` finishes a stopped run in the same folder: it re-checks the frozen
 plan - server, `--days`, the `--cluster` selection and both key lists - fetches
-only the units without a sidecar, then packages the run exactly as an
+only the units without a sidecar or whose CSV fails its sidecar checksum, then
+packages the run exactly as an
 uninterrupted one would. The shipped lists are re-digested against the tool the
 resume runs, so a newer tool whose shipped list changed refuses the resume,
-naming the list; a user file must match byte for byte. Mid-run, an expired
+naming the list and the flag; a user file must match byte for byte. Mid-run, an expired
 session signs the run in again with the same credentials it already holds - no
 prompt, no file - and every sign-in is counted in the manifest and the
 provenance. `--name STEM` renames the stem; a run refuses to start when the
