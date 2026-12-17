@@ -4789,9 +4789,11 @@ def test_a_resumed_run_packages_exactly_what_an_uninterrupted_run_would(clustere
 
 
 def test_a_corrupted_unit_is_fetched_again_on_resume(clustered, tmp_path, capsys, monkeypatch):
-    """Rule 11c: a unit whose data file no longer matches its sidecar is not
-    done - the resume removes it and fetches it again, and the finished run
-    is COMPLETE with every unit verified."""
+    """Rule 11c (finding 12): a unit whose data file no longer matches its
+    sidecar is not done - the resume removes it and fetches it again, and
+    the finished run is COMPLETE with every unit verified. The corruption
+    must land on a unit that HAS a valid sidecar: corrupting a unit that
+    was never done proves nothing about the digest check."""
     import zipfile
     from ops_metric_harvest import cli
     from ops_metric_harvest.oie_batch import unit_is_done
@@ -4801,17 +4803,20 @@ def test_a_corrupted_unit_is_fetched_again_on_resume(clustered, tmp_path, capsys
     run_dir = tmp_path / 'harvest' / 'harvest.run'
     units_dir = run_dir / 'units'
     capsys.readouterr()
-    # Corrupt the second unit's data file: its digest no longer matches.
     with open(run_dir / 'plan.json', encoding='utf-8') as handle:
         plan = json.load(handle)
-    second = next(unit for unit in plan['units']
-                  if not (units_dir / (unit['id'] + '.json')).exists())
-    (units_dir / (second['id'] + '.csv')).write_bytes(b'corrupted')
+    # The DONE unit: sidecar present and matching. Corrupt its CSV, so the
+    # digest check - not the missing-sidecar check - decides it is not done.
+    done = next(unit for unit in plan['units']
+                if (units_dir / (unit['id'] + '.json')).exists())
+    assert unit_is_done(done, str(units_dir)) is True
+    (units_dir / (done['id'] + '.csv')).write_bytes(b'corrupted')
+    assert unit_is_done(done, str(units_dir)) is False
     code = cli.main([*run_cmd, '--resume'])
     captured = capsys.readouterr()
     assert code == 0, captured.out + captured.err
-    assert 'resuming: 1 units already done, 3 to fetch.' in captured.out.splitlines()
-    assert all(unit_is_done(unit, str(units_dir)) for unit in plan['units'])
+    assert 'resuming: 0 units already done, 4 to fetch.' in captured.out.splitlines()
+    assert all(unit_is_done(unit, str(units_dir), plan['plan_id']) for unit in plan['units'])
     with zipfile.ZipFile(tmp_path / 'harvest' / 'harvest.zip') as archive:
         assert json.loads(archive.read('manifest.json'))['status'] == 'COMPLETE'
 
