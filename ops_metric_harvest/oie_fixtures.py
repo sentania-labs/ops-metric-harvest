@@ -1,9 +1,11 @@
 """Fixture server for the Operations Inventory Explorer: an invented estate.
 
 Serves the calls in ``ops_metric_harvest/oie_calls.json`` and nothing else, with the
-documented response shapes. Two sizes: ``small`` for unit tests, ``large`` for the scale
-walk. Both come from the same generator and start with the same leading objects; the counts
-per kind differ, so placement beyond those differs too.
+documented response shapes. Sizes: ``small`` for unit tests, ``large`` for the scale walk,
+and ``clustered``, a hand-built estate for the headless commands with two vCenters, a
+repeated cluster name, templates and a vSAN cluster object. ``small`` and ``large`` come
+from the same generator and start with the same leading objects; the counts per kind
+differ, so placement beyond those differs too.
 
 The estate is named Harbor. All names, addresses, users, versions and values are invented.
 Times on the wire are integer epoch milliseconds; ``EPOCH_MS`` is the observation time the
@@ -92,13 +94,23 @@ QUIRKS: Dict[str, str] = {
     "host-0003": "children call answers 403",
     "host-0004": "property call answers 403",
     "vm-tpl-0001": "template with no data at all",
+    "vm-3007": "deleted in vCenter: one NOT_EXISTING status entry, no properties row",
+    "vm-3008": "the VMWARE status entry reads NO_DATA_RECEIVING: a live object",
+    "vsandisk-9002": "a vSAN diagnostic kind under a host, not only under the datastore",
+    "ns-3001": "a supervisor kind between the cluster and its Pods: walked through, not kept",
+    "gc-3001": "a supervisor kind between the cluster and its VMs: walked through, not kept",
 }
 
 _KINDEX: Dict[str, Tuple[str, str]] = {
     "ClusterComputeResource": ("Compute resource", "VMWARE"),
+    "VirtualSANDCCluster": ("vSAN Cluster", "VirtualAndPhysicalSANAdapter"),
+    "VsanDisk": ("vSAN disk", "VirtualAndPhysicalSANAdapter"),
     "HostSystem": ("Host System", "VMWARE"),
     "VirtualMachine": ("Virtual Machine", "VMWARE"),
     "Datastore": ("Datastore", "VMWARE"),
+    "Namespace": ("Namespace", "VMWARE"),
+    "GuestCluster": ("Guest Cluster", "VMWARE"),
+    "Pod": ("Pod", "VMWARE"),
     "ResPool": ("Resource Pool", "VMWARE"),
     "StorageArray": ("Storage Array", "STORAGE"),
     "StoragePool": ("Storage Pool", "STORAGE"),
@@ -598,6 +610,22 @@ def _vm_ordinal(identifier: str) -> int:
     return int(match.group(1)) if match else 0
 
 
+#: Inventory properties the ``clustered`` estate answers for virtual machines, on top of
+#: the shared catalog: the power state, the template flag and the parent host a template
+#: reports when Operations relates it to no host.
+_VM_INVENTORY_KEYS = ("summary|runtime|powerState", "summary|config|isTemplate", "summary|parentHost")
+
+
+def _inventory_property(world: "_World", obj: Dict[str, Any], key: str) -> Optional[Tuple[Any, str]]:
+    """The value of an inventory property for one object, or None when the estate does not hold it."""
+    if obj["resourceKindKey"] != "VirtualMachine":
+        return None
+    facts = getattr(world, "vm_facts", {}).get(obj["identifier"])
+    if facts is None or key not in facts:
+        return None
+    return facts[key], "text"
+
+
 def _regex_match(pattern: str, value: str) -> bool:
     try:
         return re.search(pattern, value) is not None
@@ -615,11 +643,14 @@ class _World:
 
     def __init__(self, counts: Dict[str, int]) -> None:
         self.counts = counts
+        self.size = "large" if counts is LARGE_COUNTS else "small"
         self.objects: List[Dict[str, Any]] = []
         self.by_id: Dict[str, Dict[str, Any]] = {}
         self.children: Dict[str, List[str]] = {}
         self.parents: Dict[str, List[str]] = {}
         self.stat_keys: Dict[str, List[str]] = {}
+        #: Virtual machines with inventory facts beyond the shared catalog, by ID.
+        self.vm_facts: Dict[str, Dict[str, str]] = {}
         self._index = 0
 
         self.adapter_kinds = [
@@ -649,6 +680,25 @@ class _World:
             }
             for adapter in ("VMWARE", "STORAGE")
         ]
+        #: The rows ``GET /adapters`` answers, one per adapter instance, in the
+        #: real shape: the id and the resourceKey, with the identifier envelope.
+        self._adapter_info_rows = [
+            {"collectorGroupId": f"cg-{instance['id']}",
+             "collectorId": 1,
+             "credentialInstanceId": instance["id"],
+             "description": "Invented fixture adapter instance",
+             "id": instance["id"],
+             "lastCollected": EPOCH_MS,
+             "lastHeartbeat": EPOCH_MS,
+             "messageFromAdapterInstance": "",
+             "monitoringInterval": 300,
+             "numberOfMetricsCollected": 0,
+             "numberOfResourcesCollected": 0,
+             "resourceKey": {"name": instance["name"], "adapterKindKey": adapter,
+                             "resourceIdentifiers": [],
+                             "resourceKindKey": adapter + "_ADAPTER_INSTANCE"}}
+            for adapter, instance in self.adapter_instances.items()
+        ]
 
         self._build_vsphere()
         self._build_storage()
@@ -661,6 +711,7 @@ class _World:
         adapter: str,
         parents: Tuple[str, ...] = (),
         data_status: str = "Data receiving",
+        reporters: Tuple[str, ...] = (),
     ) -> Dict[str, Any]:
         self._index += 1
         obj = {
@@ -674,6 +725,7 @@ class _World:
             "sourceId": self.adapter_instances[adapter]["id"],
             "dataStatus": data_status,
             "resourceIdentifiers": [{"name": "Unit Number", "value": str(self._index), "encoded": False}],
+            "reporters": tuple(reporters) or (self.adapter_instances[adapter]["id"],),
         }
         self.objects.append(obj)
         self.by_id[identifier] = obj
@@ -824,16 +876,298 @@ class _World:
         )
 
 
+#: The vCenter instance UUIDs the ``clustered`` estate reports as ``VMEntityVCID``.
+#: Invented values, stable across runs, so a test can name them.
+CLUSTERED_VC_IDS = {
+    "vc-harbor-01": str(uuid5(NAMESPACE_URL, "https://harbor.example/vcenters/vc-harbor-01")),
+    "vc-harbor-02": str(uuid5(NAMESPACE_URL, "https://harbor.example/vcenters/vc-harbor-02")),
+}
+
+
+class _ClusteredWorld:
+    """The ``clustered`` estate, hand-built for the headless commands.
+
+    Two vCenters that each hold a cluster named ``Quay-A``, hosts, VMs including one
+    powered off, one host and one datastore shared by two clusters, a vSAN cluster
+    object under a second adapter kind, and templates Operations relates to no host:
+    they answer only the ``summary|parentHost`` and ``summary|config|isTemplate``
+    properties. Every VMWARE object carries the ``VMEntityVCID`` and
+    ``VMEntityObjectID`` resource identifiers. The same interface as ``_World``; no
+    storage source.
+    """
+
+    size = "clustered"
+
+    def __init__(self) -> None:
+        self.objects: List[Dict[str, Any]] = []
+        self.by_id: Dict[str, Dict[str, Any]] = {}
+        self.children: Dict[str, List[str]] = {}
+        self.parents: Dict[str, List[str]] = {}
+        self.stat_keys: Dict[str, List[str]] = {}
+        self.vm_facts: Dict[str, Dict[str, str]] = {}
+        self._index = 0
+        self.adapter_kinds = [
+            {"key": "VMWARE", "name": "vCenter"},
+            {"key": "VirtualAndPhysicalSANAdapter", "name": "vSAN"},
+        ]
+        self.resource_kinds = {
+            "VMWARE": ["ClusterComputeResource", "HostSystem", "VirtualMachine", "Datastore",
+                       "Namespace", "GuestCluster", "Pod"],
+            "VirtualAndPhysicalSANAdapter": ["VirtualSANDCCluster", "VsanDisk"],
+        }
+        #: id -> (name, adapter kind), the instances ``GET /adapters`` and the resource
+        #: rows refer to.
+        self.adapter_instances = {
+            "ai-0001": ("vc-harbor-01", "VMWARE"),
+            "ai-0003": ("vc-harbor-02", "VMWARE"),
+            "ai-0004": ("san-harbor-01", "VirtualAndPhysicalSANAdapter"),
+        }
+        self._adapter_rows = [
+            {
+                "identifier": identifier,
+                "name": name,
+                "adapterKindKey": adapter,
+                "resourceKindKey": "SA",
+                "kindName": "Adapter Instance",
+                "adapterInstanceId": identifier,
+                "sourceName": name,
+                "sourceId": identifier,
+                "dataStatus": "Data receiving",
+                "resourceIdentifiers": [],
+            }
+            for identifier, (name, adapter) in self.adapter_instances.items()
+        ]
+        self._adapter_info_rows = [
+            {"collectorGroupId": f"cg-{identifier}",
+             "collectorId": 1,
+             "credentialInstanceId": identifier,
+             "description": "Invented fixture adapter instance",
+             "id": identifier,
+             "lastCollected": EPOCH_MS,
+             "lastHeartbeat": EPOCH_MS,
+             "messageFromAdapterInstance": "",
+             "monitoringInterval": 300,
+             "numberOfMetricsCollected": 0,
+             "numberOfResourcesCollected": 0,
+             "resourceKey": {"name": name, "adapterKindKey": adapter,
+                             "resourceIdentifiers": [],
+                             "resourceKindKey": adapter + "_ADAPTER_INSTANCE"}}
+            for identifier, (name, adapter) in self.adapter_instances.items()
+        ]
+        self._build()
+
+    def _add(self, kind, name, identifier, adapter, parents=(), instance="ai-0001",
+             mo_id=None, vc_id=None, reporters=()) -> Dict[str, Any]:
+        self._index += 1
+        inst_name, inst_adapter = self.adapter_instances[instance]
+        assert inst_adapter == adapter
+        identifiers = [{"name": "Unit Number", "value": str(self._index), "encoded": False}]
+        if vc_id:
+            identifiers.append({"name": "VMEntityVCID", "value": vc_id, "encoded": False})
+        if mo_id:
+            identifiers.append({"name": "VMEntityObjectID", "value": mo_id, "encoded": False})
+        obj = {
+            "identifier": identifier,
+            "name": name,
+            "adapterKindKey": adapter,
+            "resourceKindKey": kind,
+            "kindName": _KINDEX[kind][0] if kind in _KINDEX else kind,
+            "adapterInstanceId": instance,
+            "sourceName": inst_name,
+            "sourceId": instance,
+            "dataStatus": "Data receiving",
+            "resourceIdentifiers": identifiers,
+            "reporters": tuple(reporters) or (instance,),
+        }
+        self.objects.append(obj)
+        self.by_id[identifier] = obj
+        self.children[identifier] = []
+        self.parents[identifier] = list(parents)
+        for parent in parents:
+            if parent in self.children and identifier not in self.children[parent]:
+                self.children[parent].append(identifier)
+        return obj
+
+    def _build(self) -> None:
+        vc1 = CLUSTERED_VC_IDS["vc-harbor-01"]
+        vc2 = CLUSTERED_VC_IDS["vc-harbor-02"]
+        # The same cluster name under two vCenters: only the pair disambiguates.
+        ccr_a = self._add("ClusterComputeResource", "Quay-A", "ccr-a", "VMWARE", mo_id="domain-c101", vc_id=vc1)
+        ccr_b = self._add("ClusterComputeResource", "Quay-B", "ccr-b", "VMWARE", mo_id="domain-c102", vc_id=vc1)
+        ccr_d = self._add("ClusterComputeResource", "Quay-A", "ccr-d", "VMWARE",
+                          instance="ai-0003", mo_id="domain-c201", vc_id=vc2)
+        # The vSAN cluster object belongs to a different adapter kind and hangs under
+        # the cluster it serves.
+        self._add("VirtualSANDCCluster", "vsan-harbor-01", "vsan-3001", "VirtualAndPhysicalSANAdapter",
+                  parents=(ccr_a["identifier"],), instance="ai-0004")
+        # One datastore shared by two clusters, one per remaining cluster. A
+        # datastore hangs under its clusters and its hosts, and every VM on it
+        # relates to it, exactly as the live API does; nothing hangs under a
+        # datastore that a walk should follow.
+        hosts = [
+            self._add("HostSystem", "esx-harbor-11", "host-3001", "VMWARE", (ccr_a["identifier"],),
+                      mo_id="host-301", vc_id=vc1),
+            self._add("HostSystem", "esx-harbor-12", "host-3002", "VMWARE", (ccr_a["identifier"],),
+                      mo_id="host-302", vc_id=vc1),
+            self._add("HostSystem", "esx-harbor-13", "host-3003", "VMWARE", (ccr_b["identifier"],),
+                      mo_id="host-303", vc_id=vc1),
+            self._add("HostSystem", "esx-harbor-14", "host-3004", "VMWARE", (ccr_d["identifier"],),
+                      instance="ai-0003", mo_id="host-304", vc_id=vc2),
+        ]
+        # A host shared by two clusters: Quay-A and Quay-B both walk into it and
+        # its VM, so a selection holding both must never write its rows twice.
+        hosts.append(self._add("HostSystem", "esx-harbor-15", "host-3005", "VMWARE",
+                               (ccr_a["identifier"], ccr_b["identifier"]),
+                               mo_id="host-305", vc_id=vc1))
+        ds1 = self._add("Datastore", "ds-harbor-31", "ds-3001", "VMWARE",
+                        parents=(ccr_a["identifier"], ccr_b["identifier"],
+                                 hosts[0]["identifier"], hosts[1]["identifier"],
+                                 hosts[4]["identifier"]),
+                        mo_id="datastore-401", vc_id=vc1,
+                        # The SAN adapter reports on the vSAN datastore too, and
+                        # its status entry comes first: code that picks an entry
+                        # by position instead of by adapter kind reads the wrong one.
+                        reporters=("ai-0004", "ai-0001"))
+        ds2 = self._add("Datastore", "ds-harbor-32", "ds-3002", "VMWARE",
+                        parents=(ccr_b["identifier"], hosts[2]["identifier"]),
+                        mo_id="datastore-402", vc_id=vc1)
+        ds3 = self._add("Datastore", "ds-harbor-33", "ds-3003", "VMWARE",
+                        parents=(ccr_d["identifier"], hosts[3]["identifier"]),
+                        instance="ai-0003", mo_id="datastore-403", vc_id=vc2)
+        vms = [
+            ("vm-3001", "web-31", hosts[0], ds1, {"summary|runtime|powerState": "Powered On"}),
+            # Powered off, but still related to its host and datastore.
+            ("vm-3002", "web-32", hosts[0], ds1, {"summary|runtime|powerState": "Powered Off"}),
+            ("vm-3003", "web-33", hosts[1], ds1, {"summary|runtime|powerState": "Powered On"}),
+            ("vm-3004", "web-34", hosts[2], ds2, {"summary|runtime|powerState": "Powered On"}),
+            ("vm-3005", "web-35", hosts[3], ds3, {"summary|runtime|powerState": "Powered On"}),
+            # On the host both clusters share, on the datastore both share.
+            ("vm-3006", "web-36", hosts[4], ds1, {"summary|runtime|powerState": "Powered On"}),
+        ]
+        for identifier, name, host, datastore, facts in vms:
+            vc = vc1 if host["adapterInstanceId"] == "ai-0001" else vc2
+            # The VM on the vSAN datastore is reported by the SAN adapter as
+            # well, with its entry first, like the datastore itself.
+            self._add("VirtualMachine", name, identifier, "VMWARE",
+                      parents=(host["identifier"], datastore["identifier"]),
+                      instance=host["adapterInstanceId"],
+                      mo_id="vm-" + identifier.split("-")[1], vc_id=vc,
+                      reporters=("ai-0004", "ai-0001") if identifier == "vm-3001" else ())
+            self.vm_facts[identifier] = dict(facts)
+        # The live API relates a VM to its datastore in both directions: a VM's
+        # children include its datastores, and a datastore's children are the VMs
+        # on it. Both exist here so a walk that follows datastore children would
+        # leak the sibling cluster's VMs, exactly as the reviewer saw. A correct
+        # walk stops at the datastore and never queries it.
+        for identifier, name, host, datastore, facts in vms:
+            self.parents[datastore["identifier"]].append(identifier)
+            self.children[identifier].append(datastore["identifier"])
+        # Templates: no host parent, so no relationship walk reaches them. They are
+        # found by the parent-host property of the vCenter they belong to. The last one
+        # names a host that is not in the estate: it must never enter the scope.
+        # The first names its host in another case than the estate holds it: the
+        # property comes back in whatever case the vCenter keeps, so matching is
+        # case-insensitive within the vCenter.
+        templates = [
+            ("vm-3100", "tpl-harbor-31", "ai-0001", "ESX-HARBOR-12", "vm-531"),
+            ("vm-3101", "tpl-harbor-32", "ai-0001", "esx-harbor-99", "vm-532"),
+            ("vm-3102", "tpl-harbor-33", "ai-0003", "esx-harbor-14", "vm-533"),
+        ]
+        for identifier, name, instance, parent_host, mo_id in templates:
+            vc = CLUSTERED_VC_IDS["vc-harbor-01" if instance == "ai-0001" else "vc-harbor-02"]
+            self._add("VirtualMachine", name, identifier, "VMWARE", instance=instance,
+                      mo_id=mo_id, vc_id=vc)
+            self.vm_facts[identifier] = {
+                "summary|runtime|powerState": "Powered Off",
+                "summary|config|isTemplate": "true",
+                "summary|parentHost": parent_host,
+            }
+        # An observed template: a real child of esx-harbor-13, so Quay-B's walk
+        # finds it by relationship, while its parent-host property still names
+        # esx-harbor-12 under Quay-A. It also hangs directly under Quay-A with
+        # no host: a row attributed to Quay-A must still carry the host Quay-B
+        # observed. The observed host wins over the inferred one, whatever
+        # order the two clusters were selected in.
+        self._add("VirtualMachine", "tpl-harbor-34", "vm-3103", "VMWARE",
+                  parents=(hosts[2]["identifier"], ccr_a["identifier"]), instance="ai-0001",
+                  mo_id="vm-534", vc_id=vc1)
+        self.vm_facts["vm-3103"] = {
+            "summary|runtime|powerState": "Powered Off",
+            "summary|config|isTemplate": "true",
+            "summary|parentHost": "esx-harbor-12",
+        }
+        # A template naming the host BOTH Quay-A and Quay-B hold: each scope
+        # infers it on its own, so the provenance record must deduplicate the
+        # inference instead of repeating it per scope.
+        self._add("VirtualMachine", "tpl-harbor-35", "vm-3104", "VMWARE", instance="ai-0001",
+                  mo_id="vm-535", vc_id=vc1)
+        self.vm_facts["vm-3104"] = {
+            "summary|runtime|powerState": "Powered Off",
+            "summary|config|isTemplate": "true",
+            "summary|parentHost": "esx-harbor-15",
+        }
+        # A template found by its parent-host property still relates to a
+        # datastore, exactly as the live API does: the run that discovers it by
+        # property must fetch its datastore links itself. The middle template
+        # names an outside host and has no datastore of its own.
+        for vm_id, ds in (("vm-3100", ds1), ("vm-3102", ds3)):
+            self.parents[ds["identifier"]].append(vm_id)
+            self.children[vm_id].append(ds["identifier"])
+            self.children[ds["identifier"]].append(vm_id)
+        # An other-adapter object hanging under the shared datastore, as real
+        # clusters hold: a kind outside the export's kept list must never reach
+        # the scope files, and the cross-check must not read it as a gap.
+        self._add("VsanDisk", "vsandisk-harbor-01", "vsandisk-9001",
+                  "VirtualAndPhysicalSANAdapter", parents=(ds1["identifier"],),
+                  instance="ai-0004")
+        # A vSAN diagnostic kind under a host the walk follows, as a real cluster
+        # holds: a foreign-kind child of a WALKED object must not read as a gap.
+        self._add("VsanDisk", "vsandisk-harbor-02", "vsandisk-9002",
+                  "VirtualAndPhysicalSANAdapter", parents=(hosts[0]["identifier"],),
+                  instance="ai-0004")
+        # A supervisor cluster holds kinds BETWEEN the cluster and its Pods and
+        # VMs: Namespace and GuestCluster are walked THROUGH but not kept - the
+        # objects under them stay in scope, they appear in no file.
+        ns = self._add("Namespace", "ns-harbor-01", "ns-3001", "VMWARE",
+                       parents=(ccr_a["identifier"],))
+        self._add("Pod", "pod-harbor-01", "pod-3001", "VMWARE",
+                  parents=(ns["identifier"],))
+        gc = self._add("GuestCluster", "gc-harbor-01", "gc-3001", "VMWARE",
+                       parents=(ccr_a["identifier"],))
+        self._add("VirtualMachine", "svc-harbor-31", "vm-3009", "VMWARE",
+                  parents=(gc["identifier"],), mo_id="vm-309", vc_id=vc1)
+        self.vm_facts["vm-3009"] = {"summary|runtime|powerState": "Powered On"}
+        # A VM deleted in vCenter stays in Operations for a while: one status
+        # entry, its VMWARE adapter reading NOT_EXISTING, and the properties
+        # query answers no row for it. Beside it, a live VM whose VMWARE entry
+        # reads NO_DATA_RECEIVING.
+        gone = self._add("VirtualMachine", "web-37", "vm-3007", "VMWARE",
+                         parents=(hosts[2]["identifier"],), mo_id="vm-3007", vc_id=vc1)
+        gone["not_existing"] = True
+        stalled = self._add("VirtualMachine", "web-38", "vm-3008", "VMWARE",
+                            parents=(hosts[2]["identifier"],), mo_id="vm-3008", vc_id=vc1)
+        stalled["dataStatus"] = "No data received"
+        self.vm_facts["vm-3008"] = {"summary|runtime|powerState": "Powered On"}
+
+
 _SMALL: Optional[_World] = None
 _LARGE: Optional[_World] = None
+_CLUSTERED: Optional[_ClusteredWorld] = None
+
+#: The estate sizes ``make_server`` and ``_world`` accept.
+SIZES = ("small", "large", "clustered")
 
 
 def _world(size: str = "small") -> _World:
-    global _SMALL, _LARGE
+    global _SMALL, _LARGE, _CLUSTERED
     if size == "large":
         if _LARGE is None:
             _LARGE = _World(LARGE_COUNTS)
         return _LARGE
+    if size == "clustered":
+        if _CLUSTERED is None:
+            _CLUSTERED = _ClusteredWorld()
+        return _CLUSTERED
     if _SMALL is None:
         _SMALL = _World(SMALL_COUNTS)
     return _SMALL
@@ -902,13 +1236,48 @@ def _stat_keys_for(world: _World, obj: Dict[str, Any]) -> List[str]:
 # ---------------------------------------------------------------------------
 
 
-class FixtureServer:
-    """Answers the frozen call list for one invented estate. No step or timer is needed."""
+#: The two real server versions the metadata answers as, keys for keys: the
+#: 8.18.7 response carries no ``patch`` key; the 9.1.2 one does.
+_VERSIONS: Dict[str, Dict[str, Any]] = {
+    "9.1.2": {
+        "buildNumber": 25004417,
+        "description": None,
+        "humanlyReadableReleaseDate": "2025-09-15",
+        "major": 9,
+        "minor": 1,
+        "minorMinor": 2,
+        "patch": 2,
+        "releaseName": "9.1.2",
+        "releasedDate": EPOCH_MS - 86400000,
+    },
+    "8.18.7": {
+        "buildNumber": 24712286,
+        "description": None,
+        "humanlyReadableReleaseDate": "2025-01-15",
+        "major": 8,
+        "minor": 18,
+        "minorMinor": 7,
+        "releaseName": "8.18.7",
+        "releasedDate": EPOCH_MS - 86400000,
+    },
+}
 
-    def __init__(self, size: str = "small", *, uuid_ids: bool = True) -> None:
-        self.size = size if size in {"small", "large"} else "small"
+
+class FixtureServer:
+    """Answers the frozen call list for one invented estate. No step or timer is needed.
+
+    ``legacy`` answers the old guessed response shapes instead of the real
+    ones; ``version`` picks which real server version's metadata is answered
+    (``8.18.7`` reports no ``patch`` key, ``9.1.2`` does).
+    """
+
+    def __init__(self, size: str = "small", *, uuid_ids: bool = True,
+                 legacy: bool = False, version: str = "9.1.2") -> None:
+        self.size = size if size in SIZES else "small"
         self.world = _world(self.size)
         self.uuid_ids = uuid_ids
+        self.legacy = legacy
+        self.version = version if version in _VERSIONS else "9.1.2"
         self._public_ids = {key: str(uuid5(NAMESPACE_URL, 'https://harbor.example/objects/' + key))
                             for key in [*self.world.by_id, *(r['identifier'] for r in self.world._adapter_rows)]}
         self._internal_ids = {value: key for key, value in self._public_ids.items()}
@@ -985,14 +1354,16 @@ class FixtureServer:
         return {"uuid": "0d1f2a3b-0000-4000-8000-000000000001"}
 
     def _version(self, query, body):
-        return {
-            "releaseName": "9.1.0",
-            "major": 9,
-            "minor": 1,
-            "minorMinor": 0,
-            "patch": 0,
-            "buildNumber": "25004417",
-        }
+        if self.legacy:
+            return {
+                "releaseName": "9.1.0",
+                "major": 9,
+                "minor": 1,
+                "minorMinor": 0,
+                "patch": 0,
+                "buildNumber": "25004417",
+            }
+        return dict(_VERSIONS[self.version])
 
     def _current_user(self, query, body):
         return {"username": "harbor-operator", "role-permissions": ["READ"]}
@@ -1004,14 +1375,22 @@ class FixtureServer:
         return {"adapter-kind": list(self.world.adapter_kinds)}
 
     def _adapters(self, query, body):
-        return {
-            "adapterInstancesInfoDto": [
-                {"id": instance["id"],
-                 "resourceKey": {"name": instance["name"], "adapterKindKey": adapter,
-                                 "resourceKindKey": adapter + "_ADAPTER_INSTANCE"}}
-                for adapter, instance in self.world.adapter_instances.items()
-            ]
-        }
+        rows = []
+        for row in self.world._adapter_info_rows:
+            if self.legacy:
+                key = row["resourceKey"]
+                rows.append({"id": row["id"],
+                             "resourceKey": {"name": key["name"], "adapterKindKey": key["adapterKindKey"],
+                                             "resourceKindKey": key["resourceKindKey"]}})
+                continue
+            entry = json.loads(json.dumps(row))
+            if self.version == "8.18.7":
+                # The 8.18.7 row carries no physical datacenter key; 9.1.2 does.
+                entry.pop("physicalDatacenterId", None)
+            else:
+                entry["physicalDatacenterId"] = entry["id"]
+            rows.append(entry)
+        return {"adapterInstancesInfoDto": rows}
 
     # -- catalogues ----------------------------------------------------------
 
@@ -1050,7 +1429,7 @@ class FixtureServer:
             raise FixtureError(404, identifier)
         tail = parts[2:]
         if not tail:
-            return _resource_payload(obj)
+            return _resource_payload(obj, legacy=self.legacy)
         if tail == ["relationships"]:
             return self._relationships(identifier, query)
         if tail == ["statkeys"]:
@@ -1068,6 +1447,10 @@ class FixtureServer:
         for entry in _PROPERTIES.get(f"{obj['adapterKindKey']}/{obj['resourceKindKey']}", []):
             value, _kind = _property_value(obj, entry["key"])
             rows.append({"name": entry["key"], "value": "" if value is None else value})
+        for key in _VM_INVENTORY_KEYS:
+            found = _inventory_property(self.world, obj, key)
+            if found is not None:
+                rows.append({"name": key, "value": "" if found[0] is None else found[0]})
         return rows
 
     def _paged(self, rows: List[Any], query) -> Dict[str, Any]:
@@ -1075,7 +1458,7 @@ class FixtureServer:
         size = min(int(query.get("pageSize", 1000) or 1000), PAGE_CAP)
         window = rows[page * size : (page + 1) * size]
         return {
-            "resourceList": [_resource_payload(row) for row in window],
+            "resourceList": [_resource_payload(row, legacy=self.legacy) for row in window],
             "pageInfo": {"page": page, "pageSize": size, "totalCount": len(rows)},
             "links": [],
         }
@@ -1174,28 +1557,48 @@ class FixtureServer:
         values = []
         for identifier in ids:
             obj = _object_by_id(self.world, identifier)
-            if obj is None:
+            if obj is None or obj.get("not_existing"):
+                # A VM deleted in vCenter gets no properties row at all.
                 continue
             if identifier == "host-0004":
                 raise FixtureError(403, "Forbidden")
-            listed = []
             defined = {
                 entry["key"] for entry in _PROPERTIES.get(f"{obj['adapterKindKey']}/{obj['resourceKindKey']}", [])
-            }
+            } | {key for key in _VM_INVENTORY_KEYS if _inventory_property(self.world, obj, key) is not None}
+            found = []
             for key in keys:
                 if key not in defined:
                     continue
-                value, kind = _property_value(obj, key)
-                sample: Dict[str, Any] = {"timestamps": [EPOCH_MS]}
-                if kind == "number":
-                    sample["data"] = [value]
-                elif kind == "null":
-                    sample["values"] = [None]
-                else:
-                    sample["values"] = ["" if value is None else value]
-                listed.append({"key": key, "values": [sample]})
-            if listed:
+                inventory = _inventory_property(self.world, obj, key)
+                value, kind = inventory if inventory is not None else _property_value(obj, key)
+                found.append((key, value, kind))
+            if not found:
+                continue
+            if self.legacy:
+                listed = []
+                for key, value, kind in found:
+                    sample: Dict[str, Any] = {"timestamps": [EPOCH_MS]}
+                    if kind == "number":
+                        sample["data"] = [value]
+                    elif kind == "null":
+                        sample["values"] = [None]
+                    else:
+                        sample["values"] = ["" if value is None else value]
+                    listed.append({"key": key, "values": [sample]})
                 values.append({"objectId": identifier, "property-list": listed})
+                continue
+            # The real answer: one plain string per sample, parallel timestamps.
+            # A value the estate holds as null or a number travels as its string.
+            values.append({
+                "resourceId": identifier,
+                "property-contents": {
+                    "property-content": [
+                        {"statKey": key, "timestamps": [EPOCH_MS],
+                         "values": ["" if value is None else str(value)]}
+                        for key, value, _kind in found
+                    ]
+                },
+            })
         return {"values": values}
 
     def _stats_query(self, query, body) -> Any:
@@ -1247,10 +1650,18 @@ class FixtureServer:
             for item in frontier:
                 table = self.world.parents if upward else self.world.children
                 for child in table.get(item, []):
+                    if upward or (self.legacy and depth > 1):
+                        # Upward walks and the legacy shape name the immediate
+                        # related resource on every row.
+                        related = [item]
+                    else:
+                        # A downward walk names only the requested root: the
+                        # real DESCENDANT answer never repeats an immediate parent.
+                        related = [root]
                     rows.append(
                         {
-                            "resource": _resource_payload(_object_by_id(self.world, child)),
-                            "relatedResources": [item],
+                            "resource": _resource_payload(_object_by_id(self.world, child), legacy=self.legacy),
+                            "relatedResources": related,
                         }
                     )
                     if child not in visited:
@@ -1280,26 +1691,72 @@ class FixtureServer:
         page = int(query.get("page", 0) or 0)
         size = min(int(query.get("pageSize", 1000) or 1000), PAGE_CAP)
         window = rows[page * size : (page + 1) * size]
-        return {
+        payload: Dict[str, Any] = {
             "resourcesRelations": window,
             "pageInfo": {"page": page, "pageSize": size, "totalCount": len(rows)},
             "links": [],
         }
+        if not self.legacy:
+            payload["relationshipType"] = relation
+        return payload
 
 
-def _resource_payload(obj: Dict[str, Any]) -> Dict[str, Any]:
-    return {
-        "identifier": obj["identifier"],
-        "name": obj["name"],
-        "resourceKey": {
+#: The wire ``resourceStatus`` each collected data state answers as.
+_RESOURCE_STATUS = {"Data receiving": "DATA_RECEIVING", "No data received": "NO_DATA_RECEIVING"}
+
+
+def _resource_payload(obj: Dict[str, Any], *, legacy: bool = False) -> Dict[str, Any]:
+    """One resource row, in the shape the real servers answer with.
+
+    The real row carries no top-level ``adapterInstanceId``: the reporting
+    adapters live in ``resourceStatusStates``, one entry each, and the
+    identifiers wear the ``identifierType`` envelope. ``legacy`` answers the
+    old guessed shape instead, kept only as extra test cases.
+    """
+    if legacy:
+        return {
+            "identifier": obj["identifier"],
             "name": obj["name"],
-            "adapterKindKey": obj["adapterKindKey"],
-            "resourceKindKey": obj["resourceKindKey"],
-            "resourceIdentifiers": obj["resourceIdentifiers"],
-        },
-        "resourceStatusStates": [{"dataState": obj["dataStatus"], "inventoryState": "UNKNOWN"}],
-        "adapterInstanceId": obj["adapterInstanceId"],
+            "resourceKey": {
+                "name": obj["name"],
+                "adapterKindKey": obj["adapterKindKey"],
+                "resourceKindKey": obj["resourceKindKey"],
+                "resourceIdentifiers": [dict(entry) for entry in obj["resourceIdentifiers"]],
+            },
+            "resourceStatusStates": [{"dataState": obj["dataStatus"], "inventoryState": "UNKNOWN"}],
+            "adapterInstanceId": obj["adapterInstanceId"],
+            "creationTime": EPOCH_MS,
+        }
+    reporters = obj.get("reporters") or (obj["adapterInstanceId"],)
+    if obj.get("not_existing"):
+        # Deleted in vCenter: one entry per reporting adapter, its resourceState
+        # NOT_EXISTING, the resourceStatus and statusMessage keys ABSENT.
+        states = [{"adapterInstanceId": instance, "resourceState": "NOT_EXISTING"}
+                  for instance in reporters]
+    else:
+        states = [{"adapterInstanceId": instance, "resourceState": "STARTED",
+                   "resourceStatus": _RESOURCE_STATUS.get(obj["dataStatus"], "NO_DATA_RECEIVING"),
+                   "statusMessage": ""}
+                  for instance in reporters]
+    return {
+        "badges": [],
         "creationTime": EPOCH_MS,
+        "dtEnabled": False,
+        "identifier": obj["identifier"],
+        "relatedResources": [],
+        "resourceHealth": "GREEN",
+        "resourceHealthValue": 1.0,
+        "resourceKey": {
+            "adapterKindKey": obj["adapterKindKey"],
+            "name": obj["name"],
+            "resourceIdentifiers": [
+                {"identifierType": {"dataType": "STRING", "isPartOfUniqueness": False, "name": entry["name"]},
+                 "value": entry["value"]}
+                for entry in obj["resourceIdentifiers"]
+            ],
+            "resourceKindKey": obj["resourceKindKey"],
+        },
+        "resourceStatusStates": states,
     }
 
 
@@ -1308,9 +1765,10 @@ def _resource_payload(obj: Dict[str, Any]) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def make_server(size: str = "small", *, uuid_ids: bool = True) -> FixtureServer:
-    """Return a fixture server for one invented estate: ``small`` or ``large``."""
-    return FixtureServer(size, uuid_ids=uuid_ids)
+def make_server(size: str = "small", *, uuid_ids: bool = True,
+                legacy: bool = False, version: str = "9.1.2") -> FixtureServer:
+    """Return a fixture server for one invented estate: ``small``, ``large`` or ``clustered``."""
+    return FixtureServer(size, uuid_ids=uuid_ids, legacy=legacy, version=version)
 
 
 def call_list() -> List[Dict[str, Any]]:
@@ -1326,12 +1784,13 @@ def describe_fixture(size: str = "small") -> Dict[str, Any]:
         key = f"{obj['adapterKindKey']}/{obj['resourceKindKey']}"
         by_kind[key] = by_kind.get(key, 0) + 1
     return {
-        "size": world is _LARGE and "large" or "small",
+        "size": getattr(world, "size", "small"),
         "objects": len(world.objects),
         "adapter_instances": [
             {"id": row["identifier"], "name": row["name"], "adapter_kind": row["adapterKindKey"]}
             for row in world._adapter_rows
         ],
         "by_kind": by_kind,
-        "quirks": dict(QUIRKS),
+        # Only the awkward cases this estate actually holds.
+        "quirks": {key: text for key, text in QUIRKS.items() if key in world.by_id},
     }

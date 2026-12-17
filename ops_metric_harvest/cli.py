@@ -1,11 +1,188 @@
-"""Launch the window or validate an offline Operations Inventory Explorer recipe."""
+"""Launch the window, validate an offline recipe, or run headless cluster exports."""
 import argparse
+from getpass import getpass
 import json
+import os
 from pathlib import Path
 import sys
 
 from ops_metric_harvest.oie_contract import validate_recipe
 from ops_metric_harvest.version import __version__
+
+
+def _plain_http_allowed(server: str) -> bool:
+    """The GUI's rule: plain HTTP only for loopback, HTTPS everywhere else."""
+    from urllib.parse import urlsplit
+    parsed = urlsplit(server if '://' in server else 'https://' + server)
+    return parsed.scheme == 'https' or (parsed.scheme == 'http'
+                                        and parsed.hostname in ('127.0.0.1', 'localhost', '::1'))
+
+
+def _connect(args):
+    """Log in from the command line: user, password from an env var or a prompt."""
+    from ops_metric_harvest.client import OpsClient, OpsClientError
+    from ops_metric_harvest.oie_scope import failure_line
+
+    if not _plain_http_allowed(args.server):
+        # Refused before any request is sent: sign-in credentials must never
+        # travel over plain HTTP to a non-loopback server.
+        print("HTTPS is required for VCF Operations; plain HTTP is allowed only "
+              "for loopback.", file=sys.stderr)
+        return None
+    password = None
+    if args.password_env:
+        password = os.environ.get(args.password_env)
+        if password is None:
+            print(f"Environment variable {args.password_env} is not set.", file=sys.stderr)
+            return None
+    user = args.user or input("User name: ").strip()
+    if not user:
+        print("A user name is required.", file=sys.stderr)
+        return None
+    if password is None:
+        password = getpass("Password: ")
+    client = OpsClient(args.server,
+                       verify=not getattr(args, 'insecure', False),
+                       ca_bundle=getattr(args, 'ca_bundle', None))
+    try:
+        client.login(user, password, args.auth_source)
+    except OpsClientError as exc:
+        status = getattr(exc, 'status', None)
+        if status in (401, 403):
+            # A rejected sign-in is one line: the status and the step, never
+            # the server's response body.
+            print(f"HTTP {status} on {getattr(exc, 'method', 'POST')} "
+                  f"{getattr(exc, 'path', '/auth/token/acquire')}: sign-in failed",
+                  file=sys.stderr)
+        else:
+            print(failure_line(exc), file=sys.stderr)
+        return None
+    return client
+
+
+def _print_table(rows, headers):
+    widths = [max(len(str(row[i])) for row in [headers] + rows) if rows else len(headers[i])
+              for i in range(len(headers))]
+    print("  ".join(str(h).ljust(widths[i]) for i, h in enumerate(headers)))
+    for row in rows:
+        print("  ".join(str(value).ljust(widths[i]) for i, value in enumerate(row)))
+
+
+def _clusters(args):
+    from ops_metric_harvest.client import OpsClientError
+    from ops_metric_harvest.oie_headless import (ClusterSelectorError, list_clusters,
+                                                 write_clusters_csv)
+    from ops_metric_harvest.oie_scope import failure_line
+
+    client = _connect(args)
+    if client is None:
+        return 1
+    try:
+        clusters = list_clusters(client)
+        if not clusters:
+            print("Operations holds no VMWARE clusters.")
+            return 0
+        _print_table([[c.vcenter_name, c.cluster_name, c.mo_id, c.resource_id] for c in clusters],
+                     ["vCenter", "Cluster", "Object ID", "Operations resource ID"])
+        if args.csv:
+            write_clusters_csv(args.csv, clusters)
+            print(f"Wrote {len(clusters)} rows to {args.csv}")
+        return 0
+    except ClusterSelectorError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    except OpsClientError as exc:
+        # A failed request is one line - status and query, never a body.
+        print(failure_line(exc), file=sys.stderr)
+        return 1
+    finally:
+        client.release_token()
+
+
+def _clear_stale_scope_files(directory):
+    """Remove the previous run's scope files before a new walk starts.
+
+    A failed rerun must never pair fresh CSVs with an old COMPLETE
+    provenance.json, so the old record goes before any request is sent.
+    """
+    try:
+        os.makedirs(directory, exist_ok=True)
+    except OSError:
+        return
+    for name in ("relationships.csv", "roots.csv", "vm-crosswalk.csv", "provenance.json"):
+        try:
+            os.unlink(os.path.join(directory, name))
+        except OSError:
+            pass
+
+
+def _write_failed_provenance(args, selectors, note):
+    """A provenance.json that says FAILED, for a run that never completed."""
+    from ops_metric_harvest.oie_headless import write_provenance
+    write_provenance(args.out, {
+        "tool_version": __version__,
+        "server": args.server,
+        "operations": None,
+        "selectors": list(selectors),
+        "clusters": [],
+        "scope_status": "FAILED",
+        "scope_details": [note],
+        "failed_clusters": [],
+        "inferred_hosts": [],
+        "objects": [],
+    })
+
+
+def _scope(args):
+    from ops_metric_harvest.client import OpsClientError
+    from ops_metric_harvest.oie_headless import (ClusterSelectorError, choose_clusters,
+                                                 cluster_inventory, resolve_from,
+                                                 scope_provenance, walk_scope, write_provenance)
+    from ops_metric_harvest.oie_scope import failure_line
+
+    selectors = list(args.cluster or [])
+    _clear_stale_scope_files(args.out)
+    client = _connect(args)
+    if client is None:
+        _write_failed_provenance(args, selectors, "sign-in failed")
+        return 1
+    try:
+        inventory, payloads = cluster_inventory(client)
+        if selectors:
+            clusters = resolve_from(inventory, selectors)
+        else:
+            if not sys.stdin.isatty():
+                print("No --cluster given and no terminal to pick from.", file=sys.stderr)
+                _write_failed_provenance(args, selectors, "no clusters selected")
+                return 1
+            clusters = choose_clusters(inventory)
+            if not clusters:
+                print("No clusters selected.", file=sys.stderr)
+                _write_failed_provenance(args, selectors, "no clusters selected")
+                return 1
+        prepared = walk_scope(client, clusters, payloads, args.out)
+        write_provenance(args.out, scope_provenance(client, clusters, selectors, prepared))
+        if prepared["scope_status"] != "COMPLETE":
+            # A failed scope query never lets the run claim COMPLETE: exactly
+            # one stderr line per failed cluster - no detail lines, no
+            # traceback, no body.
+            for label in prepared["failed_clusters"]:
+                print(f"Scope incomplete for {label}", file=sys.stderr)
+        print(f"{prepared['scope_status']} · {args.out}")
+        return 0 if prepared["scope_status"] == "COMPLETE" else 1
+    except ClusterSelectorError as exc:
+        print(str(exc), file=sys.stderr)
+        _write_failed_provenance(args, selectors, str(exc))
+        return 1
+    except OpsClientError as exc:
+        # A failed request - at inventory or scope - is one line: status and
+        # query, never a body and never a traceback. The record says FAILED.
+        note = failure_line(exc)
+        print(note, file=sys.stderr)
+        _write_failed_provenance(args, selectors, note)
+        return 1
+    finally:
+        client.release_token()
 
 
 def main(argv=None):
@@ -17,6 +194,30 @@ def main(argv=None):
     gui.add_argument('--screenshot')
     recipe = sub.add_parser('recipe-check', help='Check a recipe offline')
     recipe.add_argument('path')
+    clusters = sub.add_parser('clusters', help='List the clusters Operations holds',
+                              allow_abbrev=False)
+    clusters.add_argument('--server', required=True, help='VCF Operations server address')
+    clusters.add_argument('--auth-source', help='Authentication source name')
+    clusters.add_argument('--user', help='User name; prompted when missing')
+    clusters.add_argument('--password-env', help='Read the password from this environment variable')
+    clusters.add_argument('--csv', help='Also write the listing to this CSV file')
+    clusters.add_argument('--ca-bundle', metavar='FILE',
+                          help='Trust this CA bundle file for the server certificate')
+    clusters.add_argument('--insecure', action='store_true',
+                          help='Skip TLS certificate checks (one warning on stderr)')
+    scope = sub.add_parser('scope', help='Walk cluster scope into an output folder',
+                           allow_abbrev=False)
+    scope.add_argument('--server', required=True, help='VCF Operations server address')
+    scope.add_argument('--auth-source', help='Authentication source name')
+    scope.add_argument('--user', help='User name; prompted when missing')
+    scope.add_argument('--password-env', help='Read the password from this environment variable')
+    scope.add_argument('--out', required=True, help='Output folder')
+    scope.add_argument('--cluster', action='append',
+                       help='Resource ID, vcenter/cluster or vcenter/object ID; repeatable')
+    scope.add_argument('--ca-bundle', metavar='FILE',
+                      help='Trust this CA bundle file for the server certificate')
+    scope.add_argument('--insecure', action='store_true',
+                      help='Skip TLS certificate checks (one warning on stderr)')
     args = parser.parse_args(argv)
     if args.command == 'recipe-check':
         try:
@@ -28,6 +229,10 @@ def main(argv=None):
             return 1
         print('Recipe valid')
         return 0
+    if args.command == 'clusters':
+        return _clusters(args)
+    if args.command == 'scope':
+        return _scope(args)
     from ops_metric_harvest.gui.app import run_gui
     return run_gui(theme=getattr(args, 'theme', 'light'), screenshot=getattr(args, 'screenshot', None))
 

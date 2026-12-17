@@ -23,7 +23,7 @@ import time
 from urllib.parse import quote
 
 from .client import RequestCancelledError, SessionExpiredError
-from .engine import Cancelled, ExportPlan, history, object_name, properties, split_key
+from .engine import Cancelled, ExportPlan, history, object_name, properties, reporter, split_key
 from .oie_contract import OIE_ROLLUP_VALUES
 from .oie_csv import TableWriter, classify_property_value, format_row
 from .oie_export import ExportResult, ExportWriter
@@ -180,7 +180,7 @@ class ScaleRun:
                 obj = {'identifier': plan.obj['identifier'], 'resourceKey': {
                     'name': object_name(plan.obj), 'resourceKindKey': rk['resourceKindKey'],
                     'adapterKindKey': rk['adapterKindKey'], 'resourceIdentifiers': rk.get('resourceIdentifiers', [])},
-                    'adapterInstanceId': plan.obj.get('adapterInstanceId', ''),
+                    'adapterInstanceId': plan.obj.get('adapterInstanceId') or reporter(plan.obj),
                     'resourceStatusStates': plan.obj.get('resourceStatusStates', []),
                     'selected_as': plan.obj.get('selected_as', 'picked')}
                 saved = asdict(plan)
@@ -495,7 +495,8 @@ class ScaleRun:
                                   kind_name=plan['kind_name'], adapter_kind_key=rk['adapterKindKey'],
                                   source_id=obj.get('adapterInstanceId', ''), source_name=plan['source_name'],
                                   selected_as=obj.get('selected_as', 'picked'), identifiers=rk.get('resourceIdentifiers', []),
-                                  data_status=', '.join(s.get('dataState', '') for s in obj.get('resourceStatusStates', [])))
+                                  data_status=', '.join(s.get('resourceStatus') or s.get('dataState', '')
+                                                        for s in obj.get('resourceStatusStates', [])))
             # Coverage is complete even when saving is cancelled during a large CSV copy.
             for row in self.coverage():
                 writer.coverage(**row)

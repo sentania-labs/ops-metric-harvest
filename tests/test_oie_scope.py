@@ -9,7 +9,7 @@ from ops_metric_harvest.client import OpsClient, OpsClientError, SessionExpiredE
 from ops_metric_harvest.oie_csv import validate_csv_file, format_row
 from ops_metric_harvest.oie_export import ExportWriter
 from ops_metric_harvest.oie_fixtures import make_server, FixtureError
-from ops_metric_harvest.oie_scope import resolve_scope
+from ops_metric_harvest.oie_scope import resolve_scope, cross_check_lines
 from tests.fixtures.oie_http import serve_fixture
 
 
@@ -104,6 +104,25 @@ def test_failed_batch_isolated_per_object_and_cross_check_difference_visible():
                              direction='down', max_depth=1)
     assert mismatch.cross_checks[0].only_walked == {'b'}
     assert not mismatch.complete
+
+
+def test_a_fifty_object_mismatch_keeps_the_details_short():
+    # Fix 2: when a real mismatch remains, scope_details stays small - per side
+    # the count per kind and at most the first 5 IDs, never one long string of
+    # every ID. Here 50 of the root's 60 children go missing from DESCENDANT.
+    edges = [('a', f'c{n:02d}') for n in range(60)]
+    hidden = [f'c{n:02d}' for n in range(10, 60)]
+    result = resolve_scope(GraphClient(edges, mismatch=hidden), [obj('a')],
+                           direction='down', max_depth=2)
+    assert not result.complete
+    lines = cross_check_lines(result.cross_checks)
+    assert len(lines) == 1
+    line = lines[0]
+    assert 'only walked: 50 (invented/node x50)' in line
+    assert 'c10' in line and 'c14' in line and '(+45 more)' in line
+    assert 'c15' not in line and 'c59' not in line
+    assert 'only independent: none' in line
+    assert len(line) < 300
 
 
 def test_zero_depth_filters_and_cancel():

@@ -156,6 +156,27 @@ class OpsClient:
         redacted = re.sub(r'(Authorization:\s*(?:OpsToken|vRealizeOpsToken|Bearer|Basic)\s+)([^\r\n]+)', r'\1[REDACTED]', redacted, flags=re.IGNORECASE)
         return redacted
 
+    @staticmethod
+    def _annotate_failure(exc, code, method, path):
+        """Name the failed request on the error.
+
+        Callers that must never echo a response body report the status and the
+        query instead, and can take both from these attributes.
+        """
+        exc.status = code
+        exc.method = method
+        exc.path = path
+        return exc
+
+    @staticmethod
+    def _read_error_body(e, limit: int):
+        """The error body, or None when the read cannot finish - a stalled
+        body must not raise an uncaught timeout out of the error handler."""
+        try:
+            return e.read().decode("utf-8", "replace")[:limit]
+        except (TimeoutError, OSError):
+            return None
+
     def _request(
         self,
         method: str,
@@ -214,17 +235,31 @@ class OpsClient:
             except urllib.error.HTTPError as e:
                 # Do not retry 401 or 403 auth errors
                 if e.code in (401, 403):
-                    raw = e.read().decode("utf-8", "replace")[:300]
-                    clean = self._redact(raw)
                     if e.code == 401 and self.token and path != "/auth/token/acquire":
+                        e.close()
                         self._expire()
                         err = SessionExpiredError(
                             f"HTTP 401 on {method} {path}: token rejected by {self.server}", self.server, self._clock())
+                        self._annotate_failure(err, e.code, method, path)
                         if self.on_session_expired:
                             self.on_session_expired(err)
                         raise err from None
                     msg = "Unauthorized: Invalid credentials" if e.code == 401 else "Forbidden: Access denied"
-                    raise OpsAuthError(f"HTTP {e.code} on {method} {path}: {msg}. Details: {clean}") from None
+                    if path == "/auth/token/acquire":
+                        # A sign-in error never carries the response body: a
+                        # server echoing credentials must not have them spread.
+                        e.close()
+                        raise self._annotate_failure(
+                            OpsAuthError(f"HTTP {e.code} on {method} {path}: {msg}"),
+                            e.code, method, path) from None
+                    raw = self._read_error_body(e, 300)
+                    if raw is None:
+                        raise OpsClientError(
+                            f"Timeout reading the error response from {self.server} on {method} {path}") from None
+                    clean = self._redact(raw)
+                    raise self._annotate_failure(
+                        OpsAuthError(f"HTTP {e.code} on {method} {path}: {msg}. Details: {clean}"),
+                        e.code, method, path) from None
 
                 # Retry on 429 (rate limiting) or 5xx server errors
                 if e.code in (429, 500, 502, 503, 504) and attempt < attempts:
@@ -239,13 +274,20 @@ class OpsClient:
                     wait(sleep_time)
                     continue
 
-                raw = e.read().decode("utf-8", "replace")[:400]
+                raw = self._read_error_body(e, 400)
+                if raw is None:
+                    raise OpsClientError(
+                        f"Timeout reading the error response from {self.server} on {method} {path}") from None
                 clean = self._redact(raw)
-                raise OpsClientError(f"HTTP {e.code} on {method} {path}: {clean}") from None
+                raise self._annotate_failure(
+                    OpsClientError(f"HTTP {e.code} on {method} {path}: {clean}"),
+                    e.code, method, path) from None
 
             except (urllib.error.URLError, TimeoutError, ConnectionError, ssl.SSLError) as e:
                 if isinstance(e, ssl.SSLCertVerificationError) or "certificate verify failed" in str(e):
-                    raise OpsClientError(f"TLS certificate verification failed connecting to {self.server}. Add a CA bundle or trust this certificate until log out.") from None
+                    raise OpsClientError(f"TLS certificate verification failed connecting to {self.server}. "
+                                         "Pass --ca-bundle FILE to trust your CA file, or --insecure "
+                                         "to skip certificate checks.") from None
 
                 if attempt == attempts:
                     clean = self._redact(str(e))
@@ -358,6 +400,12 @@ class OpsClient:
         return {item["id"]: (item.get("resourceKey") or {}).get("name") or item["id"]
                 for item in data.get("adapterInstancesInfoDto", []) if item.get("id")}
 
+    def list_adapter_instance_kinds(self):
+        """Adapter instance id to its adapter kind key, from GET /adapters."""
+        data = self._request("GET", "/adapters", params={"_no_links": "true"})
+        return {item["id"]: (item.get("resourceKey") or {}).get("adapterKindKey") or ""
+                for item in data.get("adapterInstancesInfoDto", []) if item.get("id")}
+
     def list_resource_kinds(self, adapter_kind):
         adapter_kind = self._require_adapter(adapter_kind)
         path = f"/adapterkinds/{urllib.parse.quote(adapter_kind, safe='')}/resourcekinds"
@@ -415,7 +463,12 @@ class OpsClient:
             body["hierarchyDepth"] = max_depth
         data = self._request("POST", "/resources/bulk/relationships",
                              params={"page": page, "pageSize": page_size}, body=body)
-        rows = data.get("resourcesRelations", [])
+        rows = data.get("resourcesRelations")
+        if not isinstance(rows, list):
+            # A response without the expected list is an error, never an
+            # empty result that would silently erase the walk.
+            raise OpsClientError(
+                "Unrecognized bulk relationship response: no resourcesRelations list")
         info = data.get("pageInfo", {})
         size = info.get("pageSize") or page_size
         total = info.get("totalCount")

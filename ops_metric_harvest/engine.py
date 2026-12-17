@@ -37,22 +37,49 @@ def split_key(key):
     return (category + sep + tail, instance) if colon else (key, '')
 
 
+def _reporter(obj):
+    """The adapter instance that reports on an object.
+
+    The real rows carry no top-level adapterInstanceId: the reporting adapters
+    sit in resourceStatusStates, one entry each.
+    """
+    states = obj.get('resourceStatusStates') or []
+    for state in states:
+        if state.get('adapterInstanceId'):
+            return state['adapterInstanceId']
+    return obj.get('adapterInstanceId') or ''
+
+
+#: Public name for the modules outside the engine.
+reporter = _reporter
+
+
 def properties(client, obj, keys):
     data = client._request('POST', '/resources/properties/latest/query',
                            body={'resourceIds': [obj['identifier']], 'propertyKeys': keys})
     result = {}
     for row in data.get('values', []):
-        if row['objectId'] != obj['identifier']:
+        if row.get('objectId', row.get('resourceId')) != obj['identifier']:
             continue
-        for prop in row.get('property-list', []):
+        entries = [(prop.get('key'), prop) for prop in row.get('property-list', [])]
+        entries += [(prop.get('statKey'), prop)
+                    for prop in (row.get('property-contents') or {}).get('property-content', [])]
+        for key, prop in entries:
             samples = prop.get('values', [])
             if not samples:
-                result[prop['key']] = (None, None)
+                result[key] = (None, None)
                 continue
             sample = samples[-1]
+            if not isinstance(sample, dict):
+                # A plain-string sample is the value itself; a null sample carries
+                # none. The sample-level timestamps sit on the property itself.
+                stamps = prop.get('timestamps', [])
+                result[key] = (sample if isinstance(sample, str) else None,
+                               stamps[-1] if stamps else None)
+                continue
             values = sample.get('data', sample.get('values', [None]))
             stamps = sample.get('timestamps', [])
-            result[prop['key']] = (values[-1] if values else None, stamps[-1] if stamps else None)
+            result[key] = (values[-1] if values else None, stamps[-1] if stamps else None)
     return result
 
 
@@ -133,7 +160,7 @@ class Inventory:
                     break
                 seen.add(here)
                 chain.append(name)
-            source = sources.get(obj.get('adapterInstanceId'), obj.get('adapterInstanceId', 'Unknown'))
+            source = sources.get(_reporter(obj), 'Unknown')
             result[obj['identifier']] = ' › '.join([source] + chain[::-1])
         return result
 
@@ -277,9 +304,10 @@ def export_object(client, plan: ExportPlan, stop: Callable = lambda: False, prog
             rk = obj['resourceKey']
             writer.object(object_id=obj['identifier'], name=object_name(obj), kind_key=rk['resourceKindKey'],
                           kind_name=plan.kind_name, adapter_kind_key=rk['adapterKindKey'],
-                          source_id=obj.get('adapterInstanceId', ''), source_name=plan.source_name,
+                          source_id=_reporter(obj), source_name=plan.source_name,
                           selected_as='picked', identifiers=rk.get('resourceIdentifiers', []),
-                          data_status=', '.join(s.get('dataState', '') for s in obj.get('resourceStatusStates', [])))
+                          data_status=', '.join(s.get('resourceStatus') or s.get('dataState', '')
+                                                for s in obj.get('resourceStatusStates', [])))
         for index, (field_type, key, field) in enumerate(pairs):
             row = {'pass': 1, 'object_id': obj['identifier'], 'field_type': field_type, 'field_key': key}
             if field_type == 'metric':

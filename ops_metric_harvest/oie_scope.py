@@ -22,6 +22,18 @@ class RelationshipFailure:
     detail: str
 
 
+def failure_line(exc):
+    """One line naming a failed query - status, method and path - never its body.
+
+    Errors that carry the request they failed, from the client's HTTP error
+    paths, are reduced to that line; anything else falls back to its message.
+    """
+    status = getattr(exc, 'status', None)
+    if status is not None:
+        return f"HTTP {status} on {getattr(exc, 'method', '?')} {getattr(exc, 'path', '?')}"
+    return str(exc)
+
+
 @dataclass(frozen=True)
 class Membership:
     root_id: str
@@ -37,10 +49,22 @@ class CrossCheck:
     independent_count: Optional[int]
     only_walked: frozenset[str] = frozenset()
     only_independent: frozenset[str] = frozenset()
+    #: False when the deep answer named no structure - every row related to the
+    #: requested root alone. Then an object under an end point cannot be told
+    #: from one the walk missed, and only a walked ghost fails the check.
+    structured: bool = True
+    #: Per differing side, the count per kind - "Adapter/kind" to count - so
+    #: details name what differs at a glance, never a list of every ID.
+    only_walked_kinds: dict = field(default_factory=dict)
+    only_independent_kinds: dict = field(default_factory=dict)
 
     @property
     def matches(self):
-        return self.independent_count is not None and not (self.only_walked or self.only_independent)
+        if self.independent_count is None or self.only_walked:
+            return False
+        # A root-only answer carries no structure: an object under an end point
+        # cannot be told from one the walk missed, so only a ghost fails it.
+        return not (self.only_independent and self.structured)
 
 
 @dataclass(frozen=True)
@@ -61,6 +85,9 @@ class ScopeResult:
     traversed_count: int = 0
     omitted_kinds: list[OmittedKind] = field(default_factory=list)
     cancelled: bool = False
+    #: Full resource payloads of the objects the walk discovered, by resource ID.
+    #: Roots are the caller's own; add their payloads when a caller needs them.
+    raw: dict[str, dict] = field(default_factory=dict)
 
     @property
     def complete(self):
@@ -83,10 +110,7 @@ class ScopeResult:
         """
         details = [f"Relationship query failed: {f.object_id} ({f.relationship}, {f.detail})"
                    for f in self.failures]
-        for check in self.cross_checks:
-            if not check.matches:
-                details.append(f"Scope cross-check: {check.root_id} "
-                               f"(walked {check.walked_count}, independent {check.independent_count})")
+        details.extend(cross_check_lines(self.cross_checks))
         status = 'CANCELLED' if self.cancelled else ('COMPLETE' if self.complete else 'PARTIAL')
         omitted = [f"{o.adapter_kind}/{o.resource_kind} at depth {o.depth}: {o.count}"
                    for o in self.omitted_kinds]
@@ -109,6 +133,77 @@ def _resource(row):
             'adapterKind': key['adapterKindKey'], 'resourceKind': key['resourceKindKey']}
 
 
+def _pruned_descendants(root, rows, endpoints, kept=None):
+    """Descendant IDs from deep-relation rows, never through an end-point object.
+
+    ``rows`` are the response rows of one deep relationship query; each names the
+    child and its immediate related resource. An end point is a member, but the
+    walk never follows what sits under it, so the comparison set must not either.
+    Returns ``(ids, structured, kinds)``: ``structured`` is False when no row
+    names a related resource other than the requested root - a root-only answer
+    carries no structure to prune with, so ``kept`` (the (adapter, kind) pairs
+    the caller's walk exports) narrows the comparison to the kinds that matter;
+    ``kinds`` maps every row's resource ID to its (adapter, kind) pair.
+    """
+    children: dict[str, set] = {}
+    kinds: dict[str, tuple] = {}
+    structured = not rows
+    for row in rows:
+        obj = _resource(row['resource'])
+        kinds[obj['resourceId']] = (obj['adapterKind'], obj['resourceKind'])
+        related = row['relatedResources']
+        if any(parent != root for parent in related):
+            structured = True
+        for parent in related:
+            children.setdefault(parent, set()).add(obj['resourceId'])
+    seen: set = set()
+    queue = deque([root])
+    while queue:
+        current = queue.popleft()
+        for child in children.get(current, ()):
+            if child not in seen:
+                seen.add(child)
+                if kinds.get(child) not in endpoints:
+                    queue.append(child)
+    if kept is not None:
+        seen = {obj for obj in seen if kinds.get(obj) in kept}
+    return seen - {root}, structured, kinds
+
+
+def _kind_tally(ids, kind_of):
+    tally: dict = {}
+    for object_id in ids:
+        label = kind_of(object_id)
+        tally[label] = tally.get(label, 0) + 1
+    return tally
+
+
+def _difference_side(ids, kinds):
+    """One side of a difference: the count, the count per kind, and at most the
+    first five IDs - never one long string of every ID."""
+    if not ids:
+        return 'none'
+    counts = ', '.join(f'{kind} x{count}' for kind, count in sorted(kinds.items()))
+    preview = ', '.join(sorted(ids)[:5])
+    more = f' (+{len(ids) - 5} more)' if len(ids) > 5 else ''
+    counted = str(len(ids)) + (f' ({counts})' if counts else '')
+    return f'{counted}: {preview}{more}'
+
+
+def cross_check_lines(checks):
+    """One line per cross-check that still differs, naming what differed."""
+    lines = []
+    for check in checks:
+        if check.matches:
+            continue
+        lines.append(f"Scope cross-check: {check.root_id} (walked {check.walked_count}, "
+                     f"independent {check.independent_count}; only walked: "
+                     f"{_difference_side(check.only_walked, check.only_walked_kinds)}; "
+                     f"only independent: "
+                     f"{_difference_side(check.only_independent, check.only_independent_kinds)})")
+    return lines
+
+
 def _distances(root, graph, max_depth, allowed=None):
     if allowed is not None and root not in allowed:
         return {}
@@ -128,15 +223,25 @@ def _distances(root, graph, max_depth, allowed=None):
 def resolve_scope(client, roots, *, direction: str, max_depth: int,
                   export_kinds=None, left_out_objects=(), batch_size: int = 100,
                   page_size: int = 1000, should_stop: Optional[Callable[[], bool]] = None,
-                  on_level=None) -> ScopeResult:
+                  on_level=None, root_payloads=None, end_kinds=None,
+                  crosscheck_kinds=None) -> ScopeResult:
     """Resolve normalized client resources in ``roots`` up to zero to ten levels.
 
     ``export_kinds`` is None for all kinds, or an iterable of (adapter, kind)
     pairs. An empty iterable exports no kinds. ``left_out_objects`` also affects
     output only. Depth zero returns selected objects without relationship calls.
-    ``on_level(depth, discovered_count)`` supports a worker's progress signal.
-    Cancellation returns an explicitly incomplete result; session expiry propagates
-    to the session owner. Failed bulk batches are split to isolate each failed ID.
+    ``end_kinds`` is an iterable of (adapter, kind) pairs whose objects are end
+    points of the walk: discovered, but their relationships are never queried and
+    the cross-check counts descendants only up to them. ``crosscheck_kinds``, when
+    given, narrows BOTH sides of the CHILD-vs-DESCENDANT comparison to those
+    (adapter, kind) pairs: a root-only DESCENDANT answer carries no structure, and
+    a foreign-kind object under the root is no candidate for the difference.
+    ``on_level(depth,
+    discovered_count)`` supports a worker's progress signal. Cancellation returns
+    an explicitly incomplete result; session expiry propagates to the session
+    owner. Failed bulk batches are split to isolate each failed ID.
+    ``root_payloads`` maps root resource IDs to their full resource payloads, which
+    join the walk's own in ``ScopeResult.raw``.
     """
     if direction not in OIE_RECIPE_EXPAND_DIRECTIONS:
         raise ValueError('direction: expected down or up')
@@ -149,6 +254,8 @@ def resolve_scope(client, roots, *, direction: str, max_depth: int,
     if not root_objects:
         raise ValueError('roots: select at least one object')
     kinds = None if export_kinds is None else set(map(tuple, export_kinds))
+    endpoints = set(map(tuple, end_kinds or ()))
+    crosscheck = None if crosscheck_kinds is None else set(map(tuple, crosscheck_kinds))
     omitted = set(left_out_objects)
 
     def included(obj):
@@ -157,6 +264,7 @@ def resolve_scope(client, roots, *, direction: str, max_depth: int,
 
     result = ScopeResult()
     objects = dict(root_objects)
+    raw = dict(root_payloads or ())
     graph, edges = {}, {}
     levels = dict.fromkeys(root_objects, 0)
     relation = 'CHILD' if direction == 'down' else 'PARENT'
@@ -187,7 +295,7 @@ def resolve_scope(client, roots, *, direction: str, max_depth: int,
                 # A failed batch must not hide successful neighbours.
                 middle = len(ids) // 2
                 return fetch(ids[:middle]) + fetch(ids[middle:])
-            result.failures.append(RelationshipFailure(ids[0], relation, str(exc)))
+            result.failures.append(RelationshipFailure(ids[0], relation, failure_line(exc)))
             return []
 
     frontier = list(root_objects)
@@ -203,10 +311,13 @@ def resolve_scope(client, roots, *, direction: str, max_depth: int,
                 for row in rows:
                     obj = _resource(row['resource'])
                     other = obj['resourceId']
+                    raw.setdefault(other, row['resource'])
                     if other not in objects:
                         objects[other] = obj
                         levels[other] = depth + 1
-                        nxt.append(other)
+                        # End points are discovered but never queried for children.
+                        if (obj['adapterKind'], obj['resourceKind']) not in endpoints:
+                            nxt.append(other)
                     for source in row['relatedResources']:
                         if source not in batch:
                             raise OpsClientError('Relationship response refers to an unrequested object')
@@ -219,19 +330,36 @@ def resolve_scope(client, roots, *, direction: str, max_depth: int,
         for root in root_objects:
             check_stop()
             walked = set(_distances(root, graph, max_depth)) - {root}
+            if crosscheck is not None:
+                # Both sides of the comparison hold the kinds the walk exports
+                # only: a foreign-kind object hanging under the root - a vSAN
+                # diagnostic under a host, a supervisor kind between the cluster
+                # and its Pods - is no candidate for the difference.
+                walked = {object_id for object_id in walked
+                          if (objects[object_id]['adapterKind'],
+                              objects[object_id]['resourceKind']) in crosscheck}
             try:
-                independent = {_resource(row['resource'])['resourceId']
-                               for row in read([root], deep_relation)} - {root} if max_depth else set()
-                result.cross_checks.append(CrossCheck(root, len(walked), len(independent),
-                    frozenset(walked - independent), frozenset(independent - walked)))
+                deep_rows = read([root], deep_relation) if max_depth else []
+                independent, structured, deep_kinds = _pruned_descendants(
+                    root, deep_rows, endpoints, crosscheck)
+                only_walked = walked - independent
+                only_independent = independent - walked
+                result.cross_checks.append(CrossCheck(
+                    root, len(walked), len(independent),
+                    frozenset(only_walked), frozenset(only_independent), structured,
+                    _kind_tally(only_walked, lambda oid:
+                                f"{objects[oid]['adapterKind']}/{objects[oid]['resourceKind']}"),
+                    _kind_tally(only_independent, lambda oid:
+                                f"{deep_kinds[oid][0]}/{deep_kinds[oid][1]}")))
             except SessionExpiredError:
                 raise
             except OpsClientError as exc:
-                result.failures.append(RelationshipFailure(root, deep_relation, str(exc)))
+                result.failures.append(RelationshipFailure(root, deep_relation, failure_line(exc)))
                 result.cross_checks.append(CrossCheck(root, len(walked), None))
     except _Cancelled:
         result.cancelled = True
     result.traversed_count = len(objects)
+    result.raw = raw
     result.objects = {key: obj for key, obj in objects.items() if included(obj)}
     tally = {}
     for key, obj in objects.items():

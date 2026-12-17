@@ -179,6 +179,17 @@ COLUMN_SPECS: Dict[str, Dict[str, Spec]] = {
         "conflicts": ("count", False),
         "detail": ("text", False),
     },
+    "vm-crosswalk.csv": {
+        "vcenter_name": ("text", False),
+        "cluster_name": ("text", False),
+        "host_name": ("text", False),
+        "vm_name": ("text", False),
+        "vm_resource_id": ("uuid", True),
+        "vm_object_id": ("text", False),
+        "power_state": ("text", False),
+        "is_template": ("flag", True),
+        "datastores": ("json", False),
+    },
 }
 
 _ENUMS: Dict[str, List[str]] = {

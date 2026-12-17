@@ -33,6 +33,7 @@ The machine-readable source of truth for column lists and enum values is
   - `metrics.csv`: `instance`, `unit`
   - `properties.csv`: `value` (not when `value_kind` is `number`), `source_type`
   - `coverage.csv`: `detail`
+  - `vm-crosswalk.csv`: `vcenter_name`, `cluster_name`, `host_name`, `vm_name`, `vm_object_id`, `power_state`, `datastores`
 - Column order is fixed per file. New columns are added at the end and bump the minor
   version. `schema` in `manifest.json` and the first line of `README.txt` is
   `oie-csv/1.0`.
@@ -118,7 +119,26 @@ Kinds that were followed but not exported are in none of the object-bearing file
 honours the operator's filter, and it means a chain through such a kind is visible only
 as membership in `roots.csv`. `README.txt` says so.
 
-## 7. `coverage.csv`
+## 7. `vm-crosswalk.csv`
+
+One row per virtual machine in the scope of a headless `run`: where the machine lives,
+by name, plus its identifiers, power state and template flag. Written by the `run`
+command next to `relationships.csv` and `roots.csv`; never part of a ZIP.
+Key: `vm_resource_id`.
+
+| Column | Type | Notes |
+|---|---|---|
+| `vcenter_name` | text | The vCenter the VM is collected from, the adapter instance name. |
+| `cluster_name` | text | The cluster the VM resolves to. Empty when no cluster in the run holds it. |
+| `host_name` | text | The host of the relationship walk, or of the parent-host property for a template. Empty when neither names one. |
+| `vm_name` | text | |
+| `vm_resource_id` | UUID | The VM's Operations resource ID, the join key. |
+| `vm_object_id` | text | The managed object ID from the `VMEntityObjectID` resource identifier; empty when Operations supplies none. |
+| `power_state` | text | As Operations reports it, for example `POWERED_ON` or `POWERED_OFF`. |
+| `is_template` | 0 or 1 | |
+| `datastores` | JSON | Compact JSON array of the datastore names the VM is related to; empty array when none. |
+
+## 8. `coverage.csv`
 
 One row per requested object and field pair. Key: `pass`, `object_id`, `field_type`,
 `field_key`.
@@ -140,7 +160,7 @@ One row per requested object and field pair. Key: `pass`, `object_id`, `field_ty
 | `conflicts` | integer | Count of conflicting duplicates. |
 | `detail` | text | One line for `failed` and `denied`, with names and addresses removed. |
 
-## 8. Packaging
+## 9. Packaging
 
 A plain single CSV is the whole output when one file is enough: metrics only from picked
 objects, with no expansion, can be saved as a single `metrics.csv`. Anything with
@@ -176,7 +196,7 @@ file. In share-safe mode, the key that maps pseudonyms back to names and resourc
 saved on the operator's computer, outside the exports folder, never inside the ZIP.
 Free-text values are not pseudonymized and still need review.
 
-## 9. Join examples
+## 10. Join examples
 
 - `metrics` to `objects` on `object_id` for name and kind.
 - `metrics` to `roots` on `object_id` to group by root. An object under two appears in
@@ -184,7 +204,7 @@ Free-text values are not pseudonymized and still need review.
 - `coverage` filtered to `outcome <> 'returned'` in the highest pass of each pair to see
   what is missing before trusting a total.
 
-## 10. Worked example (invented data)
+## 11. Worked example (invented data)
 
 `objects.csv`
 

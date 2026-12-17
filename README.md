@@ -80,15 +80,53 @@ ops-metric-harvest recipe-check examples/sample-recipe.json
 See [recipe format and API calls](docs/oie-recipe-and-calls.md). Saving and opening
 recipes in the window is not implemented in this sprint.
 
+## Headless cluster scope
+
+Without the window, the CLI lists the clusters Operations holds and walks their
+scope into an output folder:
+
+```sh
+ops-metric-harvest clusters --server ops.example.test --csv clusters.csv
+ops-metric-harvest scope --server ops.example.test --out ./scope-out \
+    --cluster vc-1/cluster-1 --cluster vc-2/cluster-2
+```
+
+`clusters` prints vCenter, cluster name, managed object ID and Operations resource ID;
+`--csv` is optional and writes the same table to a file. Every VMWARE object carries a
+`VMEntityVCID` and `VMEntityObjectID`, so each row gives the three selector forms:
+the Operations resource ID, `vcenter/cluster-name`, or `vcenter/object-id`. A bare
+cluster name resolves only when no other vCenter holds that name; an ambiguous or
+missing selector is an error that lists the candidates. With no `--cluster`, `scope`
+shows a numbered list and takes numbers until the operator is done.
+
+`scope` expands each selected cluster: its hosts, its virtual machines including
+powered-off ones, its templates (Operations relates templates to no host; the
+`summary|parentHost` property finds them, a template whose parent host is not in the
+estate stays out, and an observed host always wins over an inferred one), the
+datastores its hosts and VMs use - datastores end the walk, so a datastore shared with
+another cluster never pulls that cluster's VMs in - and the vSAN cluster object under
+the second adapter kind. It writes `relationships.csv`, `roots.csv` and
+`vm-crosswalk.csv` (one row per virtual machine, with vCenter, cluster, host, power
+state, template flag and datastores; see the CSV schema guide) and `provenance.json`
+naming the tool and Operations versions, the selectors used, the scope status, the
+inferred template-host links, the objects a VM deleted in vCenter left out of the
+files (`not_existing`, counted per cluster) and the object list every file ID resolves
+against. It fetches no metrics. A failed cluster query names the cluster on stderr, records
+`scope_status: PARTIAL` and exits non-zero. Passwords come from `--password-env NAME`
+or an interactive prompt; there is no `--password` argument. Both commands take
+`--ca-bundle FILE` to trust a private CA and `--insecure` to skip certificate checks
+(one warning on stderr).
+
 ## Scope and validation
 
 This sprint implements the single-object workflow in the window. The scope resolver
-and the `relationships.csv` and `roots.csv` writers exist as a library interface (see
-[scope resolver interface](docs/oie-recipe-and-calls.md#4-scope-resolver-interface)),
-but tree browsing, scope review, multiple-object coverage, recursive export in the
-window, recipe save/reload and share-safe output remain later work. Export runs through
-the bounded, resumable engine described under "Bounded runs and resume" in the CSV
-schema guide.
+and the `relationships.csv` and `roots.csv` writers back both the window's library
+interface (see
+[scope resolver interface](docs/oie-recipe-and-calls.md#4-scope-resolver-interface))
+and the headless `scope` command above, but tree browsing, scope review in the
+window, recipe save/reload and share-safe output remain later work. Export runs
+through the bounded, resumable engine described under "Bounded runs and resume" in
+the CSV schema guide.
 
 The previous Excel, JSON, wide-CSV and text-table exporters, collection groups,
 name-list selection, starter metrics, CLI collect commands and wizard screens are
