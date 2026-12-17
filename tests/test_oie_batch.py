@@ -420,7 +420,7 @@ def test_run_walks_scope_writes_one_plan_and_fetches_every_unit(clustered, tmp_p
     mark = len(calls)
     code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
                      'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
-                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     _metrics_file(tmp_path), '--no-properties', '--cluster', 'vc-harbor-01/Quay-A',
                      '--days', '2', '--name', 'harvest'])
     captured = capsys.readouterr()
     # Step 3.8: a key with no data, powered-off VMs and a kind with no objects
@@ -503,7 +503,7 @@ def test_run_refuses_before_signing_in_when_an_output_already_exists(clustered, 
         before = len(calls)
         code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
                          'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
-                         _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A'])
+                         _metrics_file(tmp_path), '--no-properties', '--cluster', 'vc-harbor-01/Quay-A'])
         captured = capsys.readouterr()
         assert code == 1
         assert captured.out == ''
@@ -515,7 +515,7 @@ def test_run_refuses_before_signing_in_when_an_output_already_exists(clustered, 
     before = len(calls)
     code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
                      'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
-                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A'])
+                     _metrics_file(tmp_path), '--no-properties', '--cluster', 'vc-harbor-01/Quay-A'])
     assert code == 1
     assert len(calls) == before
 
@@ -549,7 +549,7 @@ def test_a_failed_unit_stops_nothing_but_expiry_stops_the_run(clustered, tmp_pat
                           403, 'Forbidden')
     code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
                      'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
-                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     _metrics_file(tmp_path), '--no-properties', '--cluster', 'vc-harbor-01/Quay-A',
                      '--days', '1', '--name', 'harvest'])
     captured = capsys.readouterr()
     control['failure'] = None
@@ -596,7 +596,7 @@ def test_a_second_run_loses_its_place_before_it_touches_any_scope_file(clustered
     monkeypatch.setattr(cli, '_clear_stale_scope_files', watch)
     code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
                      'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
-                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     _metrics_file(tmp_path), '--no-properties', '--cluster', 'vc-harbor-01/Quay-A',
                      '--days', '1', '--name', 'harvest'])
     assert code == 0
     assert watched == [True]  # the reservation came before the deletion
@@ -615,7 +615,7 @@ def test_an_existing_run_folder_leaves_every_scope_file_untouched(clustered, tmp
     mark = len(calls)  # the estate is module-scoped: only new calls count
     code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
                      'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
-                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A'])
+                     _metrics_file(tmp_path), '--no-properties', '--cluster', 'vc-harbor-01/Quay-A'])
     assert code == 1
     assert keeper.read_text(encoding='utf-8') == 'keep me\n'
     assert len(calls) == mark  # refused before any request went out
@@ -642,7 +642,7 @@ def test_reflected_credentials_are_redacted_before_any_file_is_written(clustered
     monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
     code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
                      'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
-                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     _metrics_file(tmp_path), '--no-properties', '--cluster', 'vc-harbor-01/Quay-A',
                      '--days', '1', '--name', 'harvest'])
     captured = capsys.readouterr()
     control['override'] = None
@@ -674,7 +674,7 @@ def test_days_outside_1_to_366_is_a_one_line_error_before_sign_in(days, clustere
     out = tmp_path / f'harvest-{days}'
     code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
                      'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
-                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     _metrics_file(tmp_path), '--no-properties', '--cluster', 'vc-harbor-01/Quay-A',
                      '--days', days])
     captured = capsys.readouterr()
     control['failure'] = None
@@ -698,7 +698,7 @@ def test_an_early_failure_writes_failed_provenance_exactly_as_scope_does(cluster
     out = tmp_path / 'harvest'
     code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
                      'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
-                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     _metrics_file(tmp_path), '--no-properties', '--cluster', 'vc-harbor-01/Quay-A',
                      '--days', '1', '--name', 'harvest'])
     control['failure'] = None
     assert code == 1
@@ -714,7 +714,7 @@ def test_an_early_failure_writes_failed_provenance_exactly_as_scope_does(cluster
     out2 = tmp_path / 'signin'
     code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
                      'OMH_TEST_PASSWORD', '--out', str(out2), '--metrics',
-                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     _metrics_file(tmp_path), '--no-properties', '--cluster', 'vc-harbor-01/Quay-A',
                      '--days', '1', '--name', 'harvest'])
     control['failure'] = None
     assert code == 1
@@ -850,7 +850,7 @@ def test_a_partial_scope_exits_one_even_when_every_unit_is_done(clustered, tmp_p
     monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
     code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
                      'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
-                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     _metrics_file(tmp_path), '--no-properties', '--cluster', 'vc-harbor-01/Quay-A',
                      '--days', '1', '--name', 'harvest'])
     captured = capsys.readouterr()
     control['failure'] = None
@@ -1304,7 +1304,7 @@ def test_run_never_writes_reflected_credentials_into_the_statkeys_cache(clustere
     monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
     code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
                      'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
-                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     _metrics_file(tmp_path), '--no-properties', '--cluster', 'vc-harbor-01/Quay-A',
                      '--days', '1', '--name', 'harvest'])
     captured = capsys.readouterr()
     control['override'] = None
@@ -1724,7 +1724,7 @@ def test_run_coverage_says_session_expired_after_a_401_on_a_stats_query(clustere
     monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
     code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
                      'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
-                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     _metrics_file(tmp_path), '--no-properties', '--cluster', 'vc-harbor-01/Quay-A',
                      '--days', '2', '--name', 'harvest'])
     captured = capsys.readouterr()
     control['failure'] = None
@@ -1764,7 +1764,7 @@ def test_an_expiry_during_discovery_replays_that_object_and_the_run_finishes(
     try:
         code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
                          'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
-                         _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                         _metrics_file(tmp_path), '--no-properties', '--cluster', 'vc-harbor-01/Quay-A',
                          '--days', '2', '--name', 'harvest'])
     finally:
         control['delay'] = 0
@@ -1828,7 +1828,7 @@ def test_a_discovery_replay_that_returns_nothing_earns_no_further_sign_in(
     try:
         code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
                          'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
-                         _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                         _metrics_file(tmp_path), '--no-properties', '--cluster', 'vc-harbor-01/Quay-A',
                          '--days', '2', '--name', 'harvest'])
     finally:
         control['delay'] = 0
@@ -1872,7 +1872,7 @@ def test_a_refused_discovery_sign_in_reports_the_original_expiry(clustered, tmp_
     try:
         code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
                          'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
-                         _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                         _metrics_file(tmp_path), '--no-properties', '--cluster', 'vc-harbor-01/Quay-A',
                          '--days', '2', '--name', 'harvest'])
     finally:
         control['delay'] = 0
@@ -1921,7 +1921,7 @@ def test_a_discovery_replay_that_expires_again_records_both_sign_ins(clustered, 
     try:
         code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
                          'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
-                         _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                         _metrics_file(tmp_path), '--no-properties', '--cluster', 'vc-harbor-01/Quay-A',
                          '--days', '2', '--name', 'harvest'])
     finally:
         control['delay'] = 0
@@ -1969,7 +1969,7 @@ def test_an_expiry_midway_through_the_metrics_phase_recovers_and_completes(
     base = tmp_path / 'base'
     assert cli.main(['run', '--server', url, '--user', USER, '--password-env',
                      'OMH_TEST_PASSWORD', '--out', str(base), '--metrics',
-                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     _metrics_file(tmp_path), '--no-properties', '--cluster', 'vc-harbor-01/Quay-A',
                      '--days', '2', '--name', 'base']) == 0
     control['delay'] = expire_on_the_second_query
     mark = len(calls)
@@ -1978,7 +1978,7 @@ def test_an_expiry_midway_through_the_metrics_phase_recovers_and_completes(
     try:
         code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
                          'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
-                         _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                         _metrics_file(tmp_path), '--no-properties', '--cluster', 'vc-harbor-01/Quay-A',
                          '--days', '2', '--name', 'harvest'])
         issued, served_log = control['tokens'], control['auth_log']
     finally:
@@ -2059,7 +2059,7 @@ def test_an_expiry_with_a_refused_sign_in_packages_a_partial(clustered, tmp_path
     try:
         code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
                          'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
-                         _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                         _metrics_file(tmp_path), '--no-properties', '--cluster', 'vc-harbor-01/Quay-A',
                          '--days', '2', '--name', 'harvest'])
     finally:
         control['delay'] = 0
@@ -2357,7 +2357,7 @@ def test_the_final_provenance_update_applies_the_runs_full_secrets(
     try:
         code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
                          'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
-                         _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                         _metrics_file(tmp_path), '--no-properties', '--cluster', 'vc-harbor-01/Quay-A',
                          '--days', '1', '--name', 'harvest'])
         issued = list(control['tokens'])
     finally:
@@ -3389,7 +3389,7 @@ def test_a_run_that_fails_before_the_first_unit_does_not_block_the_retry(cluster
     control['failure'] = ('/auth/token/acquire', 401, 'Unauthorized')
     code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
                      'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
-                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     _metrics_file(tmp_path), '--no-properties', '--cluster', 'vc-harbor-01/Quay-A',
                      '--days', '1', '--name', 'harvest'])
     control['failure'] = None
     captured = capsys.readouterr()
@@ -3401,7 +3401,7 @@ def test_a_run_that_fails_before_the_first_unit_does_not_block_the_retry(cluster
     # The same command with the right password runs to the end.
     code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
                      'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
-                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     _metrics_file(tmp_path), '--no-properties', '--cluster', 'vc-harbor-01/Quay-A',
                      '--days', '1', '--name', 'harvest'])
     captured = capsys.readouterr()
     assert code == 0, captured.out + captured.err
@@ -3427,7 +3427,7 @@ def test_an_existing_run_folder_is_refused_even_beside_a_failed_record(clustered
     mark = len(calls)
     code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
                      'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
-                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     _metrics_file(tmp_path), '--no-properties', '--cluster', 'vc-harbor-01/Quay-A',
                      '--days', '1', '--name', 'harvest'])
     captured = capsys.readouterr()
     assert code == 1
@@ -3915,7 +3915,7 @@ def test_two_runs_in_one_out_never_touch_each_other(clustered, tmp_path, capsys,
     monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
     code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
                      'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
-                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     _metrics_file(tmp_path), '--no-properties', '--cluster', 'vc-harbor-01/Quay-A',
                      '--days', '1', '--name', 'harvest'])
     captured = capsys.readouterr()
     assert code == 0, captured.out + captured.err
@@ -3936,7 +3936,7 @@ def test_two_runs_in_one_out_never_touch_each_other(clustered, tmp_path, capsys,
     monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD + '-wrong')
     code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
                      'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
-                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     _metrics_file(tmp_path), '--no-properties', '--cluster', 'vc-harbor-01/Quay-A',
                      '--days', '1', '--name', 'other'])
     control['failure'] = None
     captured = capsys.readouterr()
@@ -3959,7 +3959,7 @@ def test_a_refused_stem_is_a_usage_error_before_sign_in(clustered, tmp_path, cap
     mark = len(calls)
     code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
                      'OMH_TEST_PASSWORD', '--out', str(tmp_path / 'harvest'), '--metrics',
-                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     _metrics_file(tmp_path), '--no-properties', '--cluster', 'vc-harbor-01/Quay-A',
                      '--days', '1', '--name', '../evil'])
     captured = capsys.readouterr()
     assert code == 1
@@ -3983,7 +3983,7 @@ def test_a_dangling_symlink_named_like_the_zip_refuses_the_run(clustered, tmp_pa
     mark = len(calls)
     code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
                      'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
-                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     _metrics_file(tmp_path), '--no-properties', '--cluster', 'vc-harbor-01/Quay-A',
                      '--days', '1', '--name', 'harvest'])
     captured = capsys.readouterr()
     assert code == 1
@@ -4006,7 +4006,7 @@ def test_an_unfinished_package_folder_stops_the_run_before_sign_in(clustered, tm
     mark = len(calls)
     code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
                      'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
-                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     _metrics_file(tmp_path), '--no-properties', '--cluster', 'vc-harbor-01/Quay-A',
                      '--days', '2', '--name', 'harvest'])
     captured = capsys.readouterr()
     assert code == 1
@@ -4031,7 +4031,7 @@ def test_a_packaging_raise_is_a_one_line_cause_and_leaves_the_run_intact(cluster
     monkeypatch.setattr(oie_batch, 'package_run', boom)
     code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
                      'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
-                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     _metrics_file(tmp_path), '--no-properties', '--cluster', 'vc-harbor-01/Quay-A',
                      '--days', '1', '--name', 'harvest'])
     captured = capsys.readouterr()
     assert code == 1
@@ -4059,7 +4059,7 @@ def test_a_packaging_raise_without_a_message_still_prints_one_line(clustered, tm
     monkeypatch.setattr(oie_batch, 'package_run', boom)
     code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
                      'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
-                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     _metrics_file(tmp_path), '--no-properties', '--cluster', 'vc-harbor-01/Quay-A',
                      '--days', '1', '--name', 'harvest'])
     captured = capsys.readouterr()
     assert code == 1
@@ -4083,7 +4083,7 @@ def test_the_run_publishes_a_validated_zip(clustered, tmp_path, capsys, monkeypa
     monkeypatch.setattr(time, 'time', lambda: EPOCH_MS / 1000)
     code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
                      'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
-                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     _metrics_file(tmp_path), '--no-properties', '--cluster', 'vc-harbor-01/Quay-A',
                      '--days', '2', '--name', 'harvest'])
     captured = capsys.readouterr()
     assert code == 0, captured.out + captured.err
@@ -4129,7 +4129,7 @@ def test_the_package_fills_what_the_walk_already_holds(clustered, tmp_path, caps
     mark = len(calls)
     code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
                      'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
-                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     _metrics_file(tmp_path), '--no-properties', '--cluster', 'vc-harbor-01/Quay-A',
                      '--days', '1', '--name', 'harvest'])
     captured = capsys.readouterr()
     assert code == 0, captured.out + captured.err
@@ -4175,7 +4175,7 @@ def test_the_manifest_carries_when_the_run_started_and_finished(clustered, tmp_p
     started_before = datetime.now(timezone.utc)
     code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
                      'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
-                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     _metrics_file(tmp_path), '--no-properties', '--cluster', 'vc-harbor-01/Quay-A',
                      '--days', '1', '--name', 'harvest'])
     captured = capsys.readouterr()
     assert code == 0, captured.out + captured.err
@@ -4206,7 +4206,7 @@ def test_the_read_me_lists_the_kinds_the_walk_passed_through(clustered, tmp_path
     monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
     code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
                      'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
-                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     _metrics_file(tmp_path), '--no-properties', '--cluster', 'vc-harbor-01/Quay-A',
                      '--days', '1', '--name', 'harvest'])
     captured = capsys.readouterr()
     assert code == 0, captured.out + captured.err
@@ -4234,7 +4234,7 @@ def test_a_failing_unit_yields_a_partial_zip_and_exit_one(clustered, tmp_path, c
                           403, 'Forbidden')
     code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
                      'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
-                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     _metrics_file(tmp_path), '--no-properties', '--cluster', 'vc-harbor-01/Quay-A',
                      '--days', '1', '--name', 'harvest'])
     captured = capsys.readouterr()
     control['failure'] = None
@@ -4272,7 +4272,7 @@ def test_nothing_held_as_a_secret_reaches_any_zip_member(tmp_path, capsys, monke
             monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
             code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
                              'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
-                             _metrics_file(tmp_path), '--cluster', f'vc-harbor-01/Quay-{secret}',
+                             _metrics_file(tmp_path), '--no-properties', '--cluster', f'vc-harbor-01/Quay-{secret}',
                              '--days', '1', '--name', 'harvest'])
             captured = capsys.readouterr()
             assert code == 0, captured.out + captured.err
@@ -4304,7 +4304,7 @@ def test_resume_without_a_plan_json_is_a_usage_error_before_sign_in(clustered, t
     # No run folder at all.
     code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
                      'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
-                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     _metrics_file(tmp_path), '--no-properties', '--cluster', 'vc-harbor-01/Quay-A',
                      '--days', '1', '--name', 'harvest', '--resume'])
     captured = capsys.readouterr()
     assert code == 2
@@ -4314,7 +4314,7 @@ def test_resume_without_a_plan_json_is_a_usage_error_before_sign_in(clustered, t
     (out / 'harvest.run').mkdir(parents=True)
     code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
                      'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
-                     _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+                     _metrics_file(tmp_path), '--no-properties', '--cluster', 'vc-harbor-01/Quay-A',
                      '--days', '1', '--name', 'harvest', '--resume'])
     captured = capsys.readouterr()
     assert code == 2
@@ -4402,7 +4402,7 @@ def test_a_cancelled_run_resumes_and_finishes(clustered, tmp_path, capsys, monke
     monkeypatch.setattr(time, 'time', lambda: EPOCH_MS / 1000)
     run_cmd = ['run', '--server', url, '--user', USER, '--password-env',
                'OMH_TEST_PASSWORD', '--out', str(out), '--metrics',
-               _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+               _metrics_file(tmp_path), '--no-properties', '--cluster', 'vc-harbor-01/Quay-A',
                '--days', '2', '--name', 'harvest']
     # Cancelled on the SECOND stats query: a KeyboardInterrupt is the
     # Ctrl-C, and it travels out of the run exactly as it would in a
@@ -4418,8 +4418,7 @@ def test_a_cancelled_run_resumes_and_finishes(clustered, tmp_path, capsys, monke
         return real_request(self, method, path, params, body=body, **kwargs)
 
     monkeypatch.setattr(OpsClient, '_request', interrupted)
-    with pytest.raises(KeyboardInterrupt):
-        cli.main(run_cmd)
+    assert cli.main(run_cmd) == 130
     monkeypatch.setattr(OpsClient, '_request', real_request)
     run_dir = out / 'harvest.run'
     plan_bytes = (run_dir / 'plan.json').read_bytes()
@@ -4494,10 +4493,9 @@ def _cancelled_run(clustered, tmp_path, monkeypatch, *, out='harvest', days='2',
     metrics = metrics or _metrics_file(tmp_path)
     run_cmd = ['run', '--server', url, '--user', USER, '--password-env',
                'OMH_TEST_PASSWORD', '--out', str(tmp_path / out), '--metrics',
-               metrics, '--cluster', cluster, '--days', days, '--name', 'harvest']
+               metrics, '--no-properties', '--cluster', cluster, '--days', days, '--name', 'harvest']
     real_request = _interrupt_after(monkeypatch, 1)
-    with pytest.raises(KeyboardInterrupt):
-        cli.main(run_cmd)
+    assert cli.main(run_cmd) == 130
     from ops_metric_harvest.client import OpsClient
     monkeypatch.setattr(OpsClient, '_request', real_request)
     return run_cmd
@@ -4645,12 +4643,14 @@ def test_resume_refuses_an_existing_package_and_clears_a_dead_packaging(clustere
     run_cmd = _cancelled_run(clustered, tmp_path, monkeypatch)
     out = tmp_path / 'harvest'
     capsys.readouterr()
-    # An existing COMPLETE ZIP refuses the resume, naming the file.
+    # An existing COMPLETE ZIP refuses the resume: one line naming the file,
+    # exit 2 (follow-up 4).
     (out / 'harvest.zip').write_bytes(b'not really a zip')
     code = cli.main([*run_cmd, '--resume'])
     captured = capsys.readouterr()
-    assert code == 1
-    assert 'harvest.zip' in (captured.out + captured.err)
+    assert code == 2
+    assert (captured.out + captured.err).strip() == \
+        'This run is already complete: harvest.zip exists.'
     (out / 'harvest.zip').unlink()
     # A packaging that dies the way a real one does on Ctrl-C: it leaves its
     # STEM.incomplete behind and the resume exits 1 with the one-line cause.
@@ -4663,8 +4663,7 @@ def test_resume_refuses_an_existing_package_and_clears_a_dead_packaging(clustere
         raise KeyboardInterrupt  # the packaging step is where the operator stopped
 
     monkeypatch.setattr(oie_batch, 'package_run', dead_packaging)
-    with pytest.raises(KeyboardInterrupt):
-        cli.main([*run_cmd, '--resume'])
+    assert cli.main([*run_cmd, '--resume']) == 130
     monkeypatch.setattr(oie_batch, 'package_run', real_package)
     # The next resume removes the dead packaging's leftover and packages as a
     # normal run does: nothing blocks it, and the run has now been resumed
@@ -4708,11 +4707,10 @@ def test_a_unit_that_failed_without_a_sidecar_is_fetched_again_on_resume(cluster
     control['failure'] = (fail_first, 403, 'Forbidden')
     run_cmd = ['run', '--server', url, '--user', USER, '--password-env',
                'OMH_TEST_PASSWORD', '--out', str(tmp_path / 'harvest'), '--metrics',
-               _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+               _metrics_file(tmp_path), '--no-properties', '--cluster', 'vc-harbor-01/Quay-A',
                '--days', '2', '--name', 'harvest']
     real_request = _interrupt_after(monkeypatch, 2)
-    with pytest.raises(KeyboardInterrupt):
-        cli.main(run_cmd)
+    assert cli.main(run_cmd) == 130
     from ops_metric_harvest.client import OpsClient
     monkeypatch.setattr(OpsClient, '_request', real_request)
     control['failure'] = None
@@ -4759,7 +4757,7 @@ def test_a_resumed_run_packages_exactly_what_an_uninterrupted_run_would(clustere
     def run_cmd(out_name):
         return ['run', '--server', url, '--user', USER, '--password-env',
                 'OMH_TEST_PASSWORD', '--out', str(tmp_path / out_name), '--metrics',
-                metrics, '--cluster', 'vc-harbor-01/Quay-A', '--days', '2',
+                metrics, '--no-properties', '--cluster', 'vc-harbor-01/Quay-A', '--days', '2',
                 '--name', 'harvest']
 
     # Run A: uninterrupted, all the way to a COMPLETE ZIP.
@@ -4767,8 +4765,7 @@ def test_a_resumed_run_packages_exactly_what_an_uninterrupted_run_would(clustere
     capsys.readouterr()
     # Run B: cancelled after the first unit, then resumed to completion.
     real_request = _interrupt_after(monkeypatch, 1)
-    with pytest.raises(KeyboardInterrupt):
-        cli.main(run_cmd('broken'))
+    assert cli.main(run_cmd('broken')) == 130
     from ops_metric_harvest.client import OpsClient
     monkeypatch.setattr(OpsClient, '_request', real_request)
     capsys.readouterr()
@@ -4850,7 +4847,7 @@ def test_a_partial_package_is_resumed_and_replaced(clustered, tmp_path, capsys, 
     def run_cmd(out_name):
         return ['run', '--server', url, '--user', USER, '--password-env',
                 'OMH_TEST_PASSWORD', '--out', str(tmp_path / out_name), '--metrics',
-                metrics, '--cluster', 'vc-harbor-01/Quay-A', '--days', '2',
+                metrics, '--no-properties', '--cluster', 'vc-harbor-01/Quay-A', '--days', '2',
                 '--name', 'harvest']
 
     # Run A: uninterrupted, all the way to a COMPLETE ZIP.
@@ -4988,11 +4985,10 @@ def test_the_same_server_spelling_always_matches(clustered, tmp_path, capsys, mo
     monkeypatch.setattr(time, 'time', lambda: EPOCH_MS / 1000)
     run_cmd = ['run', '--server', url + '/', '--user', USER, '--password-env',
                'OMH_TEST_PASSWORD', '--out', str(tmp_path / 'harvest'), '--metrics',
-               _metrics_file(tmp_path), '--cluster', 'vc-harbor-01/Quay-A',
+               _metrics_file(tmp_path), '--no-properties', '--cluster', 'vc-harbor-01/Quay-A',
                '--days', '2', '--name', 'harvest']
     real_request = _interrupt_after(monkeypatch, 1)
-    with pytest.raises(KeyboardInterrupt):
-        cli.main(run_cmd)
+    assert cli.main(run_cmd) == 130
     monkeypatch.setattr(OpsClient, '_request', real_request)
     capsys.readouterr()
     # The identical command line with --resume: no refusal, a finished run.
@@ -5037,8 +5033,7 @@ def test_the_plan_digests_the_bytes_it_parsed(clustered, tmp_path, capsys, monke
                str(metrics), '--cluster', 'vc-harbor-01/Quay-A', '--days', '2',
                '--name', 'harvest']
     real_request = _interrupt_after(monkeypatch, 1)
-    with pytest.raises(KeyboardInterrupt):
-        cli.main(run_cmd)
+    assert cli.main(run_cmd) == 130
     monkeypatch.setattr(OpsClient, '_request', real_request)
     monkeypatch.setattr(oie_batch, 'load_metric_fields', real_load)
     assert edited  # the edit happened during the fresh run
@@ -5071,8 +5066,7 @@ def test_an_interrupted_resume_still_counts(clustered, tmp_path, capsys, monkeyp
         plan = json.load(handle)
     # Resume #1: cancelled during collection, before any packaging.
     real_request = _interrupt_after(monkeypatch, 1)
-    with pytest.raises(KeyboardInterrupt):
-        cli.main([*run_cmd, '--resume'])
+    assert cli.main([*run_cmd, '--resume']) == 130
     monkeypatch.setattr(OpsClient, '_request', real_request)
     # The count rode in the run folder from the START: resume #1 is counted
     # even though it died mid-fetch.
@@ -5215,3 +5209,813 @@ def test_an_unreadable_unit_file_means_not_done_never_a_crash(clustered, tmp_pat
     assert 'Traceback' not in captured.out + captured.err
     with zipfile.ZipFile(tmp_path / 'harvest' / 'harvest.zip') as archive:
         assert json.loads(archive.read('manifest.json'))['status'] == 'COMPLETE'
+
+
+def test_a_run_with_no_flags_fetches_the_shipped_lists(clustered, tmp_path, capsys, monkeypatch):
+    """Rule 1: run with neither --metrics nor --properties fetches the key
+    lists shipped inside the package - metrics AND properties - and
+    --no-properties, the one way to skip property fetching, plans none."""
+    import csv
+    import io
+    import time
+    from ops_metric_harvest import cli, defaults
+    from ops_metric_harvest.client import OpsClient
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    monkeypatch.setattr(time, 'time', lambda: EPOCH_MS / 1000)
+
+    def lists():
+        out = {}
+        for name in ('metrics.csv', 'properties.csv'):
+            rows = list(csv.reader(io.StringIO(defaults.read(name).decode('utf-8-sig'))))
+            out[name] = {row[0]: row[1:] for row in rows[1:] if row}
+        return out
+
+    shipped = lists()
+
+    def run_cmd(out_name, *extra):
+        return ['run', '--server', url, '--user', USER, '--password-env',
+                'OMH_TEST_PASSWORD', '--out', str(tmp_path / out_name),
+                '--cluster', 'vc-harbor-01/Quay-A', '--days', '2', '--name', 'harvest',
+                *extra]
+
+    def plan_of(out_name):
+        with open(tmp_path / out_name / 'harvest.run' / 'plan.json', encoding='utf-8') as handle:
+            return json.load(handle)
+
+    # No flags: cancelled mid-metrics, the plan on disk plans the shipped
+    # lists - the shipped keys of every kind the estate holds, and the
+    # shipped properties beside them.
+    real_request = _interrupt_after(monkeypatch, 1)
+    assert cli.main(run_cmd('harvest')) == 130
+    monkeypatch.setattr(OpsClient, '_request', real_request)
+    capsys.readouterr()
+    plan = plan_of('harvest')
+    kinds = {unit['kind'] for unit in plan['units']}
+    assert kinds and kinds <= set(shipped['metrics.csv'])
+    assert {'VirtualMachine', 'HostSystem'} <= kinds
+    for unit in plan['units']:
+        assert unit['keys'] == shipped['metrics.csv'][unit['kind']]
+    assert plan.get('prop_units'), 'the shipped properties list planned nothing'
+    for unit in plan['prop_units']:
+        assert unit['kind'] in shipped['properties.csv']
+        assert set(unit['keys']) <= set(shipped['properties.csv'][unit['kind']])
+    # --no-properties: the one way to skip property fetching; the metrics
+    # list is still the shipped one.
+    real_request = _interrupt_after(monkeypatch, 1)
+    assert cli.main(run_cmd('noprops', '--no-properties')) == 130
+    monkeypatch.setattr(OpsClient, '_request', real_request)
+    capsys.readouterr()
+    plan = plan_of('noprops')
+    assert {unit['kind'] for unit in plan['units']} <= set(shipped['metrics.csv'])
+    assert not plan.get('prop_units')
+    # --properties together with --no-properties is a usage error: one line,
+    # before sign-in, no request.
+    mark = len(calls)
+    code = cli.main(run_cmd('both', '--properties', 'x.csv', '--no-properties'))
+    captured = capsys.readouterr()
+    assert code == 1
+    lines = [line for line in (captured.out + captured.err).splitlines() if line.strip()]
+    assert len(lines) == 1 and '--no-properties' in lines[0]
+    assert calls[mark:] == []
+
+
+def _repeated_pairs(rows):
+    """The normalized (kind, key) pairs a list file repeats across the WHOLE
+    file. The loader deduplicates across rows, so a per-row check would never
+    see a repeat split over two lines; whitespace around a cell is not a
+    different key."""
+    seen = set()
+    repeats = set()
+    for row in rows[1:]:
+        if row and row[0].strip():
+            kind = row[0].strip()
+            for key in row[1:]:
+                key = key.strip()
+                if not key:
+                    continue
+                pair = (kind, key)
+                if pair in seen:
+                    repeats.add(pair)
+                seen.add(pair)
+    return repeats
+
+
+def test_the_shipped_lists_pass_the_validation_user_files_must():
+    """Rule 2: the shipped lists pass the SAME validation a user file must:
+    the real loader parses them, no key is refused by the coverage contract,
+    no wildcard key breaks the wildcard rules, and no kind repeats a key
+    anywhere in the file."""
+    import csv
+    import io
+    from ops_metric_harvest import defaults
+    from ops_metric_harvest.oie_batch import check_wildcard_key, load_metric_fields
+    from ops_metric_harvest.oie_csv import format_row
+    for name, header, field_type in ((defaults.METRICS, 'statKeys', 'metric'),
+                                     (defaults.PROPERTIES, 'propertyKeys', 'property')):
+        data = defaults.read(name)
+        rows = list(csv.reader(io.StringIO(data.decode('utf-8-sig'))))
+        assert rows and [cell.strip() for cell in rows[0]] == ['ResourceKind', header]
+        # The loader would keep a repeated key once; a shipped list must not
+        # need that mercy - and the check spans rows, not just lines.
+        repeats = _repeated_pairs(rows)
+        assert not repeats, f'{name}: repeats a key across the file: {sorted(repeats)}'
+        # The real loader: a refused file raises here.
+        fields = load_metric_fields(name, keys_header=header, data=data)
+        assert fields, f'{name}: the loader kept nothing'
+        for kind, keys in fields.items():
+            assert keys, f'{name}: {kind} carries no keys'
+            for key in keys:
+                if field_type == 'property':
+                    check_wildcard_key(key)  # a malformed wildcard raises
+                format_row('coverage.csv', {"pass": 1,
+                                            "object_id": "00000000-0000-4000-8000-000000000000",
+                                            "field_type": field_type, "field_key": key,
+                                            "outcome": "empty"})
+
+
+def test_the_plan_records_which_lists_it_used(clustered, tmp_path, capsys, monkeypatch):
+    """Rule 3: the plan records, for each list, whether it was the shipped
+    one or a user file. A plain resume of a shipped run re-digests the
+    shipped list; a --metrics named against a shipped plan, or none named
+    against a user plan, refuses by name."""
+    import time
+    from ops_metric_harvest import cli
+    from ops_metric_harvest.client import OpsClient
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    monkeypatch.setattr(time, 'time', lambda: EPOCH_MS / 1000)
+    run_cmd = ['run', '--server', url, '--user', USER, '--password-env',
+               'OMH_TEST_PASSWORD', '--out', str(tmp_path / 'harvest'),
+               '--cluster', 'vc-harbor-01/Quay-A', '--days', '2', '--name', 'harvest']
+    real_request = _interrupt_after(monkeypatch, 1)
+    assert cli.main(run_cmd) == 130
+    monkeypatch.setattr(OpsClient, '_request', real_request)
+    plan_path = tmp_path / 'harvest' / 'harvest.run' / 'plan.json'
+    with open(plan_path, encoding='utf-8') as handle:
+        plan = json.load(handle)
+    assert plan['metrics_source'] == 'shipped'
+    assert plan['properties_source'] == 'shipped'
+    capsys.readouterr()
+    # A --metrics named against a shipped plan: refused, naming both.
+    mark = len(calls)
+    code = cli.main([*run_cmd, '--resume', '--metrics', _metrics_file(tmp_path)])
+    captured = capsys.readouterr()
+    assert code == 2, captured.out + captured.err
+    assert '--metrics' in (captured.out + captured.err)
+    assert 'shipped' in (captured.out + captured.err)
+    assert calls[mark:] == []
+    # The plain resume: the shipped list re-digests to the same bytes.
+    code = cli.main([*run_cmd, '--resume'])
+    captured = capsys.readouterr()
+    assert code == 0, captured.out + captured.err
+    assert (tmp_path / 'harvest' / 'harvest.zip').exists()
+
+
+def test_a_newer_tool_with_a_changed_shipped_list_is_refused_by_name(
+        clustered, tmp_path, capsys, monkeypatch):
+    """Rule 3: a resume re-digests the SHIPPED list, so a newer tool whose
+    shipped list changed refuses the old plan - naming the list - and a plan
+    that does not record a list's source refuses the same way."""
+    import time
+    from ops_metric_harvest import cli, defaults
+    from ops_metric_harvest.client import OpsClient
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    monkeypatch.setattr(time, 'time', lambda: EPOCH_MS / 1000)
+    run_cmd = ['run', '--server', url, '--user', USER, '--password-env',
+               'OMH_TEST_PASSWORD', '--out', str(tmp_path / 'harvest'),
+               '--cluster', 'vc-harbor-01/Quay-A', '--days', '2', '--name', 'harvest']
+    real_request = _interrupt_after(monkeypatch, 1)
+    assert cli.main(run_cmd) == 130
+    monkeypatch.setattr(OpsClient, '_request', real_request)
+    plan_path = tmp_path / 'harvest' / 'harvest.run' / 'plan.json'
+    with open(plan_path, encoding='utf-8') as handle:
+        plan = json.load(handle)
+    capsys.readouterr()
+    # The newer tool ships a different metrics list: the resume of the old
+    # plan refuses, naming the shipped metrics list, before sign-in.
+    monkeypatch.setattr(defaults, 'read_metrics', lambda: b'ResourceKind,statKeys\n')
+    mark = len(calls)
+    code = cli.main([*run_cmd, '--resume'])
+    captured = capsys.readouterr()
+    assert code == 2, captured.out + captured.err
+    assert 'shipped metrics list' in (captured.out + captured.err)
+    assert calls[mark:] == []
+    # A plan without the source record: refused by name.
+    monkeypatch.undo()
+    plan_path.write_text(json.dumps({k: v for k, v in plan.items() if k != 'metrics_source'},
+                                    sort_keys=True) + '\n', encoding='utf-8')
+    mark = len(calls)
+    code = cli.main([*run_cmd, '--resume'])
+    captured = capsys.readouterr()
+    assert code == 2, captured.out + captured.err
+    assert 'metrics_source' in (captured.out + captured.err)
+    assert calls[mark:] == []
+
+
+def test_a_resume_without_the_flags_keeps_the_plans_own_lists(clustered, tmp_path, capsys,
+                                                              monkeypatch):
+    """Rule 3, the user-file side: a plan that used a --metrics file refuses
+    a resume that names no file, and a plan frozen with --no-properties
+    records source 'none' and resumes without fetching properties."""
+    import time
+    from ops_metric_harvest import cli
+    from ops_metric_harvest.client import OpsClient
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    monkeypatch.setattr(time, 'time', lambda: EPOCH_MS / 1000)
+    metrics = _metrics_file(tmp_path)
+    run_cmd = ['run', '--server', url, '--user', USER, '--password-env',
+               'OMH_TEST_PASSWORD', '--out', str(tmp_path / 'harvest'),
+               '--metrics', metrics, '--no-properties',
+               '--cluster', 'vc-harbor-01/Quay-A', '--days', '2', '--name', 'harvest']
+    real_request = _interrupt_after(monkeypatch, 1)
+    assert cli.main(run_cmd) == 130
+    monkeypatch.setattr(OpsClient, '_request', real_request)
+    with open(tmp_path / 'harvest' / 'harvest.run' / 'plan.json', encoding='utf-8') as handle:
+        plan = json.load(handle)
+    assert plan['metrics_source'] == 'user'
+    assert plan['properties_source'] == 'none'
+    assert plan['properties_sha256'] is None
+    capsys.readouterr()
+    # No --metrics named: refused, naming the flag.
+    mark = len(calls)
+    without = []
+    skip = False
+    for arg in run_cmd:
+        if skip:
+            skip = False
+            continue
+        if arg == '--metrics':
+            skip = True
+            continue
+        without.append(arg)
+    code = cli.main(without + ['--resume'])
+    captured = capsys.readouterr()
+    assert code == 2, captured.out + captured.err
+    assert '--metrics' in (captured.out + captured.err)
+    assert calls[mark:] == []
+    # The identical command resumed: completes, no properties anywhere.
+    code = cli.main([*run_cmd, '--resume'])
+    captured = capsys.readouterr()
+    assert code == 0, captured.out + captured.err
+    assert 'resuming:' in captured.out
+
+
+def test_the_manifest_and_provenance_name_which_lists_the_run_used(clustered, tmp_path, capsys,
+                                                                   monkeypatch):
+    """Rule 4: the manifest and the provenance say WHICH list each phase
+    used - 'shipped (tool <version>)' for the shipped list, the user file's
+    BASE NAME for a file, never its full path."""
+    import zipfile
+    from ops_metric_harvest import __version__, cli
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    shipped_label = f'shipped (tool {__version__})'
+    # A run with no flags: both lists shipped.
+    assert cli.main(['run', '--server', clustered[0], '--user', USER, '--password-env',
+                     'OMH_TEST_PASSWORD', '--out', str(tmp_path / 'harvest'),
+                     '--cluster', 'vc-harbor-01/Quay-A', '--days', '1',
+                     '--name', 'harvest']) == 0
+    capsys.readouterr()
+    with zipfile.ZipFile(tmp_path / 'harvest' / 'harvest.zip') as archive:
+        manifest = json.loads(archive.read('manifest.json'))
+    assert manifest['metrics_source'] == shipped_label
+    assert manifest['properties_source'] == shipped_label
+    with open(tmp_path / 'harvest' / 'harvest.provenance.json', encoding='utf-8') as handle:
+        provenance = json.load(handle)
+    assert provenance['metrics_source'] == shipped_label
+    assert provenance['properties_source'] == shipped_label
+    # A run with both user files: the base names, never the paths.
+    metrics = _metrics_file(tmp_path)
+    props = tmp_path / 'props.csv'
+    props.write_text('ResourceKind,propertyKeys\n'
+                     'VirtualMachine,summary|hostname\n', encoding='utf-8')
+    assert cli.main(['run', '--server', clustered[0], '--user', USER, '--password-env',
+                     'OMH_TEST_PASSWORD', '--out', str(tmp_path / 'files'),
+                     '--metrics', metrics, '--properties', str(props),
+                     '--cluster', 'vc-harbor-01/Quay-A', '--days', '1',
+                     '--name', 'files']) == 0
+    capsys.readouterr()
+    with zipfile.ZipFile(tmp_path / 'files' / 'files.zip') as archive:
+        raw = archive.read('manifest.json').decode('utf-8')
+        manifest = json.loads(raw)
+    assert manifest['metrics_source'] == 'metrics.csv'
+    assert manifest['properties_source'] == 'props.csv'
+    assert str(tmp_path) not in raw
+    with open(tmp_path / 'files' / 'files.provenance.json', encoding='utf-8') as handle:
+        provenance = json.load(handle)
+    assert provenance['metrics_source'] == 'metrics.csv'
+    assert provenance['properties_source'] == 'props.csv'
+
+
+def test_the_defaults_command_writes_the_shipped_lists_without_a_server(tmp_path, capsys):
+    """Rule 5: 'ops-metric-harvest defaults --out DIR' writes the two shipped
+    files - no server, no sign-in - and refuses to overwrite: exit 2, one
+    line, and a refused run changes nothing on disk."""
+    from ops_metric_harvest import cli, defaults
+    out = tmp_path / 'lists'
+    assert cli.main(['defaults', '--out', str(out)]) == 0
+    capsys.readouterr()
+    for name in (defaults.METRICS, defaults.PROPERTIES):
+        assert (out / name).read_bytes() == defaults.read(name)
+    # Refuses to overwrite: exit 2, and NOTHING changes - not even a file
+    # that did not exist yet.
+    (out / defaults.METRICS).unlink()
+    (out / defaults.PROPERTIES).write_text('do not touch\n', encoding='utf-8')
+    code = cli.main(['defaults', '--out', str(out)])
+    captured = capsys.readouterr()
+    assert code == 2
+    lines = [line for line in (captured.out + captured.err).splitlines() if line.strip()]
+    assert len(lines) == 1 and 'exists' in lines[0]
+    assert (out / defaults.PROPERTIES).read_text(encoding='utf-8') == 'do not touch\n'
+    assert not (out / defaults.METRICS).exists()
+
+
+def test_a_run_with_no_flags_completes_with_units_for_the_kinds_and_unsupported_rows_for_the_rest(
+        clustered, tmp_path, capsys, monkeypatch):
+    """Rule 8: through `run` with neither flag the run finishes COMPLETE
+    against the fake - units for the shipped kinds the fake holds, and
+    coverage rows `unsupported` (not errors) for the shipped keys the fake
+    does not collect."""
+    import csv as csvmod
+    import io as iomod
+    import zipfile
+    from ops_metric_harvest import cli, defaults
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    out = tmp_path / 'harvest'
+    assert cli.main(['run', '--server', url, '--user', USER, '--password-env',
+                     'OMH_TEST_PASSWORD', '--out', str(out),
+                     '--cluster', 'vc-harbor-01/Quay-A', '--days', '1',
+                     '--name', 'harvest']) == 0
+    captured = capsys.readouterr()
+    lines = [line for line in captured.out.splitlines() if line.strip()]
+    assert lines[-1] == f'packaged: {out / "harvest.zip"} (COMPLETE)'
+    # Units exist for the shipped kinds the fake holds, with the shipped keys.
+    with open(out / 'harvest.run' / 'plan.json', encoding='utf-8') as handle:
+        plan = json.load(handle)
+    shipped = {}
+    for row in list(csvmod.reader(iomod.StringIO(
+            defaults.read_metrics().decode('utf-8-sig'))))[1:]:
+        if row and row[0].strip():
+            shipped[row[0]] = row[1:]
+    kinds = {unit['kind'] for unit in plan['units']}
+    assert {'VirtualMachine', 'HostSystem', 'ClusterComputeResource'} <= kinds
+    assert kinds <= set(shipped)
+    for unit in plan['units']:
+        assert unit['keys'] == shipped[unit['kind']]
+    # Coverage: the fake lacks shipped keys, so rows exist marked
+    # 'unsupported' - and nothing failed or was denied: COMPLETE holds.
+    with zipfile.ZipFile(out / 'harvest.zip') as archive:
+        rows = list(csvmod.DictReader(iomod.StringIO(
+            archive.read('coverage.csv').decode('utf-8'))))
+    assert rows
+    outcomes = {row['outcome'] for row in rows}
+    assert outcomes <= {'returned', 'empty', 'unsupported'}, outcomes
+    assert 'unsupported' in outcomes, 'the fake lacks shipped keys, yet nothing is unsupported'
+    # Every requested key on a coverage row comes from a shipped list.
+    shipped_properties = set()
+    for row in list(csvmod.reader(iomod.StringIO(
+            defaults.read_properties().decode('utf-8-sig'))))[1:]:
+        if row and row[0].strip():
+            shipped_properties.update(row[1:])
+    union_metrics = {key for keys in shipped.values() for key in keys}
+    for row in rows:
+        if row['field_type'] == 'metric':
+            assert row['field_key'] in union_metrics
+        elif row['field_type'] == 'property':
+            assert row['field_key'] in shipped_properties
+
+
+def test_ctrl_c_prints_one_line_and_exits_130_in_every_phase(clustered, tmp_path, capsys,
+                                                             monkeypatch):
+    """Follow-up 1: Ctrl-C in any phase of run prints ONE line and exits
+    130 - 'Interrupted.' while no plan exists, 'Interrupted. Finish this run
+    with --resume.' once the plan does. Never a traceback."""
+    import time
+    from ops_metric_harvest import cli, oie_batch, oie_headless
+    from ops_metric_harvest.client import OpsClient
+    url, fixture, calls, control = clustered
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    monkeypatch.setattr(time, 'time', lambda: EPOCH_MS / 1000)
+    fixture.throttle_served = True
+    real_request = OpsClient._request
+    RESUME_LINE = 'Interrupted. Finish this run with --resume.'
+
+    def run_cmd(out_name, *extra):
+        return ['run', '--server', url, '--user', USER, '--password-env',
+                'OMH_TEST_PASSWORD', '--out', str(tmp_path / out_name),
+                '--cluster', 'vc-harbor-01/Quay-A', '--days', '2', '--name', 'harvest',
+                *extra]
+
+    def stop_when(predicate):
+        """Interrupt the run on the first request the predicate accepts."""
+        def interrupted(self, method, path, params=None, body=None, **kwargs):
+            if predicate(path):
+                raise KeyboardInterrupt('the operator pressed Ctrl-C')
+            return real_request(self, method, path, params, body=body, **kwargs)
+        monkeypatch.setattr(OpsClient, '_request', interrupted)
+
+    def check(out_name, message):
+        code = cli.main(run_cmd(out_name))
+        captured = capsys.readouterr()
+        assert code == 130, (captured.out + captured.err)
+        assert 'Traceback' not in captured.out + captured.err
+        assert (captured.out + captured.err).strip() == message
+        capsys.readouterr()
+        monkeypatch.setattr(OpsClient, '_request', real_request)
+
+    # Scope walk: no plan exists yet, so the line is 'Interrupted.' only.
+    real_walk = oie_headless.walk_scope
+
+    def dead_walk(*a, **k):
+        raise KeyboardInterrupt('the operator pressed Ctrl-C')
+
+    monkeypatch.setattr(oie_headless, 'walk_scope', dead_walk)
+    code = cli.main(run_cmd('walk'))
+    captured = capsys.readouterr()
+    assert code == 130
+    assert (captured.out + captured.err).strip() == 'Interrupted.'
+    monkeypatch.setattr(oie_headless, 'walk_scope', real_walk)
+    # Discovery: the plan exists, so the line names --resume.
+    stop_when(lambda path: '/statkeys' in path)
+    check('discovery', RESUME_LINE)
+    # Metrics: the stats queries interrupt.
+    stop_when(lambda path: path == '/resources/stats/query')
+    check('metrics', RESUME_LINE)
+    # Properties: the latest-property queries interrupt - the ones the
+    # property units make, after the plan exists (the scope walk itself
+    # queries latest properties too, and that is the walk's phase).
+    props = tmp_path / 'props.csv'
+    props.write_text('ResourceKind,propertyKeys\nVirtualMachine,summary|hostname\n',
+                     encoding='utf-8')
+    plan_file = tmp_path / 'props' / 'harvest.run' / 'plan.json'
+    stop_when(lambda path: path == '/resources/properties/latest/query'
+             and plan_file.exists())
+    code = cli.main(run_cmd('props', '--metrics', _metrics_file(tmp_path),
+                            '--properties', str(props)))
+    captured = capsys.readouterr()
+    assert code == 130, captured.out + captured.err
+    assert (captured.out + captured.err).strip() == RESUME_LINE
+    capsys.readouterr()
+    monkeypatch.setattr(OpsClient, '_request', real_request)
+    # Packaging: the writer dies under the operator's hand.
+    real_package = oie_batch.package_run
+
+    def dead_package(*a, **k):
+        raise KeyboardInterrupt('the operator pressed Ctrl-C')
+
+    monkeypatch.setattr(oie_batch, 'package_run', dead_package)
+    code = cli.main(run_cmd('pack', '--metrics', _metrics_file(tmp_path),
+                            '--no-properties'))
+    captured = capsys.readouterr()
+    assert code == 130, captured.out + captured.err
+    assert 'Traceback' not in captured.out + captured.err
+    # The run's own progress lines come first; the interruption is the last
+    # line the operator sees.
+    assert (captured.out + captured.err).strip().splitlines()[-1] == RESUME_LINE
+    monkeypatch.setattr(oie_batch, 'package_run', real_package)
+
+
+def test_objects_identifiers_write_in_one_fixed_key_order(tmp_path):
+    """Follow-up 2: the identifiers column of objects.csv carries ONE fixed
+    key order, so a fresh run and a resumed run - whose saved scope was
+    re-read from disk with keys in another order - write byte-identical
+    cells."""
+    import zipfile
+    from ops_metric_harvest import oie_batch
+    from ops_metric_harvest.oie_export import ExportWriter
+
+    def detail(identifiers):
+        return {"object_details": [
+            {"id": "00000000-0000-4000-8000-000000000001", "name": "vm-a",
+             "kind": "VirtualMachine", "adapter_kind": "VMWARE",
+             "identifiers": identifiers}]}
+
+    in_walk_order = [{"value": "7",
+                      "identifierType": {"name": "VMEntityObjectID", "dataType": "STRING",
+                                         "isPartOfUniqueness": False}}]
+    re_read_order = [{"identifierType": {"dataType": "STRING", "isPartOfUniqueness": False,
+                                         "name": "VMEntityObjectID"},
+                      "value": "7"}]
+    cells = []
+    for name, identifiers in (('walk', in_walk_order), ('resumed', re_read_order)):
+        out = tmp_path / name
+        with ExportWriter(str(out), 'harvest', files=['objects.csv']) as writer:
+            oie_batch._import_objects(writer, detail(identifiers))
+            writer.finish('COMPLETE')
+        with zipfile.ZipFile(out / 'harvest.zip') as archive:
+            cells.append(archive.read('objects.csv'))
+    assert cells[0] == cells[1], 'the fresh and the resumed cell differ'
+    row = cells[0].decode('utf-8').splitlines()[-1]
+    assert '""identifierType"":{""dataType"":""STRING"",""isPartOfUniqueness"":false,' \
+           '""name"":""VMEntityObjectID""},""value"":""7""' in row
+
+
+def test_sign_ins_counts_the_whole_run_across_resumes(clustered, tmp_path, capsys,
+                                                      monkeypatch):
+    """Follow-up 3: the manifest's and the provenance's sign_ins count the
+    WHOLE run - every sign-in of the original attempt and of each resume -
+    the way the resumed count persists in the run folder."""
+    import time
+    import zipfile
+    from ops_metric_harvest import cli
+    from ops_metric_harvest.client import OpsClient
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    monkeypatch.setattr(time, 'time', lambda: EPOCH_MS / 1000)
+    run_cmd = ['run', '--server', url, '--user', USER, '--password-env',
+               'OMH_TEST_PASSWORD', '--out', str(tmp_path / 'harvest'),
+               '--metrics', _metrics_file(tmp_path), '--no-properties',
+               '--cluster', 'vc-harbor-01/Quay-A', '--days', '2', '--name', 'harvest']
+    # Attempt 1: cancelled mid-metrics - one sign-in.
+    real_request = _interrupt_after(monkeypatch, 1)
+    assert cli.main(run_cmd) == 130
+    monkeypatch.setattr(OpsClient, '_request', real_request)
+    capsys.readouterr()
+    # Resume 1: cancelled again - a second sign-in.
+    real_request = _interrupt_after(monkeypatch, 1)
+    assert cli.main([*run_cmd, '--resume']) == 130
+    monkeypatch.setattr(OpsClient, '_request', real_request)
+    capsys.readouterr()
+    # Resume 2: completes - the third sign-in. The records count all three.
+    assert cli.main([*run_cmd, '--resume']) == 0
+    capsys.readouterr()
+    with zipfile.ZipFile(tmp_path / 'harvest' / 'harvest.zip') as archive:
+        manifest = json.loads(archive.read('manifest.json'))
+    assert manifest['sign_ins'] == 3
+    assert manifest['resumed'] == 2
+    with open(tmp_path / 'harvest' / 'harvest.provenance.json', encoding='utf-8') as handle:
+        assert json.load(handle)['sign_ins'] == 3
+
+
+def test_a_resume_of_a_complete_run_says_so_before_sign_in(clustered, tmp_path, capsys,
+                                                           monkeypatch):
+    """Follow-up 4: --resume when STEM.zip (COMPLETE) exists exits 2 with
+    'This run is already complete: STEM.zip exists.' - before sign-in, with
+    no request made."""
+    import time
+    from ops_metric_harvest import cli
+    from ops_metric_harvest.client import OpsClient
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    monkeypatch.setattr(time, 'time', lambda: EPOCH_MS / 1000)
+    run_cmd = ['run', '--server', url, '--user', USER, '--password-env',
+               'OMH_TEST_PASSWORD', '--out', str(tmp_path / 'harvest'),
+               '--metrics', _metrics_file(tmp_path), '--no-properties',
+               '--cluster', 'vc-harbor-01/Quay-A', '--days', '2', '--name', 'harvest']
+    real_request = _interrupt_after(monkeypatch, 1)
+    assert cli.main(run_cmd) == 130
+    monkeypatch.setattr(OpsClient, '_request', real_request)
+    capsys.readouterr()
+    assert cli.main([*run_cmd, '--resume']) == 0
+    capsys.readouterr()
+    assert (tmp_path / 'harvest' / 'harvest.zip').exists()
+    # The COMPLETE package refuses the resume: one line, exit 2, no request.
+    mark = len(calls)
+    code = cli.main([*run_cmd, '--resume'])
+    captured = capsys.readouterr()
+    assert code == 2
+    assert (captured.out + captured.err).strip() == \
+        'This run is already complete: harvest.zip exists.'
+    assert calls[mark:] == []
+
+
+def test_the_list_label_in_the_manifest_is_redacted_like_every_other_text(clustered, tmp_path,
+                                                                          capsys, monkeypatch):
+    """Fix 1 (finding 1): the manifest's and the provenance's list label (a
+    user file's base name) passes through the run's full secrets at
+    packaging time - a file name that carries the held password must not
+    reach the ZIP, and every credential held at packaging redacts it.
+    """
+    import time
+    import zipfile
+    from ops_metric_harvest import cli
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    # The input files' names carry the held password.
+    metrics = tmp_path / f'metrics-{PASSWORD}.csv'
+    metrics.write_text('ResourceKind,statKeys\nVirtualMachine,cpu|usage_average\n',
+                       encoding='utf-8')
+    props = tmp_path / f'props-{PASSWORD}.csv'
+    props.write_text('ResourceKind,propertyKeys\nVirtualMachine,summary|hostname\n',
+                     encoding='utf-8')
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    monkeypatch.setattr(time, 'time', lambda: EPOCH_MS / 1000)
+    out = tmp_path / 'harvest'
+    code = cli.main(['run', '--server', url, '--user', USER, '--password-env',
+                     'OMH_TEST_PASSWORD', '--out', str(out),
+                     '--metrics', str(metrics), '--properties', str(props),
+                     '--cluster', 'vc-harbor-01/Quay-A', '--days', '2',
+                     '--name', 'harvest'])
+    assert code == 0
+    with zipfile.ZipFile(out / 'harvest.zip') as archive:
+        manifest = archive.read('manifest.json').decode('utf-8')
+        assert PASSWORD not in manifest, 'the manifest leaks the file name'
+        assert 'metrics_source' in json.loads(manifest)
+    with open(out / 'harvest.provenance.json', encoding='utf-8') as handle:
+        provenance = handle.read()
+        assert PASSWORD not in provenance
+
+
+def test_a_resume_compares_no_properties_with_the_plan_in_both_directions(clustered, tmp_path,
+                                                                          capsys, monkeypatch):
+    """Fix 2 (finding 2): --no-properties is checked against the plan BEFORE
+    sign-in, in both directions: a run that fetched properties cannot resume
+    with the flag, and a run that skipped the phase cannot resume without
+    it. Either mismatch is one line naming --no-properties, exit 2."""
+    import time
+    from ops_metric_harvest import cli
+    from ops_metric_harvest.client import OpsClient
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    monkeypatch.setattr(time, 'time', lambda: EPOCH_MS / 1000)
+
+    def run_cmd(out_name, *extra):
+        return ['run', '--server', url, '--user', USER, '--password-env',
+                'OMH_TEST_PASSWORD', '--out', str(tmp_path / out_name),
+                '--cluster', 'vc-harbor-01/Quay-A', '--days', '2',
+                '--name', 'harvest', *extra]
+
+    def refuse(mark):
+        code = cli.main(LAST[0])
+        captured = capsys.readouterr()
+        assert code == 2
+        assert (captured.out + captured.err).strip() == \
+            '--no-properties does not match the frozen plan; start a fresh run.'
+        assert calls[mark:] == [], 'the refusal came after sign-in'
+        capsys.readouterr()
+
+    # Direction 1: the plan fetched the shipped properties; the resume
+    # adds --no-properties.
+    real_request = _interrupt_after(monkeypatch, 1)
+    LAST = [run_cmd('props-run')]
+    assert cli.main(LAST[0]) == 130
+    monkeypatch.setattr(OpsClient, '_request', real_request)
+    capsys.readouterr()
+    LAST[0] = [*LAST[0], '--resume', '--no-properties']
+    refuse(len(calls))
+    # The resume WITHOUT the flag still works.
+    LAST[0] = [*run_cmd('props-run'), '--resume']
+    assert cli.main(LAST[0]) == 0
+    capsys.readouterr()
+    # Direction 2: the plan skipped the phase; the resume omits the flag.
+    real_request = _interrupt_after(monkeypatch, 1)
+    LAST[0] = run_cmd('skip-run', '--no-properties')
+    assert cli.main(LAST[0]) == 130
+    monkeypatch.setattr(OpsClient, '_request', real_request)
+    capsys.readouterr()
+    LAST[0] = [*run_cmd('skip-run'), '--resume']
+    refuse(len(calls))
+    # The resume WITH the flag still works.
+    LAST[0] = [*run_cmd('skip-run'), '--resume', '--no-properties']
+    assert cli.main(LAST[0]) == 0
+
+
+def test_the_defaults_command_leaves_nothing_behind_when_a_shipped_list_cannot_be_read(
+        tmp_path, capsys, monkeypatch):
+    """Fix 3 (finding 5): both shipped lists are READ before anything is
+    written, so a second list that cannot be read leaves nothing on disk -
+    no complete metrics.csv, no empty properties.csv - and the retry works."""
+    import os
+    from ops_metric_harvest import cli, defaults
+    real_read = defaults.read
+
+    def bad_read(name):
+        if name == defaults.PROPERTIES:
+            raise FileNotFoundError('the shipped properties list cannot be read')
+        return real_read(name)
+
+    out = tmp_path / 'lists'
+    monkeypatch.setattr(defaults, 'read', bad_read)
+    code = cli.main(['defaults', '--out', str(out)])
+    captured = capsys.readouterr()
+    assert code == 1
+    assert (captured.out + captured.err).strip()
+    # Nothing this call could have created survives the failure.
+    assert not os.path.exists(out / 'metrics.csv')
+    assert not os.path.exists(out / 'properties.csv')
+    monkeypatch.setattr(defaults, 'read', real_read)
+    # The retry on clean ground succeeds.
+    code = cli.main(['defaults', '--out', str(out)])
+    assert code == 0
+    assert os.path.exists(out / 'metrics.csv')
+    assert os.path.exists(out / 'properties.csv')
+
+
+def test_the_defaults_command_never_truncates_a_file_and_cleans_up_its_own(tmp_path, capsys,
+                                                                            monkeypatch):
+    """Fix 3 (finding 3): publication is exclusive - a target that appears
+    between the check and the write is never truncated, and the file this
+    call DID create is removed so a retry starts clean."""
+    import os
+    from ops_metric_harvest import cli
+    out = tmp_path / 'lists'
+    out.mkdir()
+    (out / 'metrics.csv').write_text('stolen', encoding='utf-8')
+    # The check misses the file; the exclusive create must catch it.
+    monkeypatch.setattr(os.path, 'lexists', lambda p: False)
+    code = cli.main(['defaults', '--out', str(out)])
+    captured = capsys.readouterr()
+    assert code == 2
+    assert str(out / 'metrics.csv') in (captured.out + captured.err)
+    # The pre-existing file is untouched, and no file of this call remains.
+    assert (out / 'metrics.csv').read_text(encoding='utf-8') == 'stolen'
+    assert not os.path.exists(out / 'properties.csv')
+
+
+def test_every_list_refusal_names_both_the_list_and_its_flag(clustered, tmp_path, capsys,
+                                                             monkeypatch):
+    """Fix 5 (finding 7): every resume refusal about a list names the list
+    AND its flag - changed shipped bytes, an unreadable shipped list, an
+    unreadable user file, a digest mismatch."""
+    import time
+    from ops_metric_harvest import cli, defaults
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    monkeypatch.setattr(time, 'time', lambda: EPOCH_MS / 1000)
+    run_cmd = ['run', '--server', url, '--user', USER, '--password-env',
+               'OMH_TEST_PASSWORD', '--out', str(tmp_path / 'harvest'),
+               '--cluster', 'vc-harbor-01/Quay-A', '--days', '2', '--name', 'harvest']
+
+    def interrupted_once(out_name='harvest'):
+        real_request = _interrupt_after(monkeypatch, 1)
+        assert cli.main([*run_cmd, '--out', str(tmp_path / out_name)]) == 130
+        from ops_metric_harvest.client import OpsClient
+        monkeypatch.setattr(OpsClient, '_request', real_request)
+        capsys.readouterr()
+        return [*run_cmd, '--out', str(tmp_path / out_name), '--resume']
+
+    # Changed shipped metrics bytes: the refusal names the list and the flag.
+    resume = interrupted_once()
+    real_metrics = defaults.read_metrics
+    monkeypatch.setattr(defaults, 'read_metrics',
+                        lambda: b'ResourceKind,statKeys\nHostSystem,sys|uptime\n')
+    code = cli.main(resume)
+    captured = capsys.readouterr()
+    monkeypatch.setattr(defaults, 'read_metrics', real_metrics)
+    assert code == 2
+    line = (captured.out + captured.err).strip()
+    assert '--metrics' in line and 'shipped metrics list' in line, line
+    capsys.readouterr()
+    # Unreadable shipped properties list: names the list and the flag.
+    resume = interrupted_once('unreadable')
+    real_props = defaults.read_properties
+
+    def dead_props():
+        raise FileNotFoundError('the shipped properties list is gone')
+
+    monkeypatch.setattr(defaults, 'read_properties', dead_props)
+    code = cli.main(resume)
+    captured = capsys.readouterr()
+    monkeypatch.setattr(defaults, 'read_properties', real_props)
+    assert code == 2
+    line = (captured.out + captured.err).strip()
+    assert '--properties' in line and 'shipped properties list' in line, line
+    capsys.readouterr()
+    # Unreadable user file: names the flag.
+    metrics = tmp_path / 'metrics.csv'
+    metrics.write_text('ResourceKind,statKeys\nVirtualMachine,cpu|usage_average\n',
+                       encoding='utf-8')
+    real_request = _interrupt_after(monkeypatch, 1)
+    user_run = [*run_cmd, '--out', str(tmp_path / 'user-file'), '--metrics', str(metrics)]
+    assert cli.main(user_run) == 130
+    from ops_metric_harvest.client import OpsClient
+    monkeypatch.setattr(OpsClient, '_request', real_request)
+    capsys.readouterr()
+    metrics.unlink()
+    code = cli.main([*user_run, '--resume'])
+    captured = capsys.readouterr()
+    assert code == 2
+    line = (captured.out + captured.err).strip()
+    assert '--metrics' in line and 'cannot be read' in line, line
+
+
+def test_the_duplicate_check_catches_a_key_repeated_across_rows():
+    """Fix 7 (finding 9): the shipped-list duplicate check compares normalized
+    (kind, key) pairs across the WHOLE file - the loader deduplicates across
+    rows, so a per-row check would never see a repeat split over two lines,
+    and whitespace around a cell is not a different key."""
+    rows = [['ResourceKind', 'statKeys'],
+            ['VirtualMachine', 'cpu|usage_average', 'cpu|not-a-real-key'],
+            ['VirtualMachine', 'cpu|usage_average']]
+    assert _repeated_pairs(rows) == {('VirtualMachine', 'cpu|usage_average')}
+    # Split across rows with stray whitespace: the same pair.
+    rows = [['ResourceKind', 'propertyKeys'],
+            [' VirtualMachine ', ' summary|hostname '],
+            ['VirtualMachine', 'summary|hostname']]
+    assert _repeated_pairs(rows) == {('VirtualMachine', 'summary|hostname')}
+    # A clean file has none.
+    rows = [['ResourceKind', 'statKeys'], ['VirtualMachine', 'cpu|usage_average'],
+            ['HostSystem', 'cpu|usage_average']]
+    assert _repeated_pairs(rows) == set()

@@ -266,16 +266,57 @@ def _resume_problems(args, plan):
         problems.append('the frozen plan does not record --days; start a fresh run.')
     elif plan['days'] != args.days:
         problems.append('--days does not match the frozen plan; start a fresh run.')
-    for flag, path, key in (('--metrics', args.metrics, 'metrics_sha256'),
-                            ('--properties', args.properties, 'properties_sha256')):
+    # Fix 2 (finding 2): --no-properties is compared with the plan in BOTH
+    # directions: a plan that ran the phase cannot resume with the flag, and
+    # a plan that skipped it cannot resume without it.
+    if 'properties_source' in plan:
+        skipped = plan['properties_source'] == 'none'
+        if bool(getattr(args, 'no_properties', False)) != skipped:
+            problems.append('--no-properties does not match the frozen plan; '
+                            'start a fresh run.')
+    # Rule 3: each input's digest is compared against the bytes the plan
+    # froze - a user file on disk, or, when the plan used a shipped list, the
+    # list THIS tool ships. A named flag against the wrong origin, a missing
+    # file, or a changed shipped list is one line naming the flag.
+    from ops_metric_harvest import defaults
+    for flag, path, key, source_key, reader, label in (
+            ('--metrics', args.metrics, 'metrics_sha256', 'metrics_source',
+             defaults.read_metrics, 'shipped metrics list'),
+            ('--properties', args.properties, 'properties_sha256', 'properties_source',
+             defaults.read_properties, 'shipped properties list')):
         if key not in plan:
             problems.append(f'the frozen plan does not record the {flag} digest; '
                             'start a fresh run.')
             continue
+        if source_key not in plan:
+            problems.append(f'the frozen plan does not record {source_key}; '
+                            'start a fresh run.')
+            continue
+        source = plan[source_key]
+        if source == 'none':
+            if path:
+                problems.append(f'{flag} names a file but the frozen plan skipped '
+                                'that phase; start a fresh run.')
+            continue
+        if source == 'shipped':
+            if path:
+                problems.append(f'{flag} names a file but the frozen plan used '
+                                f'the {label}; start a fresh run.')
+                continue
+            try:
+                digest = hashlib.sha256(reader()).hexdigest()
+            except Exception:
+                problems.append(f'{flag}: the {label} cannot be read; '
+                                'start a fresh run.')
+                continue
+            if digest != plan[key]:
+                problems.append(f'{flag}: the {label} changed since the plan was '
+                                'frozen; start a fresh run.')
+            continue
         try:
             digest = _file_digest(path) if path else None
         except OSError:
-            problems.append(f'{flag} cannot be read; start a fresh run.')
+            problems.append(f'{flag}: the file cannot be read; start a fresh run.')
             continue
         if digest != plan[key]:
             problems.append(f'{flag} does not match the frozen plan; start a fresh run.')
@@ -298,6 +339,17 @@ def _resume_problems(args, plan):
         problems.append('the tool changed version family since the plan was frozen; '
                         'start a fresh run.')
     return problems
+
+
+def _source_label(source, file_name, version):
+    """Rule 4: which list a phase used, for the manifest and the provenance -
+    the shipped list names this tool's version; a user file names its BASE
+    name, never its full path."""
+    if source == 'shipped':
+        return f'shipped (tool {version})'
+    if source == 'user':
+        return os.path.basename(file_name or '') or 'user file'
+    return 'none'
 
 
 def _build_relogin(client, args, secrets, sign_ins):
@@ -353,6 +405,13 @@ def _run(args):
         print(f'stem {stem!r}: use letters, digits, dot, dash, underscore and space only',
               file=sys.stderr)
         return 1
+    # Rule 1: the two property flags are opposites - --properties names a
+    # file, --no-properties skips the phase. Both together is a usage error,
+    # caught before sign-in like every other one.
+    if getattr(args, 'no_properties', False) and args.properties:
+        print('--no-properties and --properties contradict each other; give one.',
+              file=sys.stderr)
+        return 1
     from ops_metric_harvest.oie_export import INCOMPLETE_SUFFIX
     # The resume flag: `--resume` finishes an unfinished run in OUT. With no
     # frozen plan to finish it is a usage error - caught before sign-in, like
@@ -375,23 +434,40 @@ def _run(args):
                 print(f'refusing to resume: {sub} is a symlink; '
                       'a resume never writes through one.', file=sys.stderr)
                 return 2
-    # Step 3.1: the metrics file is read before signing in. A resume never
+    # Step 3.1: the metrics list is read before signing in. A resume never
     # reads the input files: _resume_problems checks the digests the plan
-    # froze against the files' bytes.
+    # froze against the bytes on disk - or, for a shipped list, against the
+    # list this tool ships.
+    from ops_metric_harvest import defaults
     fields, property_fields = None, None
     metrics_digest = properties_digest = None
+    # Rule 3: which list each phase used, recorded in the plan so a resume
+    # knows whether to re-digest a user file or the list this tool ships.
+    metrics_source = 'user' if args.metrics else 'shipped'
+    properties_source = ('none' if getattr(args, 'no_properties', False)
+                         else ('user' if args.properties else 'shipped'))
+    # Rule 4: the base names ride in the plan so the manifest and the
+    # provenance can name a user file without a path.
+    metrics_file = os.path.basename(args.metrics) if args.metrics else None
+    properties_file = os.path.basename(args.properties) if args.properties else None
     if not resume:
-        # Fix 5 (finding 9): each input file is read ONCE - the bytes parsed
-        # are the bytes the plan digests, so an edit between parse and digest
+        # Rule 1: with no --metrics the run fetches the list shipped inside
+        # the package; with --properties (or no --properties and no
+        # --no-properties) it fetches the shipped properties list.
+        # Fix 5 (finding 9): each input is read ONCE - the bytes parsed are
+        # the bytes the plan digests, so an edit between parse and digest
         # can never bind the plan to one content and its digest to another.
+        if args.metrics:
+            try:
+                with open(args.metrics, 'rb') as handle:
+                    metrics_bytes = handle.read()
+            except OSError as exc:
+                print(str(exc).splitlines()[0], file=sys.stderr)
+                return 1
+        else:
+            metrics_bytes = defaults.read_metrics()
         try:
-            with open(args.metrics, 'rb') as handle:
-                metrics_bytes = handle.read()
-        except OSError as exc:
-            print(str(exc).splitlines()[0], file=sys.stderr)
-            return 1
-        try:
-            fields = load_metric_fields(args.metrics, data=metrics_bytes)
+            fields = load_metric_fields(args.metrics or defaults.METRICS, data=metrics_bytes)
         except ValueError as exc:
             print(str(exc).splitlines()[0], file=sys.stderr)
             return 1
@@ -410,18 +486,23 @@ def _run(args):
                     print(f'The metrics file holds an invalid stat key for {kind}: {exc}',
                           file=sys.stderr)
                     return 1
-        # Batch part 4: the properties file is read and its keys checked with the
-        # same contract check, before any folder is created or sign-in happens.
-        if args.properties:
+        # Batch part 4: the properties list is read and its keys checked with
+        # the same contract check, before any folder is created or sign-in
+        # happens. --no-properties is the one way to skip the phase.
+        if not getattr(args, 'no_properties', False):
+            if args.properties:
+                try:
+                    with open(args.properties, 'rb') as handle:
+                        properties_bytes = handle.read()
+                except OSError as exc:
+                    print(str(exc).splitlines()[0], file=sys.stderr)
+                    return 1
+            else:
+                properties_bytes = defaults.read_properties()
             try:
-                with open(args.properties, 'rb') as handle:
-                    properties_bytes = handle.read()
-            except OSError as exc:
-                print(str(exc).splitlines()[0], file=sys.stderr)
-                return 1
-            try:
-                property_fields = load_metric_fields(args.properties, keys_header='propertyKeys',
-                                                     data=properties_bytes)
+                property_fields = load_metric_fields(
+                    args.properties or defaults.PROPERTIES, keys_header='propertyKeys',
+                    data=properties_bytes)
             except ValueError as exc:
                 print(str(exc).splitlines()[0], file=sys.stderr)
                 return 1
@@ -441,6 +522,11 @@ def _run(args):
     # Fix 1 (finding 4): a resume refuses only a COMPLETE package - the
     # PARTIAL ZIP a stopped run published is the one package a resume
     # REPLACES, so it no longer refuses the run.
+    if resume and os.path.lexists(os.path.join(out, f'{stem}.zip')):
+        # Follow-up 4: a COMPLETE package is not a stopped run to finish;
+        # the refusal names the file and comes before sign-in.
+        print(f'This run is already complete: {stem}.zip exists.', file=sys.stderr)
+        return 2
     refused = [f'{stem}.zip', f'{stem}-CANCELLED.zip']
     if not resume:
         refused += [f'{stem}-PARTIAL.zip', stem + INCOMPLETE_SUFFIX]
@@ -578,12 +664,52 @@ def _run(args):
     # The run's one sign-in per expiry: held credentials, no prompt, and the
     # count that every provenance record - FAILED or packaged - carries.
     sign_ins = [1]
+    # Follow-up 3: the count covers the WHOLE run - every sign-in of the
+    # original attempt and of each resume. It persists in the run folder the
+    # way the resumed count does, so an interrupted attempt's sign-ins still
+    # count. A fresh run's first write happens once its run folder exists.
+    sign_ins_file = os.path.join(run_dir, 'sign_ins')
+
+    def _persist_sign_ins():
+        """The count on disk, atomically: a temp file + rename, like the
+        resumed counter. A failure here costs the count's durability, never
+        the run - the in-memory count still feeds this process's records."""
+        try:
+            fd, tmp = tempfile.mkstemp(dir=run_dir, prefix='sign_ins.', suffix='.tmp')
+            try:
+                with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+                    handle.write(f'{sign_ins[0]}\n')
+                os.replace(tmp, sign_ins_file)
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+        except OSError:
+            pass
+
+    if resume:
+        # This process's sign-in just happened: it adds one to the count the
+        # run folder holds (a plan with no count yet: this sign-in is it).
+        try:
+            with open(sign_ins_file, encoding='utf-8') as handle:
+                sign_ins[0] = int(handle.read().strip() or 0) + 1
+        except (OSError, ValueError):
+            pass
+        _persist_sign_ins()
     try:
         # Finding 3: the server may reflect credentials back in its metadata.
         # Neither the password nor the held token survives into any file.
         secrets = [s for s in (getattr(client, 'token', None),
                                getattr(args, '_sign_in_password', None)) if s]
         re_sign_in = _build_relogin(client, args, secrets, sign_ins)
+        _inner_re_sign_in = re_sign_in
+
+        def re_sign_in():
+            # Follow-up 3: every re-sign-in joins the persisted count too.
+            _inner_re_sign_in()
+            _persist_sign_ins()
 
         def on_progress(number, total):
             if number % 10 == 0:
@@ -695,6 +821,9 @@ def _run(args):
             except OSError as exc:
                 print(str(exc).splitlines()[0], file=sys.stderr)
                 return 1
+            # Follow-up 3: the fresh run's sign-in joins the persisted count
+            # now that the run folder holds it.
+            _persist_sign_ins()
             _clear_stale_scope_files(out, names=(f'{stem}.vm-crosswalk.csv',
                                                  f'{stem}.provenance.json'))
             # Fix 4 (finding 3): a random id binds this plan to every artifact
@@ -705,8 +834,15 @@ def _run(args):
             prepared = walk_scope(client, clusters, payloads, out,
                                   tables_directory=os.path.join(run_dir, 'scope'),
                                   crosswalk_name=f'{stem}.vm-crosswalk.csv')
-            write_provenance(out, _redact(scope_provenance(client, clusters, selectors, prepared),
-                                          secrets),
+            # Rule 4: the provenance says which list each phase used -
+            # shipped (naming this tool's version) or the user file's base
+            # name, never a path.
+            provenance = scope_provenance(client, clusters, selectors, prepared)
+            provenance['metrics_source'] = _source_label(metrics_source, metrics_file,
+                                                         __version__)
+            provenance['properties_source'] = _source_label(properties_source,
+                                                            properties_file, __version__)
+            write_provenance(out, _redact(provenance, secrets),
                              file_name=f'{stem}.provenance.json')
             # The scope record the run saves for itself: `--resume` packages
             # from this frozen scope, never from a re-walk.
@@ -733,6 +869,15 @@ def _run(args):
             # Fix 5 (finding 9): the digests of the bytes the run parsed.
             plan['metrics_sha256'] = metrics_digest
             plan['properties_sha256'] = properties_digest
+            # Rule 3: the plan records WHICH list each digest came from, so a
+            # resume re-digests the shipped list against this tool - never a
+            # user file the plan never named.
+            plan['metrics_source'] = metrics_source
+            plan['properties_source'] = properties_source
+            # Rule 4: the base names, so the manifest can name a user file
+            # without a path; null when the phase used the shipped list.
+            plan['metrics_file'] = metrics_file
+            plan['properties_file'] = properties_file
             with open(os.path.join(run_dir, 'plan.json'), 'w', encoding='utf-8') as handle:
                 json.dump(_redact(plan, secrets), handle, sort_keys=True)
                 handle.write('\n')
@@ -841,6 +986,60 @@ def _run(args):
         client.release_token()
 
 
+def _write_defaults(args):
+    """Rule 5: write the two shipped key lists into --out - no server and no
+    sign-in. An existing target is a refusal: one line, exit 2, and NOTHING
+    on disk changes, not even the file that did not exist yet.
+
+    Fix 3 (findings 3 and 5): both lists are READ before anything is
+    written, publication is exclusive (mode xb), and any failure removes the
+    files this call created - a retry always starts clean, and a target that
+    appears mid-call is never truncated."""
+    from ops_metric_harvest import defaults
+    try:
+        payloads = [(name, defaults.read(name)) for name in (defaults.METRICS,
+                                                              defaults.PROPERTIES)]
+    except Exception as exc:
+        print(str(exc).splitlines()[0] or f'the shipped list cannot be read: {exc}',
+              file=sys.stderr)
+        return 1
+    for name, _payload in payloads:
+        target = os.path.join(args.out, name)
+        if os.path.lexists(target):
+            print(f'{target} already exists; defaults refuses to overwrite.', file=sys.stderr)
+            return 2
+    written = []
+    current = None
+    try:
+        os.makedirs(args.out, exist_ok=True)
+        for (name, payload) in payloads:
+            target = os.path.join(args.out, name)
+            current = target
+            with open(target, 'xb') as handle:
+                handle.write(payload)
+            written.append(target)
+    except FileExistsError:
+        # The exclusive create caught a target that appeared after the
+        # check: never truncated, and this call's files do not survive.
+        for target in written:
+            try:
+                os.unlink(target)
+            except OSError:
+                pass
+        print(f'{current} already exists; defaults refuses to overwrite.', file=sys.stderr)
+        return 2
+    except OSError as exc:
+        for target in written:
+            try:
+                os.unlink(target)
+            except OSError:
+                pass
+        print(str(exc).splitlines()[0], file=sys.stderr)
+        return 1
+    print(f'Wrote {args.out}/' + f' and {args.out}/'.join(name for name, _ in payloads))
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Operations Inventory Explorer')
     parser.add_argument('--version', action='version', version=__version__)
@@ -885,10 +1084,14 @@ def main(argv=None):
     run.add_argument('--insecure', action='store_true',
                      help='Skip TLS certificate checks (one warning on stderr)')
     run.add_argument('--out', required=True, help='Output folder')
-    run.add_argument('--metrics', required=True, metavar='FILE',
-                     help='CSV headed ResourceKind,statKeys listing what to fetch')
+    run.add_argument('--metrics', metavar='FILE',
+                     help='CSV headed ResourceKind,statKeys listing what to fetch; '
+                          'the shipped list when absent')
     run.add_argument('--properties', metavar='FILE',
-                     help='CSV headed ResourceKind,propertyKeys listing latest properties to fetch')
+                     help='CSV headed ResourceKind,propertyKeys listing latest properties '
+                          'to fetch; the shipped list when absent')
+    run.add_argument('--no-properties', action='store_true',
+                     help='Skip property fetching entirely')
     run.add_argument('--cluster', action='append',
                      help='Resource ID, vcenter/cluster or vcenter/object ID; repeatable')
     run.add_argument('--days', type=int, default=30, help='Days of history to fetch')
@@ -897,7 +1100,12 @@ def main(argv=None):
     run.add_argument('--resume', action='store_true',
                      help='Finish the unfinished run in OUT: fetch only the units '
                           'without a sidecar, then package as a normal run does')
+    defaults = sub.add_parser('defaults', help='Write the shipped key lists to a folder',
+                              allow_abbrev=False)
+    defaults.add_argument('--out', required=True, help='Folder the two lists are written to')
     args = parser.parse_args(argv)
+    if args.command == 'defaults':
+        return _write_defaults(args)
     if args.command == 'recipe-check':
         try:
             errors = validate_recipe(json.loads(Path(args.path).read_text(encoding='utf-8')))
@@ -913,7 +1121,19 @@ def main(argv=None):
     if args.command == 'scope':
         return _scope(args)
     if args.command == 'run':
-        return _run(args)
+        # Follow-up 1: Ctrl-C in any phase prints ONE line and exits 130 -
+        # never a traceback. Once the plan exists the run can be finished
+        # with --resume; before it (the scope walk) there is nothing to
+        # resume, so the line says 'Interrupted.' only.
+        try:
+            return _run(args)
+        except KeyboardInterrupt:
+            planned = os.path.join(args.out, args.name + '.run', 'plan.json')
+            if os.path.exists(planned):
+                print('Interrupted. Finish this run with --resume.', file=sys.stderr)
+            else:
+                print('Interrupted.', file=sys.stderr)
+            return 130
     from ops_metric_harvest.gui.app import run_gui
     return run_gui(theme=getattr(args, 'theme', 'light'), screenshot=getattr(args, 'screenshot', None))
 

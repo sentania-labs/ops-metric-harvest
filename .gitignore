@@ -30,3 +30,5 @@ htmlcov/
 *.csv
 *.xlsx
 !examples/sample_objects.csv
+# the shipped key lists are package data
+!ops_metric_harvest/defaults/*.csv
