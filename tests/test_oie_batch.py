@@ -5281,10 +5281,32 @@ def test_a_run_with_no_flags_fetches_the_shipped_lists(clustered, tmp_path, caps
     assert calls[mark:] == []
 
 
+def _repeated_pairs(rows):
+    """The normalized (kind, key) pairs a list file repeats across the WHOLE
+    file. The loader deduplicates across rows, so a per-row check would never
+    see a repeat split over two lines; whitespace around a cell is not a
+    different key."""
+    seen = set()
+    repeats = set()
+    for row in rows[1:]:
+        if row and row[0].strip():
+            kind = row[0].strip()
+            for key in row[1:]:
+                key = key.strip()
+                if not key:
+                    continue
+                pair = (kind, key)
+                if pair in seen:
+                    repeats.add(pair)
+                seen.add(pair)
+    return repeats
+
+
 def test_the_shipped_lists_pass_the_validation_user_files_must():
     """Rule 2: the shipped lists pass the SAME validation a user file must:
     the real loader parses them, no key is refused by the coverage contract,
-    no wildcard key breaks the wildcard rules, and no kind repeats a key."""
+    no wildcard key breaks the wildcard rules, and no kind repeats a key
+    anywhere in the file."""
     import csv
     import io
     from ops_metric_harvest import defaults
@@ -5295,12 +5317,10 @@ def test_the_shipped_lists_pass_the_validation_user_files_must():
         data = defaults.read(name)
         rows = list(csv.reader(io.StringIO(data.decode('utf-8-sig'))))
         assert rows and [cell.strip() for cell in rows[0]] == ['ResourceKind', header]
-        for row in rows[1:]:
-            if row and row[0].strip():
-                keys = row[1:]
-                # The loader would keep a repeated key once; a shipped list
-                # must not need that mercy.
-                assert len(keys) == len(set(keys)), f'{name}: {row[0]} repeats a key'
+        # The loader would keep a repeated key once; a shipped list must not
+        # need that mercy - and the check spans rows, not just lines.
+        repeats = _repeated_pairs(rows)
+        assert not repeats, f'{name}: repeats a key across the file: {sorted(repeats)}'
         # The real loader: a refused file raises here.
         fields = load_metric_fields(name, keys_header=header, data=data)
         assert fields, f'{name}: the loader kept nothing'
@@ -5979,3 +5999,23 @@ def test_every_list_refusal_names_both_the_list_and_its_flag(clustered, tmp_path
     assert code == 2
     line = (captured.out + captured.err).strip()
     assert '--metrics' in line and 'cannot be read' in line, line
+
+
+def test_the_duplicate_check_catches_a_key_repeated_across_rows():
+    """Fix 7 (finding 9): the shipped-list duplicate check compares normalized
+    (kind, key) pairs across the WHOLE file - the loader deduplicates across
+    rows, so a per-row check would never see a repeat split over two lines,
+    and whitespace around a cell is not a different key."""
+    rows = [['ResourceKind', 'statKeys'],
+            ['VirtualMachine', 'cpu|usage_average', 'cpu|not-a-real-key'],
+            ['VirtualMachine', 'cpu|usage_average']]
+    assert _repeated_pairs(rows) == {('VirtualMachine', 'cpu|usage_average')}
+    # Split across rows with stray whitespace: the same pair.
+    rows = [['ResourceKind', 'propertyKeys'],
+            [' VirtualMachine ', ' summary|hostname '],
+            ['VirtualMachine', 'summary|hostname']]
+    assert _repeated_pairs(rows) == {('VirtualMachine', 'summary|hostname')}
+    # A clean file has none.
+    rows = [['ResourceKind', 'statKeys'], ['VirtualMachine', 'cpu|usage_average'],
+            ['HostSystem', 'cpu|usage_average']]
+    assert _repeated_pairs(rows) == set()
