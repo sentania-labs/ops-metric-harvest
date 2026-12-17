@@ -5694,3 +5694,41 @@ def test_objects_identifiers_write_in_one_fixed_key_order(tmp_path):
     row = cells[0].decode('utf-8').splitlines()[-1]
     assert '""identifierType"":{""dataType"":""STRING"",""isPartOfUniqueness"":false,' \
            '""name"":""VMEntityObjectID""},""value"":""7""' in row
+
+
+def test_sign_ins_counts_the_whole_run_across_resumes(clustered, tmp_path, capsys,
+                                                      monkeypatch):
+    """Follow-up 3: the manifest's and the provenance's sign_ins count the
+    WHOLE run - every sign-in of the original attempt and of each resume -
+    the way the resumed count persists in the run folder."""
+    import time
+    import zipfile
+    from ops_metric_harvest import cli
+    from ops_metric_harvest.client import OpsClient
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    monkeypatch.setattr(time, 'time', lambda: EPOCH_MS / 1000)
+    run_cmd = ['run', '--server', url, '--user', USER, '--password-env',
+               'OMH_TEST_PASSWORD', '--out', str(tmp_path / 'harvest'),
+               '--metrics', _metrics_file(tmp_path), '--no-properties',
+               '--cluster', 'vc-harbor-01/Quay-A', '--days', '2', '--name', 'harvest']
+    # Attempt 1: cancelled mid-metrics - one sign-in.
+    real_request = _interrupt_after(monkeypatch, 1)
+    assert cli.main(run_cmd) == 130
+    monkeypatch.setattr(OpsClient, '_request', real_request)
+    capsys.readouterr()
+    # Resume 1: cancelled again - a second sign-in.
+    real_request = _interrupt_after(monkeypatch, 1)
+    assert cli.main([*run_cmd, '--resume']) == 130
+    monkeypatch.setattr(OpsClient, '_request', real_request)
+    capsys.readouterr()
+    # Resume 2: completes - the third sign-in. The records count all three.
+    assert cli.main([*run_cmd, '--resume']) == 0
+    capsys.readouterr()
+    with zipfile.ZipFile(tmp_path / 'harvest' / 'harvest.zip') as archive:
+        manifest = json.loads(archive.read('manifest.json'))
+    assert manifest['sign_ins'] == 3
+    assert manifest['resumed'] == 2
+    with open(tmp_path / 'harvest' / 'harvest.provenance.json', encoding='utf-8') as handle:
+        assert json.load(handle)['sign_ins'] == 3

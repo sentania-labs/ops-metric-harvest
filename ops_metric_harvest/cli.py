@@ -650,12 +650,52 @@ def _run(args):
     # The run's one sign-in per expiry: held credentials, no prompt, and the
     # count that every provenance record - FAILED or packaged - carries.
     sign_ins = [1]
+    # Follow-up 3: the count covers the WHOLE run - every sign-in of the
+    # original attempt and of each resume. It persists in the run folder the
+    # way the resumed count does, so an interrupted attempt's sign-ins still
+    # count. A fresh run's first write happens once its run folder exists.
+    sign_ins_file = os.path.join(run_dir, 'sign_ins')
+
+    def _persist_sign_ins():
+        """The count on disk, atomically: a temp file + rename, like the
+        resumed counter. A failure here costs the count's durability, never
+        the run - the in-memory count still feeds this process's records."""
+        try:
+            fd, tmp = tempfile.mkstemp(dir=run_dir, prefix='sign_ins.', suffix='.tmp')
+            try:
+                with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+                    handle.write(f'{sign_ins[0]}\n')
+                os.replace(tmp, sign_ins_file)
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+        except OSError:
+            pass
+
+    if resume:
+        # This process's sign-in just happened: it adds one to the count the
+        # run folder holds (a plan with no count yet: this sign-in is it).
+        try:
+            with open(sign_ins_file, encoding='utf-8') as handle:
+                sign_ins[0] = int(handle.read().strip() or 0) + 1
+        except (OSError, ValueError):
+            pass
+        _persist_sign_ins()
     try:
         # Finding 3: the server may reflect credentials back in its metadata.
         # Neither the password nor the held token survives into any file.
         secrets = [s for s in (getattr(client, 'token', None),
                                getattr(args, '_sign_in_password', None)) if s]
         re_sign_in = _build_relogin(client, args, secrets, sign_ins)
+        _inner_re_sign_in = re_sign_in
+
+        def re_sign_in():
+            # Follow-up 3: every re-sign-in joins the persisted count too.
+            _inner_re_sign_in()
+            _persist_sign_ins()
 
         def on_progress(number, total):
             if number % 10 == 0:
@@ -767,6 +807,9 @@ def _run(args):
             except OSError as exc:
                 print(str(exc).splitlines()[0], file=sys.stderr)
                 return 1
+            # Follow-up 3: the fresh run's sign-in joins the persisted count
+            # now that the run folder holds it.
+            _persist_sign_ins()
             _clear_stale_scope_files(out, names=(f'{stem}.vm-crosswalk.csv',
                                                  f'{stem}.provenance.json'))
             # Fix 4 (finding 3): a random id binds this plan to every artifact
