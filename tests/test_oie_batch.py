@@ -5319,3 +5319,138 @@ def test_the_shipped_lists_pass_the_validation_user_files_must():
                                             "object_id": "00000000-0000-4000-8000-000000000000",
                                             "field_type": field_type, "field_key": key,
                                             "outcome": "empty"})
+
+
+def test_the_plan_records_which_lists_it_used(clustered, tmp_path, capsys, monkeypatch):
+    """Rule 3: the plan records, for each list, whether it was the shipped
+    one or a user file. A plain resume of a shipped run re-digests the
+    shipped list; a --metrics named against a shipped plan, or none named
+    against a user plan, refuses by name."""
+    import time
+    from ops_metric_harvest import cli
+    from ops_metric_harvest.client import OpsClient
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    monkeypatch.setattr(time, 'time', lambda: EPOCH_MS / 1000)
+    run_cmd = ['run', '--server', url, '--user', USER, '--password-env',
+               'OMH_TEST_PASSWORD', '--out', str(tmp_path / 'harvest'),
+               '--cluster', 'vc-harbor-01/Quay-A', '--days', '2', '--name', 'harvest']
+    real_request = _interrupt_after(monkeypatch, 1)
+    with pytest.raises(KeyboardInterrupt):
+        cli.main(run_cmd)
+    monkeypatch.setattr(OpsClient, '_request', real_request)
+    plan_path = tmp_path / 'harvest' / 'harvest.run' / 'plan.json'
+    with open(plan_path, encoding='utf-8') as handle:
+        plan = json.load(handle)
+    assert plan['metrics_source'] == 'shipped'
+    assert plan['properties_source'] == 'shipped'
+    capsys.readouterr()
+    # A --metrics named against a shipped plan: refused, naming both.
+    mark = len(calls)
+    code = cli.main([*run_cmd, '--resume', '--metrics', _metrics_file(tmp_path)])
+    captured = capsys.readouterr()
+    assert code == 2, captured.out + captured.err
+    assert '--metrics' in (captured.out + captured.err)
+    assert 'shipped' in (captured.out + captured.err)
+    assert calls[mark:] == []
+    # The plain resume: the shipped list re-digests to the same bytes.
+    code = cli.main([*run_cmd, '--resume'])
+    captured = capsys.readouterr()
+    assert code == 0, captured.out + captured.err
+    assert (tmp_path / 'harvest' / 'harvest.zip').exists()
+
+
+def test_a_newer_tool_with_a_changed_shipped_list_is_refused_by_name(
+        clustered, tmp_path, capsys, monkeypatch):
+    """Rule 3: a resume re-digests the SHIPPED list, so a newer tool whose
+    shipped list changed refuses the old plan - naming the list - and a plan
+    that does not record a list's source refuses the same way."""
+    import time
+    from ops_metric_harvest import cli, defaults
+    from ops_metric_harvest.client import OpsClient
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    monkeypatch.setattr(time, 'time', lambda: EPOCH_MS / 1000)
+    run_cmd = ['run', '--server', url, '--user', USER, '--password-env',
+               'OMH_TEST_PASSWORD', '--out', str(tmp_path / 'harvest'),
+               '--cluster', 'vc-harbor-01/Quay-A', '--days', '2', '--name', 'harvest']
+    real_request = _interrupt_after(monkeypatch, 1)
+    with pytest.raises(KeyboardInterrupt):
+        cli.main(run_cmd)
+    monkeypatch.setattr(OpsClient, '_request', real_request)
+    plan_path = tmp_path / 'harvest' / 'harvest.run' / 'plan.json'
+    with open(plan_path, encoding='utf-8') as handle:
+        plan = json.load(handle)
+    capsys.readouterr()
+    # The newer tool ships a different metrics list: the resume of the old
+    # plan refuses, naming the shipped metrics list, before sign-in.
+    monkeypatch.setattr(defaults, 'read_metrics', lambda: b'ResourceKind,statKeys\n')
+    mark = len(calls)
+    code = cli.main([*run_cmd, '--resume'])
+    captured = capsys.readouterr()
+    assert code == 2, captured.out + captured.err
+    assert 'shipped metrics list' in (captured.out + captured.err)
+    assert calls[mark:] == []
+    # A plan without the source record: refused by name.
+    monkeypatch.undo()
+    plan_path.write_text(json.dumps({k: v for k, v in plan.items() if k != 'metrics_source'},
+                                    sort_keys=True) + '\n', encoding='utf-8')
+    mark = len(calls)
+    code = cli.main([*run_cmd, '--resume'])
+    captured = capsys.readouterr()
+    assert code == 2, captured.out + captured.err
+    assert 'metrics_source' in (captured.out + captured.err)
+    assert calls[mark:] == []
+
+
+def test_a_resume_without_the_flags_keeps_the_plans_own_lists(clustered, tmp_path, capsys,
+                                                              monkeypatch):
+    """Rule 3, the user-file side: a plan that used a --metrics file refuses
+    a resume that names no file, and a plan frozen with --no-properties
+    records source 'none' and resumes without fetching properties."""
+    import time
+    from ops_metric_harvest import cli
+    from ops_metric_harvest.client import OpsClient
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    monkeypatch.setattr(time, 'time', lambda: EPOCH_MS / 1000)
+    metrics = _metrics_file(tmp_path)
+    run_cmd = ['run', '--server', url, '--user', USER, '--password-env',
+               'OMH_TEST_PASSWORD', '--out', str(tmp_path / 'harvest'),
+               '--metrics', metrics, '--no-properties',
+               '--cluster', 'vc-harbor-01/Quay-A', '--days', '2', '--name', 'harvest']
+    real_request = _interrupt_after(monkeypatch, 1)
+    with pytest.raises(KeyboardInterrupt):
+        cli.main(run_cmd)
+    monkeypatch.setattr(OpsClient, '_request', real_request)
+    with open(tmp_path / 'harvest' / 'harvest.run' / 'plan.json', encoding='utf-8') as handle:
+        plan = json.load(handle)
+    assert plan['metrics_source'] == 'user'
+    assert plan['properties_source'] == 'none'
+    assert plan['properties_sha256'] is None
+    capsys.readouterr()
+    # No --metrics named: refused, naming the flag.
+    mark = len(calls)
+    without = []
+    skip = False
+    for arg in run_cmd:
+        if skip:
+            skip = False
+            continue
+        if arg == '--metrics':
+            skip = True
+            continue
+        without.append(arg)
+    code = cli.main(without + ['--resume'])
+    captured = capsys.readouterr()
+    assert code == 2, captured.out + captured.err
+    assert '--metrics' in (captured.out + captured.err)
+    assert calls[mark:] == []
+    # The identical command resumed: completes, no properties anywhere.
+    code = cli.main([*run_cmd, '--resume'])
+    captured = capsys.readouterr()
+    assert code == 0, captured.out + captured.err
+    assert 'resuming:' in captured.out

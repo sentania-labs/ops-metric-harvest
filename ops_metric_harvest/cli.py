@@ -266,11 +266,43 @@ def _resume_problems(args, plan):
         problems.append('the frozen plan does not record --days; start a fresh run.')
     elif plan['days'] != args.days:
         problems.append('--days does not match the frozen plan; start a fresh run.')
-    for flag, path, key in (('--metrics', args.metrics, 'metrics_sha256'),
-                            ('--properties', args.properties, 'properties_sha256')):
+    # Rule 3: each input's digest is compared against the bytes the plan
+    # froze - a user file on disk, or, when the plan used a shipped list, the
+    # list THIS tool ships. A named flag against the wrong origin, a missing
+    # file, or a changed shipped list is one line naming the flag.
+    from ops_metric_harvest import defaults
+    for flag, path, key, source_key, reader, label in (
+            ('--metrics', args.metrics, 'metrics_sha256', 'metrics_source',
+             defaults.read_metrics, 'shipped metrics list'),
+            ('--properties', args.properties, 'properties_sha256', 'properties_source',
+             defaults.read_properties, 'shipped properties list')):
         if key not in plan:
             problems.append(f'the frozen plan does not record the {flag} digest; '
                             'start a fresh run.')
+            continue
+        if source_key not in plan:
+            problems.append(f'the frozen plan does not record {source_key}; '
+                            'start a fresh run.')
+            continue
+        source = plan[source_key]
+        if source == 'none':
+            if path:
+                problems.append(f'{flag} names a file but the frozen plan fetched no '
+                                'properties; start a fresh run.')
+            continue
+        if source == 'shipped':
+            if path:
+                problems.append(f'{flag} names a file but the frozen plan used the '
+                                f'shipped list; start a fresh run.')
+                continue
+            try:
+                digest = hashlib.sha256(reader()).hexdigest()
+            except Exception:
+                problems.append('the shipped list cannot be read; start a fresh run.')
+                continue
+            if digest != plan[key]:
+                problems.append(f'the {label} changed since the plan was frozen; '
+                                'start a fresh run.')
             continue
         try:
             digest = _file_digest(path) if path else None
@@ -389,6 +421,11 @@ def _run(args):
     from ops_metric_harvest import defaults
     fields, property_fields = None, None
     metrics_digest = properties_digest = None
+    # Rule 3: which list each phase used, recorded in the plan so a resume
+    # knows whether to re-digest a user file or the list this tool ships.
+    metrics_source = 'user' if args.metrics else 'shipped'
+    properties_source = ('none' if getattr(args, 'no_properties', False)
+                         else ('user' if args.properties else 'shipped'))
     if not resume:
         # Rule 1: with no --metrics the run fetches the list shipped inside
         # the package; with --properties (or no --properties and no
@@ -753,6 +790,11 @@ def _run(args):
             # Fix 5 (finding 9): the digests of the bytes the run parsed.
             plan['metrics_sha256'] = metrics_digest
             plan['properties_sha256'] = properties_digest
+            # Rule 3: the plan records WHICH list each digest came from, so a
+            # resume re-digests the shipped list against this tool - never a
+            # user file the plan never named.
+            plan['metrics_source'] = metrics_source
+            plan['properties_source'] = properties_source
             with open(os.path.join(run_dir, 'plan.json'), 'w', encoding='utf-8') as handle:
                 json.dump(_redact(plan, secrets), handle, sort_keys=True)
                 handle.write('\n')
