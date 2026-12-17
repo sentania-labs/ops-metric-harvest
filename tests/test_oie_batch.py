@@ -5859,3 +5859,55 @@ def test_a_resume_compares_no_properties_with_the_plan_in_both_directions(cluste
     # The resume WITH the flag still works.
     LAST[0] = [*run_cmd('skip-run'), '--resume', '--no-properties']
     assert cli.main(LAST[0]) == 0
+
+
+def test_the_defaults_command_leaves_nothing_behind_when_a_shipped_list_cannot_be_read(
+        tmp_path, capsys, monkeypatch):
+    """Fix 3 (finding 5): both shipped lists are READ before anything is
+    written, so a second list that cannot be read leaves nothing on disk -
+    no complete metrics.csv, no empty properties.csv - and the retry works."""
+    import os
+    from ops_metric_harvest import cli, defaults
+    real_read = defaults.read
+
+    def bad_read(name):
+        if name == defaults.PROPERTIES:
+            raise FileNotFoundError('the shipped properties list cannot be read')
+        return real_read(name)
+
+    out = tmp_path / 'lists'
+    monkeypatch.setattr(defaults, 'read', bad_read)
+    code = cli.main(['defaults', '--out', str(out)])
+    captured = capsys.readouterr()
+    assert code == 1
+    assert (captured.out + captured.err).strip()
+    # Nothing this call could have created survives the failure.
+    assert not os.path.exists(out / 'metrics.csv')
+    assert not os.path.exists(out / 'properties.csv')
+    monkeypatch.setattr(defaults, 'read', real_read)
+    # The retry on clean ground succeeds.
+    code = cli.main(['defaults', '--out', str(out)])
+    assert code == 0
+    assert os.path.exists(out / 'metrics.csv')
+    assert os.path.exists(out / 'properties.csv')
+
+
+def test_the_defaults_command_never_truncates_a_file_and_cleans_up_its_own(tmp_path, capsys,
+                                                                            monkeypatch):
+    """Fix 3 (finding 3): publication is exclusive - a target that appears
+    between the check and the write is never truncated, and the file this
+    call DID create is removed so a retry starts clean."""
+    import os
+    from ops_metric_harvest import cli
+    out = tmp_path / 'lists'
+    out.mkdir()
+    (out / 'metrics.csv').write_text('stolen', encoding='utf-8')
+    # The check misses the file; the exclusive create must catch it.
+    monkeypatch.setattr(os.path, 'lexists', lambda p: False)
+    code = cli.main(['defaults', '--out', str(out)])
+    captured = capsys.readouterr()
+    assert code == 2
+    assert str(out / 'metrics.csv') in (captured.out + captured.err)
+    # The pre-existing file is untouched, and no file of this call remains.
+    assert (out / 'metrics.csv').read_text(encoding='utf-8') == 'stolen'
+    assert not os.path.exists(out / 'properties.csv')

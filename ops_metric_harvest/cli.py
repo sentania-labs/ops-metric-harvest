@@ -988,23 +988,54 @@ def _run(args):
 def _write_defaults(args):
     """Rule 5: write the two shipped key lists into --out - no server and no
     sign-in. An existing target is a refusal: one line, exit 2, and NOTHING
-    on disk changes, not even the file that did not exist yet."""
+    on disk changes, not even the file that did not exist yet.
+
+    Fix 3 (findings 3 and 5): both lists are READ before anything is
+    written, publication is exclusive (mode xb), and any failure removes the
+    files this call created - a retry always starts clean, and a target that
+    appears mid-call is never truncated."""
     from ops_metric_harvest import defaults
-    pairs = [(name, os.path.join(args.out, name)) for name in (defaults.METRICS,
-                                                                defaults.PROPERTIES)]
-    for _name, target in pairs:
+    try:
+        payloads = [(name, defaults.read(name)) for name in (defaults.METRICS,
+                                                              defaults.PROPERTIES)]
+    except Exception as exc:
+        print(str(exc).splitlines()[0] or f'the shipped list cannot be read: {exc}',
+              file=sys.stderr)
+        return 1
+    for name, _payload in payloads:
+        target = os.path.join(args.out, name)
         if os.path.lexists(target):
             print(f'{target} already exists; defaults refuses to overwrite.', file=sys.stderr)
             return 2
+    written = []
+    current = None
     try:
         os.makedirs(args.out, exist_ok=True)
-        for name, target in pairs:
-            with open(target, 'wb') as handle:
-                handle.write(defaults.read(name))
+        for (name, payload) in payloads:
+            target = os.path.join(args.out, name)
+            current = target
+            with open(target, 'xb') as handle:
+                handle.write(payload)
+            written.append(target)
+    except FileExistsError:
+        # The exclusive create caught a target that appeared after the
+        # check: never truncated, and this call's files do not survive.
+        for target in written:
+            try:
+                os.unlink(target)
+            except OSError:
+                pass
+        print(f'{current} already exists; defaults refuses to overwrite.', file=sys.stderr)
+        return 2
     except OSError as exc:
+        for target in written:
+            try:
+                os.unlink(target)
+            except OSError:
+                pass
         print(str(exc).splitlines()[0], file=sys.stderr)
         return 1
-    print(f'Wrote {args.out}/' + f' and {args.out}/'.join(n for n, _ in pairs))
+    print(f'Wrote {args.out}/' + f' and {args.out}/'.join(name for name, _ in payloads))
     return 0
 
 
