@@ -5804,3 +5804,58 @@ def test_the_list_label_in_the_manifest_is_redacted_like_every_other_text(cluste
     with open(out / 'harvest.provenance.json', encoding='utf-8') as handle:
         provenance = handle.read()
         assert PASSWORD not in provenance
+
+
+def test_a_resume_compares_no_properties_with_the_plan_in_both_directions(clustered, tmp_path,
+                                                                          capsys, monkeypatch):
+    """Fix 2 (finding 2): --no-properties is checked against the plan BEFORE
+    sign-in, in both directions: a run that fetched properties cannot resume
+    with the flag, and a run that skipped the phase cannot resume without
+    it. Either mismatch is one line naming --no-properties, exit 2."""
+    import time
+    from ops_metric_harvest import cli
+    from ops_metric_harvest.client import OpsClient
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    monkeypatch.setattr(time, 'time', lambda: EPOCH_MS / 1000)
+
+    def run_cmd(out_name, *extra):
+        return ['run', '--server', url, '--user', USER, '--password-env',
+                'OMH_TEST_PASSWORD', '--out', str(tmp_path / out_name),
+                '--cluster', 'vc-harbor-01/Quay-A', '--days', '2',
+                '--name', 'harvest', *extra]
+
+    def refuse(mark):
+        code = cli.main(LAST[0])
+        captured = capsys.readouterr()
+        assert code == 2
+        assert (captured.out + captured.err).strip() == \
+            '--no-properties does not match the frozen plan; start a fresh run.'
+        assert calls[mark:] == [], 'the refusal came after sign-in'
+        capsys.readouterr()
+
+    # Direction 1: the plan fetched the shipped properties; the resume
+    # adds --no-properties.
+    real_request = _interrupt_after(monkeypatch, 1)
+    LAST = [run_cmd('props-run')]
+    assert cli.main(LAST[0]) == 130
+    monkeypatch.setattr(OpsClient, '_request', real_request)
+    capsys.readouterr()
+    LAST[0] = [*LAST[0], '--resume', '--no-properties']
+    refuse(len(calls))
+    # The resume WITHOUT the flag still works.
+    LAST[0] = [*run_cmd('props-run'), '--resume']
+    assert cli.main(LAST[0]) == 0
+    capsys.readouterr()
+    # Direction 2: the plan skipped the phase; the resume omits the flag.
+    real_request = _interrupt_after(monkeypatch, 1)
+    LAST[0] = run_cmd('skip-run', '--no-properties')
+    assert cli.main(LAST[0]) == 130
+    monkeypatch.setattr(OpsClient, '_request', real_request)
+    capsys.readouterr()
+    LAST[0] = [*run_cmd('skip-run'), '--resume']
+    refuse(len(calls))
+    # The resume WITH the flag still works.
+    LAST[0] = [*run_cmd('skip-run'), '--resume', '--no-properties']
+    assert cli.main(LAST[0]) == 0

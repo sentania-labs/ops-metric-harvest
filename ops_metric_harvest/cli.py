@@ -266,6 +266,14 @@ def _resume_problems(args, plan):
         problems.append('the frozen plan does not record --days; start a fresh run.')
     elif plan['days'] != args.days:
         problems.append('--days does not match the frozen plan; start a fresh run.')
+    # Fix 2 (finding 2): --no-properties is compared with the plan in BOTH
+    # directions: a plan that ran the phase cannot resume with the flag, and
+    # a plan that skipped it cannot resume without it.
+    if 'properties_source' in plan:
+        skipped = plan['properties_source'] == 'none'
+        if bool(getattr(args, 'no_properties', False)) != skipped:
+            problems.append('--no-properties does not match the frozen plan; '
+                            'start a fresh run.')
     # Rule 3: each input's digest is compared against the bytes the plan
     # froze - a user file on disk, or, when the plan used a shipped list, the
     # list THIS tool ships. A named flag against the wrong origin, a missing
