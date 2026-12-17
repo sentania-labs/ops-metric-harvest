@@ -5500,3 +5500,26 @@ def test_the_manifest_and_provenance_name_which_lists_the_run_used(clustered, tm
         provenance = json.load(handle)
     assert provenance['metrics_source'] == 'metrics.csv'
     assert provenance['properties_source'] == 'props.csv'
+
+
+def test_the_defaults_command_writes_the_shipped_lists_without_a_server(tmp_path, capsys):
+    """Rule 5: 'ops-metric-harvest defaults --out DIR' writes the two shipped
+    files - no server, no sign-in - and refuses to overwrite: exit 2, one
+    line, and a refused run changes nothing on disk."""
+    from ops_metric_harvest import cli, defaults
+    out = tmp_path / 'lists'
+    assert cli.main(['defaults', '--out', str(out)]) == 0
+    capsys.readouterr()
+    for name in (defaults.METRICS, defaults.PROPERTIES):
+        assert (out / name).read_bytes() == defaults.read(name)
+    # Refuses to overwrite: exit 2, and NOTHING changes - not even a file
+    # that did not exist yet.
+    (out / defaults.METRICS).unlink()
+    (out / defaults.PROPERTIES).write_text('do not touch\n', encoding='utf-8')
+    code = cli.main(['defaults', '--out', str(out)])
+    captured = capsys.readouterr()
+    assert code == 2
+    lines = [line for line in (captured.out + captured.err).splitlines() if line.strip()]
+    assert len(lines) == 1 and 'exists' in lines[0]
+    assert (out / defaults.PROPERTIES).read_text(encoding='utf-8') == 'do not touch\n'
+    assert not (out / defaults.METRICS).exists()

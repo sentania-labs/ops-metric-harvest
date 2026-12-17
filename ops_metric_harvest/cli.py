@@ -929,6 +929,29 @@ def _run(args):
         client.release_token()
 
 
+def _write_defaults(args):
+    """Rule 5: write the two shipped key lists into --out - no server and no
+    sign-in. An existing target is a refusal: one line, exit 2, and NOTHING
+    on disk changes, not even the file that did not exist yet."""
+    from ops_metric_harvest import defaults
+    pairs = [(name, os.path.join(args.out, name)) for name in (defaults.METRICS,
+                                                                defaults.PROPERTIES)]
+    for _name, target in pairs:
+        if os.path.lexists(target):
+            print(f'{target} already exists; defaults refuses to overwrite.', file=sys.stderr)
+            return 2
+    try:
+        os.makedirs(args.out, exist_ok=True)
+        for name, target in pairs:
+            with open(target, 'wb') as handle:
+                handle.write(defaults.read(name))
+    except OSError as exc:
+        print(str(exc).splitlines()[0], file=sys.stderr)
+        return 1
+    print(f'Wrote {args.out}/' + f' and {args.out}/'.join(n for n, _ in pairs))
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Operations Inventory Explorer')
     parser.add_argument('--version', action='version', version=__version__)
@@ -989,7 +1012,12 @@ def main(argv=None):
     run.add_argument('--resume', action='store_true',
                      help='Finish the unfinished run in OUT: fetch only the units '
                           'without a sidecar, then package as a normal run does')
+    defaults = sub.add_parser('defaults', help='Write the shipped key lists to a folder',
+                              allow_abbrev=False)
+    defaults.add_argument('--out', required=True, help='Folder the two lists are written to')
     args = parser.parse_args(argv)
+    if args.command == 'defaults':
+        return _write_defaults(args)
     if args.command == 'recipe-check':
         try:
             errors = validate_recipe(json.loads(Path(args.path).read_text(encoding='utf-8')))
