@@ -160,6 +160,67 @@ def test_tls_flags_reach_the_client(estate, tmp_path, capsys, monkeypatch):
     assert len(warnings) == 1 and 'insecure' in warnings[0]
 
 
+def test_connect_holds_the_user_and_password_for_a_later_sign_in(estate, monkeypatch):
+    """Rule 6: the credentials a re-sign-in needs are held in memory by
+    _connect - the user name beside the password - and never in a file."""
+    import argparse
+    import ops_metric_harvest.client as client_module
+    url, _, _, _ = estate
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    seen = []
+
+    class _Client:
+        def __init__(self, server, **kwargs):
+            pass
+
+        def login(self, *args):
+            seen.append(args)
+
+    monkeypatch.setattr(client_module, 'OpsClient', _Client)
+    args = argparse.Namespace(server=url, ca_bundle=None, insecure=False,
+                              auth_source='Harbor LDAP', user=USER,
+                              password_env='OMH_TEST_PASSWORD')
+    assert cli._connect(args) is not None
+    assert args._sign_in_user == USER and args._sign_in_password == PASSWORD
+    assert seen == [(USER, PASSWORD, 'Harbor LDAP')]
+
+
+def test_the_re_sign_in_signs_in_with_the_held_credentials_and_shares_the_token(
+        capsys, monkeypatch):
+    """Rules 6 and 8: the run's re-sign-in signs back in through the client
+    with the held credentials - no prompt, no file - the new token joins the
+    run's secrets while the old one stays, the sign-in count grows, and the
+    one line it prints names neither the user, the password nor a token."""
+    import argparse
+
+    class _Client:
+        def __init__(self):
+            self.token = 'first-invented-token'
+            self.logins = []
+
+        def login(self, user, password, auth_source=None):
+            self.logins.append((user, password, auth_source))
+            self.token = 'second-invented-token'
+            return self.token
+
+    client = _Client()
+    args = argparse.Namespace(_sign_in_user=USER, _sign_in_password=PASSWORD,
+                              auth_source='Harbor LDAP')
+    secrets = ['first-invented-token', PASSWORD]
+    sign_ins = [1]
+    cli._build_relogin(client, args, secrets, sign_ins)()
+    # One sign-in with exactly the held credentials, and nothing else.
+    assert client.logins == [(USER, PASSWORD, 'Harbor LDAP')]
+    # The new token joins the list; the old token and the password stay.
+    assert secrets == ['first-invented-token', PASSWORD, 'second-invented-token']
+    assert sign_ins == [2]
+    # The one line, and nothing in it identifies anyone or anything held.
+    out = capsys.readouterr().out
+    assert out == 'Session expired; signed in again.\n'
+    for held in (USER, PASSWORD, 'first-invented-token', 'second-invented-token'):
+        assert held not in out
+
+
 def test_interactive_pick_lists_and_accepts_numbers(client):
     clusters = list_clusters(client)
     printed, answers = [], iter(['9', 'oops', '1, 3'])
@@ -307,6 +368,40 @@ def test_templates_enter_only_through_the_parent_host_property(client):
     scope2 = expand_cluster(client, second)
     found2 = find_templates(client, scope2, second, vm_rows, adapters)
     assert {e['row']['resourceKey']['name'] for e in found2.values()} == {'tpl-harbor-33'}
+
+
+def test_walk_scope_returns_one_object_detail_entry_per_kept_object(client, estate, tmp_path):
+    """Batch part 2, step 1: the scope walk also hands back what the batch plan
+    needs - one entry per kept object - and nothing else about the walk
+    changes. Finding 12 extended the entry: the source, the identifiers and
+    the data status come from the walk's own payloads, and a selected cluster
+    is 'picked', everything else 'found_under'."""
+    _, fixture, _, _ = estate
+    inventory, payloads = cluster_inventory(client)
+    resolved = resolve_from(inventory, ['vc-harbor-01/Quay-A'])
+    prepared = walk_scope(client, resolved, payloads, str(tmp_path / 'details'))
+    details = prepared['object_details']
+    by_id = {entry['id']: entry for entry in details}
+    # One entry per kept object, and exactly the object list the record names.
+    assert len(by_id) == len(details)
+    assert sorted(by_id) == prepared['objects']
+    keys = {'id', 'name', 'adapter_kind', 'kind', 'kind_name', 'source_id',
+            'source_name', 'selected_as', 'identifiers', 'data_status'}
+    assert all(set(entry) == keys for entry in details)
+    off = by_id[fixture._public_ids['vm-3002']]
+    assert (off['name'], off['adapter_kind'], off['kind']) == ('web-32', 'VMWARE', 'VirtualMachine')
+    # The selected cluster is the chosen root; the VM found under it is not.
+    assert by_id[fixture._public_ids['ccr-a']]['selected_as'] == 'picked'
+    assert off['selected_as'] == 'found_under'
+    # The source is the VMWARE adapter reporting the row, named from /adapters.
+    assert off['source_id'] == fixture._public_ids['ai-0001']
+    assert off['source_name'] == 'vc-harbor-01'
+    # kind_name stays empty: the walk never fetched kind names.
+    assert off['kind_name'] == ''
+    # The identifiers and the data status come from the payload the walk holds.
+    names = [entry['identifierType']['name'] for entry in off['identifiers']]
+    assert 'VMEntityObjectID' in names and 'VMEntityVCID' in names
+    assert off['data_status'] == 'DATA_RECEIVING'
 
 
 def test_templates_report_their_host_and_datastore_from_plain_string_values(estate, client,
@@ -1028,6 +1123,17 @@ def test_null_property_samples_are_skipped_in_both_envelopes():
         assert got == {'vm-1': {POWER_KEY: None, TEMPLATE_FLAG_KEY: 'true'}}
 
 
+def test_latest_properties_decode_numeric_data_entries():
+    """The real latest-properties answer: a string property carries "values" and
+    a numeric one carries flat "data" floats; the shared decoder writes both."""
+    payload = {'values': [{'resourceId': 'vm-1',
+                           'property-contents': {'property-content': [
+                               {'statKey': POWER_KEY, 'timestamps': [5], 'values': ['Powered On']},
+                               {'statKey': TEMPLATE_FLAG_KEY, 'timestamps': [7], 'data': [2.0]}]}}]}
+    got = properties_latest(_StubClient(payload), ['vm-1'], (POWER_KEY, TEMPLATE_FLAG_KEY))
+    assert got == {'vm-1': {POWER_KEY: 'Powered On', TEMPLATE_FLAG_KEY: 2.0}}
+
+
 def test_an_unrecognized_bulk_response_is_an_error_not_an_empty_walk(estate, tmp_path, capsys,
                                                                      monkeypatch):
     """Finding 5: a relationships response without the expected list is an
@@ -1230,9 +1336,9 @@ def test_every_id_in_the_three_files_resolves(estate, tmp_path, capsys, monkeypa
 
 def test_readme_documents_only_the_headless_commands_and_runs_when_pasted(estate, tmp_path,
                                                                           capsys, monkeypatch):
-    """Rule 11: the README documents ``clusters`` and ``scope`` only - no run, no
-    recipe, no window export command - and every documented command works when
-    copied literally, retargeted at the fake estate."""
+    """Rule 11, batch part 2: the README documents ``clusters``, ``scope`` and
+    ``run`` - no recipe, no window export command - and every documented command
+    works when copied literally, retargeted at the fake estate."""
     import builtins
     import re
     import shlex
@@ -1243,11 +1349,12 @@ def test_readme_documents_only_the_headless_commands_and_runs_when_pasted(estate
     monkeypatch.setattr(builtins, 'input', lambda prompt='': USER)
     readme = Path(__file__).resolve().parents[1] / 'README.md'
     text = readme.read_text(encoding='utf-8')
-    # The headless surface is exactly the two commands this part adds.
+    # The headless surface is exactly the three commands these parts add.
     assert 'ops-metric-harvest clusters' in text
     assert 'ops-metric-harvest scope' in text
-    assert 'ops-metric-harvest run' not in text
-    assert '--recipe' not in text and '--days' not in text
+    assert 'ops-metric-harvest run' in text
+    assert '--recipe' not in text
+    assert 'ResourceKind,statKeys' in text
     lines = []
     for block in re.findall(r'```sh\n(.*?)```', text, re.S):
         for line in block.replace('\\\n', ' ').splitlines():
@@ -1256,10 +1363,16 @@ def test_readme_documents_only_the_headless_commands_and_runs_when_pasted(estate
                 lines.append(line)
     assert lines, 'the README documents no commands'
     root = readme.parent
+    metrics = tmp_path / 'metrics.csv'
+    metrics.write_text('ResourceKind,statKeys\n'
+                       'VirtualMachine,cpu|usage_average\n'
+                       'HostSystem,sys|uptime\n', encoding='utf-8')
     retarget = {'ops.example.test': url,
                 'examples/sample-recipe.json': str(root / 'examples' / 'sample-recipe.json'),
                 'clusters.csv': str(tmp_path / 'clusters.csv'),
+                'metrics.csv': str(metrics),
                 './scope-out': str(tmp_path / 'scope-out'),
+                './harvest-out': str(tmp_path / 'harvest-out'),
                 'vc-1/cluster-1': 'vc-harbor-01/Quay-A',
                 'vc-2/cluster-2': 'vc-harbor-02/Quay-A'}
     ran = 0
@@ -1277,7 +1390,12 @@ def test_readme_documents_only_the_headless_commands_and_runs_when_pasted(estate
         assert code == 0, f'{line} exited {code}: {captured.out + captured.err}'
         assert 'Traceback' not in captured.out + captured.err
         ran += 1
-    assert ran >= 3, 'the listing, scope and recipe examples must all execute'
+    assert ran >= 4, 'the listing, scope, run and recipe examples must all execute'
     assert len(read_csv(str(tmp_path / 'clusters.csv'))) == 3
     assert (tmp_path / 'scope-out' / 'vm-crosswalk.csv').exists()
     assert (tmp_path / 'scope-out' / 'provenance.json').exists()
+    # The pasted run wrote its plan and at least one finished unit.
+    assert (tmp_path / 'harvest-out' / 'harvest.run' / 'plan.json').exists()
+    units = list((tmp_path / 'harvest-out' / 'harvest.run' / 'units').iterdir())
+    assert units and all(name.endswith(('.csv', '.json')) for name in
+                         (path.name for path in units))

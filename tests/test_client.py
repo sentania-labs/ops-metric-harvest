@@ -46,6 +46,24 @@ def test_client_secret_redaction():
     assert "[REDACTED]" in redacted
 
 
+def test_client_redacts_every_token_it_has_ever_held(mock_urlopen_handler):
+    """Finding 5: after a second sign-in the client redacts every token it
+    held - the retired ones included - and the password from its exception
+    text, so a stale token echoed by the server cannot survive."""
+    with patch("urllib.request.urlopen", side_effect=mock_urlopen_handler):
+        client = OpsClient(server="vcf-ops.example.com", verify=False)
+        client.login("operator", "invented-password", "Local Users")
+        first = client.token
+        client.set_token("second-invented-token")
+        assert first != client.token
+        redacted = client._redact(f"the server echoed {first} and second-invented-token "
+                                  'with password="invented-password"')
+    assert first not in redacted
+    assert "second-invented-token" not in redacted
+    assert "invented-password" not in redacted
+    assert "[REDACTED_TOKEN]" in redacted
+
+
 def test_client_pagination(mock_client):
     # HostSystem is configured across 2 pages of 2 items each
     hosts = mock_client.search_resources("HostSystem", page_size=2, adapter_kind="VMWARE")

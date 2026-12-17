@@ -75,8 +75,9 @@ LARGE_COUNTS: Dict[str, int] = {
 #: The pool holding a branch of volumes, and its first volume, whose child list repeats the pool.
 CYCLE_POOL = "sap-0001"
 CYCLE_VOLUME = "vol-0001"
-#: The sample 12 hours before ``EPOCH_MS``: the one ``vm-0011`` returns differently when a window begins on it.
-EDGE_SAMPLE = EPOCH_MS - 43200000
+#: The sample stamped 12 hours before ``EPOCH_MS`` (bucket end minus 1 ms, like every sample):
+#: the one ``vm-0011`` returns differently when a window begins on it.
+EDGE_SAMPLE = EPOCH_MS - 43200000 + INTERVAL_MS - 1
 
 #: Objects with a named quirk, listed by ``describe_fixture``.
 QUIRKS: Dict[str, str] = {
@@ -85,7 +86,7 @@ QUIRKS: Dict[str, str] = {
     "vm-ledger-01": "Duplicate name ledger-db-01, first of two in the vCenter source",
     "vol-ledger": "Duplicate name ledger-db-01 in the storage source",
     "vm-0003": "3-hour hole in the middle of the range, 5-minute keys",
-    "vm-0001": "5-minute samples for the last 14 days, hourly before that",
+    "vm-0001": "5-minute samples for the last 14 days, hourly before that; two virtual disks under per-instance keys",
     "vm-0004": "disk|requests listed, no samples in any range",
     "vm-0005": "hourly disk|requests beside 5-minute keys",
     "vm-0006": "history call never succeeds",
@@ -95,6 +96,7 @@ QUIRKS: Dict[str, str] = {
     "host-0004": "property call answers 403",
     "vm-tpl-0001": "template with no data at all",
     "vm-3007": "deleted in vCenter: one NOT_EXISTING status entry, no properties row",
+    "vm-3001": "two virtual disks under per-instance keys; the estate's other VMs hold none",
     "vm-3008": "the VMWARE status entry reads NO_DATA_RECEIVING: a live object",
     "vsandisk-9002": "a vSAN diagnostic kind under a host, not only under the datastore",
     "ns-3001": "a supervisor kind between the cluster and its Pods: walked through, not kept",
@@ -120,13 +122,17 @@ _KINDEX: Dict[str, Tuple[str, str]] = {
 
 
 class FixtureError(Exception):
-    """A non-200 answer: an HTTP status, the reason the server gives and any response headers."""
+    """A non-200 answer: an HTTP status, the reason the server gives, any response
+    headers and any extra keys the captured error body carries beyond the usual
+    ``message``/``httpStatusCode``/``apiErrorCode``."""
 
-    def __init__(self, status: int, reason: str, headers: Optional[Dict[str, str]] = None) -> None:
+    def __init__(self, status: int, reason: str, headers: Optional[Dict[str, str]] = None,
+                 body_extra: Optional[Dict[str, Any]] = None) -> None:
         super().__init__(f"HTTP {status}: {reason}")
         self.status = status
         self.reason = reason
         self.headers: Dict[str, str] = dict(headers or {})
+        self.body_extra: Dict[str, Any] = dict(body_extra or {})
 
 
 # ---------------------------------------------------------------------------
@@ -204,6 +210,15 @@ _STATKEYS: Dict[str, List[Dict[str, Any]]] = {
             "unit": "number/sec",
             "dataType": "numeric",
             "instanceType": "None",
+            "rollupType": "AVG",
+            "defaultMonitored": False,
+        },
+        {
+            "key": "virtualDisk:*|commandsAveraged_average",
+            "name": "Virtual Disk Commands Averaged",
+            "unit": "number/sec",
+            "dataType": "numeric",
+            "instanceType": "Other",
             "rollupType": "AVG",
             "defaultMonitored": False,
         },
@@ -413,9 +428,11 @@ _PROPERTIES: Dict[str, List[Dict[str, Any]]] = {
     "VMWARE/HostSystem": [
         {"key": "sys|shortVersion", "name": "Build", "dataType": "STRING", "property": True},
         {"key": "summary|hostname", "name": "Hostname", "dataType": "STRING", "property": True},
+        {"key": "summary|numCpuCore", "name": "CPU cores", "dataType": "NUMBER", "property": True},
     ],
     "VMWARE/Datastore": [
         {"key": "summary|maxCapacity", "name": "Max Capacity", "dataType": "NUMBER", "property": True},
+        {"key": "summary|protocol", "name": "Protocol", "dataType": "STRING", "property": True},
     ],
     "VMWARE/ClusterComputeResource": [
         {"key": "summary|haEnabled", "name": "HA enabled", "dataType": "STRING", "property": True},
@@ -449,6 +466,8 @@ _INSTANCES: Dict[str, Dict[str, List[str]]] = {
     },
     "mem:*|usage_average": {"VirtualMachine": ["nic0", "nic1", "nic2"]},
     "guestfilesystem:*|usage": {"VirtualMachine": ["/", "/var", "/tmp"]},
+    # The real server lists this aggregate under its full name, colon and spaces included.
+    "virtualDisk:*|commandsAveraged_average": {"VirtualMachine": ["Aggregate of all instances"]},
     # Invented kinds carry instance names of their own, so no code path relies on a vSphere shape.
     "pool:*|iops": {"VirtualMachine": ["0", "1"], "StoragePool": ["0", "1"], "ResPool": ["0", "1", "2"]},
     "volume:*|iops": {"StorageVolume": ["0", "1"]},
@@ -461,6 +480,7 @@ _INSTANCE_COUNTS = {
     "cpu:*|usage_average": [4, 4, 2, 8, 4, 4],
     "mem:*|usage_average": [3, 1, 3, 2, 3, 3],
     "guestfilesystem:*|usage": [3, 3, 1, 3, 2, 3],
+    "virtualDisk:*|commandsAveraged_average": [1, 1, 1, 1, 1, 1],
 }
 
 #: The keys with the awkward shapes, by object ID.
@@ -505,11 +525,16 @@ def _value_for(key: str, index: int) -> float:
 
 
 def _pairs(count: int, step_ms: int, key: str, begin: int, end: int) -> List[Tuple[int, float]]:
-    """The samples of one series that fall in ``[begin, end)``; only those are generated."""
+    """The samples of one series that fall in ``[begin, end)``; only those are generated.
+
+    Like the real server, every sample is stamped at its bucket end minus 1 ms
+    (``stamp % step_ms == step_ms - 1``, UTC-aligned), and a sample belongs to
+    the window by its stamp.
+    """
     start = _start_for(count, step_ms)
-    first = max(0, -((start - begin) // step_ms))
-    last = min(count, -((start - end) // step_ms))
-    return [(start + index * step_ms, _value_for(key, index)) for index in range(first, last)]
+    first = max(0, -((start - begin - 1) // step_ms) - 1)
+    last = min(count, -((start - end - 1) // step_ms) - 1)
+    return [(start + (index + 1) * step_ms - 1, _value_for(key, index)) for index in range(first, last)]
 
 
 def _modal(spacings: List[int]) -> int:
@@ -528,12 +553,25 @@ def _summarize(pairs: List[Tuple[int, float]], fallback: int):
     return stamps, data, fallback, fallback
 
 
-def _series(obj_id: str, key: str, begin: int, end: int):
+def _series(obj_id: str, key: str, begin: int, end: int, unit: str = "MINUTES", quantifier: int = 1):
     """Return ``(timestamps, data, actual_ms, largest_gap_ms, unit, unit_seconds)`` for one object and key."""
     if obj_id in _NO_SAMPLES and key in _NO_SAMPLES[obj_id]:
         return [], [], INTERVAL_MS, INTERVAL_MS, "MINUTES", 60
     if obj_id == "vm-tpl-0001":
         return [], [], INTERVAL_MS, INTERVAL_MS, "MINUTES", 60
+
+    if unit in ("HOURS", "DAYS"):
+        # The request is honoured: regular rolled buckets of the requested unit,
+        # aligned to UTC hour and day boundaries, stamped at bucket end minus
+        # 1 ms. The partial bucket in progress at end comes back stamped past
+        # it, one bucket past the requested end, exactly as the real servers
+        # answer.
+        step_ms = max(1, quantifier) * (3600000 if unit == "HOURS" else 86400000)
+        first = (begin + step_ms) // step_ms
+        ks = range(first, end // step_ms + 2)
+        stamps = [k * step_ms - 1 for k in ks]
+        data = [_value_for(key, k) for k in ks]
+        return stamps, data, step_ms, step_ms, unit, 3600 if unit == "HOURS" else 86400
 
     if key == "disk|requests" and obj_id == "vm-0005":
         # An hourly key beside the 5-minute keys.
@@ -548,6 +586,8 @@ def _series(obj_id: str, key: str, begin: int, end: int):
         stamps, data, actual, gap = _summarize(hourly + five, INTERVAL_MS)
         # The modal spacing of the returned samples is what is reported: 5 minutes when both parts
         # are in the window, 1 hour when the window sits entirely before the boundary.
+        if actual >= 3600000:
+            return stamps, data, actual, gap, "HOURS", 3600
         return stamps, data, actual, gap, "MINUTES", 60
 
     if _HOLED.get(obj_id) and key in _HOLED[obj_id]:
@@ -555,7 +595,8 @@ def _series(obj_id: str, key: str, begin: int, end: int):
         pairs = [
             (stamp, value)
             for stamp, value in _pairs(SAMPLES_5M, INTERVAL_MS, key, begin, end)
-            if not hole_start < stamp < hole_start + HOLE_MS
+            # The hole is cut by bucket start, as the estate defines it; the stamps carry the offset.
+            if not hole_start < stamp - INTERVAL_MS + 1 < hole_start + HOLE_MS
         ]
         stamps, data, actual, gap = _summarize(pairs, INTERVAL_MS)
         return stamps, data, actual, gap, "MINUTES", 60
@@ -585,8 +626,12 @@ def _property_value(obj: Dict[str, Any], key: str) -> Tuple[Any, str]:
         return "", "empty"
     if key == "sys|shortVersion":
         return "9.1.0", "text"
+    if key == "summary|numCpuCore":
+        return 16, "number"
     if key == "summary|maxCapacity":
         return 1099511627776, "number"
+    if key == "summary|protocol":
+        return "NFS", "text"
     if key == "summary|haEnabled":
         return None, "null"
     if key == "config|name":
@@ -651,6 +696,14 @@ class _World:
         self.stat_keys: Dict[str, List[str]] = {}
         #: Virtual machines with inventory facts beyond the shared catalog, by ID.
         self.vm_facts: Dict[str, Dict[str, str]] = {}
+        #: Per-instance (wildcard) property facts: the virtual disks the first
+        #: VM reports under "virtualDisk:<instance>|datastore" keys. Every
+        #: other VM simply has no disks, so a wildcard unit finds some and
+        #: misses others.
+        self.vm_disk_facts: Dict[str, Dict[str, str]] = {
+            "vm-0001": {"virtualDisk:scsi0:0|datastore": "ds-harbor-01",
+                        "virtualDisk:scsi0:1|datastore": "ds-harbor-02"},
+        }
         self._index = 0
 
         self.adapter_kinds = [
@@ -901,6 +954,12 @@ class _ClusteredWorld:
     def __init__(self) -> None:
         self.objects: List[Dict[str, Any]] = []
         self.by_id: Dict[str, Dict[str, Any]] = {}
+        self.vm_disk_facts: Dict[str, Dict[str, str]] = {
+            # One VM with two virtual disks under per-instance (wildcard) keys;
+            # every other VM of the estate holds none.
+            "vm-3001": {"virtualDisk:scsi0:0|datastore": "ds-harbor-31",
+                        "virtualDisk:scsi0:1|datastore": "ds-harbor-32"},
+        }
         self.children: Dict[str, List[str]] = {}
         self.parents: Dict[str, List[str]] = {}
         self.stat_keys: Dict[str, List[str]] = {}
@@ -1283,6 +1342,9 @@ class FixtureServer:
         self._internal_ids = {value: key for key, value in self._public_ids.items()}
         self.history_calls = 0
         self.throttle_served = False
+        # A live quirk: for a midnight-to-midnight window the server sometimes
+        # answers ONE extra sample stamped end + 59999 ms, off the grid.
+        self.extra_end_sample = False
 
     def handle(self, method: str, path: str, query: Any = None, body: Any = None) -> Any:
         """Public IDs are stable UUIDs, matching the frozen CSV schema. Named aliases
@@ -1317,6 +1379,7 @@ class FixtureServer:
             "GET /adapterkinds": self._adapter_kinds,
             "GET /adapters": self._adapters,
             "GET /resources": self._search,
+            "GET /resources/stats": self._stats_get,
             "POST /resources/query": self._search,
             "POST /resources/bulk/relationships": self._bulk_relationships,
             "POST /resources/stats/latest/query": self._stats_latest_many,
@@ -1433,7 +1496,8 @@ class FixtureServer:
         if tail == ["relationships"]:
             return self._relationships(identifier, query)
         if tail == ["statkeys"]:
-            return {key: [{"key": key}] for key in _stat_keys_for(self.world, obj)}
+            # The real answer: one wrapper key, entries carry the key alone, instanced keys in full.
+            return {"stat-key": [{"key": key} for key in _stat_keys_for(self.world, obj)]}
         if tail == ["properties"]:
             return self._properties_one(obj)
         if tail == ["stats", "latest"]:
@@ -1446,12 +1510,18 @@ class FixtureServer:
         rows = []
         for entry in _PROPERTIES.get(f"{obj['adapterKindKey']}/{obj['resourceKindKey']}", []):
             value, _kind = _property_value(obj, entry["key"])
-            rows.append({"name": entry["key"], "value": "" if value is None else value})
+            # The real GET envelope carries every value as a string; the
+            # numeric kind travels in the latest-property query's "data".
+            rows.append({"name": entry["key"], "value": "" if value is None else str(value)})
         for key in _VM_INVENTORY_KEYS:
             found = _inventory_property(self.world, obj, key)
             if found is not None:
-                rows.append({"name": key, "value": "" if found[0] is None else found[0]})
-        return rows
+                rows.append({"name": key, "value": "" if found[0] is None else str(found[0])})
+        # The estate's per-instance (wildcard) keys: virtual disks under
+        # "virtualDisk:<instance>|datastore" for the VMs that hold any.
+        for key, value in getattr(self.world, "vm_disk_facts", {}).get(obj["identifier"], {}).items():
+            rows.append({"name": key, "value": "" if value is None else str(value)})
+        return {"property": rows, "resourceId": obj["identifier"]}
 
     def _paged(self, rows: List[Any], query) -> Dict[str, Any]:
         page = int(query.get("page", 0) or 0)
@@ -1587,58 +1657,94 @@ class FixtureServer:
                     listed.append({"key": key, "values": [sample]})
                 values.append({"objectId": identifier, "property-list": listed})
                 continue
-            # The real answer: one plain string per sample, parallel timestamps.
-            # A value the estate holds as null or a number travels as its string.
-            values.append({
-                "resourceId": identifier,
-                "property-contents": {
-                    "property-content": [
-                        {"statKey": key, "timestamps": [EPOCH_MS],
-                         "values": ["" if value is None else str(value)]}
-                        for key, value, _kind in found
-                    ]
-                },
-            })
+            # The real answer: one entry per property with parallel timestamps. A
+            # numeric property carries flat "data" floats and no "values"; a string
+            # property carries "values" and no "data". A null value travels as "".
+            contents = []
+            for key, value, kind in found:
+                entry: Dict[str, Any] = {"statKey": key, "timestamps": [EPOCH_MS]}
+                if kind == "number":
+                    entry["data"] = [float(value)]
+                else:
+                    entry["values"] = ["" if value is None else str(value)]
+                contents.append(entry)
+            values.append({"resourceId": identifier,
+                           "property-contents": {"property-content": contents}})
         return {"values": values}
 
+    def _stats_rows(self, ids, keys, begin, end, rollup, unit="MINUTES", quantifier=1):
+        """The real history answer, shared by ``GET /resources/stats`` and the POST query."""
+        values = []
+        for identifier in ids:
+            obj = _object_by_id(self.world, identifier)
+            if obj is None:
+                continue
+            if identifier == "vm-0006":
+                raise FixtureError(500, "Internal Server Error")
+            facts = getattr(self.world, "vm_facts", {}).get(identifier)
+            if facts and facts.get("summary|runtime|powerState") == "Powered Off":
+                # The captured powered-off answer is a 200 with no values at all.
+                continue
+            available = _stat_keys_for(self.world, obj)
+            stats = []
+            for key in keys:
+                if key not in available:
+                    continue
+                stamps, data, actual, _gap, unit, unit_seconds = _series(identifier, key, begin, end,
+                                                                         unit, quantifier)
+                if not stamps:
+                    continue
+                # The rolled stats report their cadence as an intervalUnit object: the
+                # collected spacing counted in the reported unit, never a bare number.
+                stats.append({
+                    "statKey": {"key": key},
+                    "timestamps": stamps,
+                    "data": data,
+                    "rollUpType": rollup,
+                    "intervalUnit": {"intervalType": unit,
+                                     "quantifier": max(1, actual // (unit_seconds * 1000))},
+                })
+                if (self.extra_end_sample and end - begin == 86400000
+                        and begin % 86400000 == 0):
+                    # The captured quirk: one stray sample past the window end,
+                    # 59999 ms into the next day and off the 5-minute grid.
+                    stats[-1]["timestamps"].append(end + 59999)
+                    stats[-1]["data"].append(_value_for(key, end + 59999))
+            if stats:
+                values.append({"resourceId": identifier, "stat-list": {"stat": stats}})
+        return {"values": values}
+
+    def _stats_get(self, query, body) -> Any:
+        ids = query.get("resourceId") or []
+        ids = [ids] if isinstance(ids, str) else list(ids)
+        keys = query.get("statKey") or []
+        keys = [keys] if isinstance(keys, str) else list(keys)
+        end = int(query.get("end", EPOCH_MS) or EPOCH_MS)
+        begin = int(query.get("begin", end - 86400000) or end - 86400000)
+        for identifier in ids:
+            if _object_by_id(self.world, identifier) is None:
+                # GET answers an unknown resource with 404; the POST query ignores it.
+                raise FixtureError(404, f"The Resources {identifier} were not found.")
+        return self._stats_rows(ids, keys, begin, end, str(query.get("rollUpType", "NONE")),
+                                str(query.get("intervalType", "MINUTES") or "MINUTES"),
+                                int(query.get("intervalQuantifier", 1) or 1))
+
     def _stats_query(self, query, body) -> Any:
+        if len(body.get("resourceId") or []) > 1000:
+            # The captured hard cap: 1000 resourceIds per POST query and no more.
+            raise FixtureError(
+                422, 'Unable to process request due to semantically erroneous data in type "resourceId".',
+                None, {"moreInformation": [{"name": "Error", "value": "More than 1000 resourceId are provided."}]})
         self.history_calls += 1
         if self.history_calls == THROTTLED_CALL_INDEX and not self.throttle_served:
             self.throttle_served = True
             raise FixtureError(429, "Too Many Requests", {"Retry-After": "1"})
         end = int(body.get("end", EPOCH_MS) or EPOCH_MS)
         begin = int(body.get("begin", end - 86400000) or end - 86400000)
-        rollup = body.get("rollUpType", "NONE")
-        interval_unit = body.get("intervalType", "MINUTES")
-        keys = body.get("statKey") or []
-        values = []
-        for identifier in body.get("resourceId") or []:
-            obj = _object_by_id(self.world, identifier)
-            if obj is None:
-                continue
-            if identifier == "vm-0006":
-                raise FixtureError(500, "Internal Server Error")
-            available = _stat_keys_for(self.world, obj)
-            stats = []
-            for key in keys:
-                if key not in available:
-                    continue
-                stamps, data, actual, _gap, unit, _unit_seconds = _series(identifier, key, begin, end)
-                if not stamps:
-                    continue
-                entry: Dict[str, Any] = {
-                    "statKey": {"key": key},
-                    "timestamps": stamps,
-                    "data": data,
-                    "rollUpType": rollup,
-                    "intervalUnit": unit if rollup == "NONE" else interval_unit,
-                }
-                if rollup != "NONE":
-                    entry["intervalQuantifier"] = actual // 1000
-                stats.append(entry)
-            if stats:
-                values.append({"resourceId": identifier, "stat-list": {"stat": stats}})
-        return {"values": values}
+        return self._stats_rows(body.get("resourceId") or [], body.get("statKey") or [],
+                                begin, end, body.get("rollUpType", "NONE"),
+                                str(body.get("intervalType", "MINUTES") or "MINUTES"),
+                                int(body.get("intervalQuantifier", 1) or 1))
 
     def _walk(self, root: str, upward: bool, depth: int) -> List[Dict[str, Any]]:
         rows: List[Dict[str, Any]] = []

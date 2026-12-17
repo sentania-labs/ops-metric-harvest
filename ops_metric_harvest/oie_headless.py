@@ -20,6 +20,7 @@ import re
 from typing import Callable, Dict, List, Optional, Tuple
 
 from .client import OpsClient, OpsClientError, SessionExpiredError
+from .engine import decode_latest_property
 from .oie_csv import TableWriter, format_timestamp, guard_text
 from .oie_scope import (Membership, RelationshipFailure, ScopeResult, cross_check_lines,
                         failure_line, resolve_scope)
@@ -258,8 +259,9 @@ def properties_latest(client: OpsClient, resource_ids: List[str], keys,
     Both response shapes are accepted: the API's ``objectId`` with
     ``property-list`` entries of ``key`` and ``values``, and the reference
     script's ``resourceId`` with ``property-contents.property-content`` entries
-    of ``statKey`` and ``values``. IDs the response does not mention, and keys
-    it omits, are simply absent.
+    of ``statKey``, parallel ``timestamps`` and ``values`` strings or ``data``
+    floats. IDs the response does not mention, and keys it omits, are simply
+    absent.
     """
     values: Dict[str, dict] = {}
     keys = list(keys)
@@ -272,26 +274,14 @@ def properties_latest(client: OpsClient, resource_ids: List[str], keys,
             if resource_id is None:
                 continue
             found = values.setdefault(resource_id, {})
-            entries = [(prop.get("key"), prop.get("values"))
-                       for prop in row.get("property-list", []) or []]
-            entries += [(prop.get("statKey"), prop.get("values"))
+            entries = [(prop.get("key"), prop) for prop in row.get("property-list", []) or []]
+            entries += [(prop.get("statKey"), prop)
                         for prop in ((row.get("property-contents") or {})
                                      .get("property-content", []) or [])]
-            for key, samples in entries:
+            for key, prop in entries:
                 if key is None:
                     continue
-                samples = samples or []
-                if not samples:
-                    found[key] = None
-                    continue
-                sample = samples[-1]
-                if not isinstance(sample, dict):
-                    # A plain-string sample is the value itself; a null sample
-                    # carries no value and the key stays null.
-                    found[key] = sample if isinstance(sample, str) else None
-                    continue
-                carried = sample.get("data", sample.get("values", [None]))
-                found[key] = carried[-1] if carried else None
+                found[key] = decode_latest_property(prop)[0]
     return values
 
 
@@ -512,7 +502,9 @@ class ScopeTables:
 def walk_scope(client: OpsClient, clusters: List[ClusterRow],
                cluster_payloads: Dict[str, dict], directory: str, *,
                max_depth: int = CLUSTER_MAX_DEPTH,
-               should_stop: Optional[Callable[[], bool]] = None) -> dict:
+               should_stop: Optional[Callable[[], bool]] = None,
+               tables_directory: Optional[str] = None,
+               crosswalk_name: str = "vm-crosswalk.csv") -> dict:
     """Walk every selected cluster, write the scope files and the crosswalk.
 
     Two phases keep the output independent of the order the clusters were
@@ -520,6 +512,10 @@ def walk_scope(client: OpsClient, clusters: List[ClusterRow],
     searched for by property - and only those no observed walk already holds.
     An observed host therefore always beats an inferred one, whatever the
     selection order. Datastores end the walk; nothing here fetches metrics.
+
+    ``tables_directory`` places relationships.csv and roots.csv somewhere
+    other than the crosswalk's folder (a run keeps them in its own run
+    folder); the crosswalk and provenance always stay in ``directory``.
     """
     adapters = client.list_adapter_instances()
     vmware = vmware_instances(client)
@@ -575,7 +571,7 @@ def walk_scope(client: OpsClient, clusters: List[ClusterRow],
             for vm, host in ((first, second), (second, first)):
                 if kinds.get(vm) == VM_KIND and kinds.get(host) == HOST_KIND:
                     observed_hosts.setdefault(vm, set()).add(scope.objects[host]["name"])
-    tables = ScopeTables(directory)
+    tables = ScopeTables(tables_directory or directory)
     crosswalk: List[dict] = []
     seen_vms: set = set()
     inferred_hosts: List[dict] = []
@@ -618,7 +614,7 @@ def walk_scope(client: OpsClient, clusters: List[ClusterRow],
     for cluster in ordered:
         scopes[cluster.resource_id].write_csv(tables)
     counts = tables.close()
-    crosswalk_path = write_crosswalk(directory, crosswalk)
+    crosswalk_path = write_crosswalk(directory, crosswalk, path_name=crosswalk_name)
     status = "CANCELLED" if any(s.cancelled for s in scopes.values()) else (
         "COMPLETE" if all(s.complete for s in scopes.values()) else "PARTIAL")
     details = [f"Relationship query failed: {f.object_id} ({f.relationship}, {f.detail})"
@@ -626,18 +622,61 @@ def walk_scope(client: OpsClient, clusters: List[ClusterRow],
     details += [line for s in scopes.values() for line in cross_check_lines(s.cross_checks)]
     failed_clusters = [cluster.label for cluster in ordered
                        if not scopes[cluster.resource_id].complete]
+    # What a batch fetch needs to plan from: one entry per kept object, whatever
+    # scope saw it first. The details also feed objects.csv: the source, the
+    # identifiers and the data status come from the payloads the walk already
+    # holds (ScopeResult.raw) - no new request - and a selected cluster is the
+    # walk's chosen root, "picked"; everything else is "found_under".
+    kept: Dict[str, dict] = {}
+    for scope in scopes.values():
+        for resource_id, obj in scope.objects.items():
+            kept[resource_id] = obj
+    raw_by_id: Dict[str, dict] = {}
+    for scope in scopes.values():
+        for resource_id, payload in scope.raw.items():
+            raw_by_id.setdefault(resource_id, payload)
+    picked = {cluster.resource_id for cluster in clusters}
+    object_details = []
+    for resource_id, obj in sorted(kept.items()):
+        payload = raw_by_id.get(resource_id) or {}
+        source_id = vcenter_reporter(payload, vmware)
+        states = payload.get("resourceStatusStates") or []
+        object_details.append({
+            "id": resource_id, "name": obj["name"],
+            "adapter_kind": obj["adapterKind"], "kind": obj["resourceKind"],
+            "kind_name": "",
+            "source_id": source_id,
+            "source_name": adapters.get(source_id, "") if source_id else "",
+            "selected_as": "picked" if resource_id in picked else "found_under",
+            "identifiers": (payload.get("resourceKey") or {}).get("resourceIdentifiers") or [],
+            "data_status": ", ".join(state.get("resourceStatus") or state.get("dataState", "")
+                                     for state in states),
+        })
+    # Every omitted kind, aggregated across the scopes: the same line the
+    # desktop export writes, so the read-me can list them.
+    tally: Dict[tuple, int] = {}
+    for scope in scopes.values():
+        for o in scope.omitted_kinds:
+            key = (o.adapter_kind, o.resource_kind, o.depth)
+            tally[key] = tally.get(key, 0) + o.count
+    omitted_kinds = [f"{adapter}/{kind} at depth {depth}: {count}"
+                     for (adapter, kind, depth), count in sorted(tally.items())]
     return {"scope_status": status, "scope_details": details,
             "failed_clusters": failed_clusters, "scope_files": counts,
             "crosswalk": crosswalk_path, "inferred_hosts": inferred_hosts,
             "not_existing": not_existing,
+            "omitted_kinds": omitted_kinds,
             "objects": sorted({resource_id for scope in scopes.values()
                                for resource_id in scope.objects}),
+            "object_details": object_details,
             "crosswalk_rows": len(crosswalk)}
 
 
-def write_crosswalk(directory: str, rows: List[dict]) -> str:
-    """Write vm-crosswalk.csv beside the scope files; returns its path."""
-    path = os.path.join(directory, "vm-crosswalk.csv")
+def write_crosswalk(directory: str, rows: List[dict], path_name: str = "vm-crosswalk.csv") -> str:
+    """Write the vm-crosswalk table; returns its path. ``path_name`` lets a
+    run name the file for itself (``STEM.vm-crosswalk.csv``) beside the
+    scope command's plain ``vm-crosswalk.csv``."""
+    path = os.path.join(directory, path_name)
     writer = TableWriter("vm-crosswalk.csv", path)
     for row in rows:
         writer.write(**row)
@@ -645,9 +684,11 @@ def write_crosswalk(directory: str, rows: List[dict]) -> str:
     return path
 
 
-def write_provenance(directory: str, provenance: dict) -> str:
-    """Write the scope's provenance record; returns its path."""
-    path = os.path.join(directory, "provenance.json")
+def write_provenance(directory: str, provenance: dict,
+                     file_name: str = "provenance.json") -> str:
+    """Write the scope's provenance record; returns its path. ``file_name``
+    lets a run name the record for itself (``STEM.provenance.json``)."""
+    path = os.path.join(directory, file_name)
     with open(path, "w", encoding="utf-8") as handle:
         json.dump(provenance, handle, indent=2, sort_keys=True)
         handle.write("\n")

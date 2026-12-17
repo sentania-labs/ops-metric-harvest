@@ -63,6 +63,19 @@ class SessionExpiredError(OpsAuthError):
         self.at = at if at is not None else time.time()
 
 
+def normalize_server(server: str) -> str:
+    """The canonical form of a --server argument: stripped, no trailing
+    slash, no /suite-api/api suffix, https:// scheme added when none is
+    given. The client and the resume's plan comparison share it, so the
+    same command line always matches."""
+    server_clean = server.strip().rstrip("/")
+    if server_clean.endswith("/suite-api/api"):
+        server_clean = server_clean[:-len("/suite-api/api")].rstrip("/")
+    if not server_clean.startswith(("http://", "https://")):
+        server_clean = "https://" + server_clean
+    return server_clean
+
+
 def _make_ssl_context(verify: bool, ca_bundle: Optional[str]) -> ssl.SSLContext:
     """Native trust store (truststore), plus an optional CA file."""
     if not verify:
@@ -92,11 +105,7 @@ class OpsClient:
         if not server:
             raise ValueError("Server FQDN or IP is required")
 
-        server_clean = server.strip().rstrip("/")
-        if server_clean.endswith("/suite-api/api"):
-            server_clean = server_clean[:-len("/suite-api/api")].rstrip("/")
-        if not server_clean.startswith(("http://", "https://")):
-            server_clean = "https://" + server_clean
+        server_clean = normalize_server(server)
         self.server = server_clean
         self.base_url = server_clean.rstrip("/") + "/suite-api/api"
         self.verify = verify
@@ -119,6 +128,9 @@ class OpsClient:
         self.on_session_expired: Optional[Callable[[SessionExpiredError], None]] = None
         self._clock: Callable[[], float] = time.time
         self._secrets: List[str] = []
+        # Every token this client has held, retired ones included: a second
+        # sign-in must not stop the redaction from covering the first.
+        self._retired_tokens: List[str] = []
 
         # SSL context
         self.trust = "not verified" if not verify else ("system trust store and CA file" if ca_bundle else "system trust store")
@@ -137,17 +149,31 @@ class OpsClient:
             self.set_token(token)
 
     def set_token(self, token: str) -> None:
-        """Set or update the authorization token."""
-        self.token = token.strip()
+        """Set or update the authorization token.
+
+        The token being replaced is retired, not forgotten: the redaction
+        keeps covering every token this client has ever held, so exception
+        text from after a re-sign-in cannot echo the earlier one.
+        """
+        token = token.strip()
+        old = self.token
+        if old and old != token and old not in self._retired_tokens:
+            self._retired_tokens.append(old)
+        self.token = token
         self.headers["Authorization"] = f"{self.token_prefix} {self.token}"
 
     def _redact(self, text: str) -> str:
-        """Redact tokens, passwords, and sensitive headers from strings."""
+        """Redact tokens, passwords, and sensitive headers from strings.
+
+        Every token the client has ever held - the current one and every
+        retired one - is redacted, as are the secrets from the sign-in.
+        """
         if not text:
             return ""
         redacted = text
-        if self.token:
-            redacted = redacted.replace(self.token, "[REDACTED_TOKEN]")
+        for held in [self.token] + self._retired_tokens:
+            if held:
+                redacted = redacted.replace(held, "[REDACTED_TOKEN]")
         for secret in self._secrets:
             if secret:
                 redacted = redacted.replace(secret, "[REDACTED]")

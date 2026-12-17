@@ -21,6 +21,11 @@ from . import oie_contract as c
 #: First characters that make a spreadsheet read a cell as a formula.
 FORMULA_LEADERS = ("=", "+", "-", "@", "\t", "\r")
 
+#: A text that is a plain number: optional leading minus, digits, optional
+#: ``.digits``, optional exponent. A spreadsheet reads it as a number either
+#: way, so the formula guard stands down for it (the live "-1.0" bug).
+_PLAIN_NUMBER = re.compile(r"-?\d+(\.\d+)?([eE][+-]?\d+)?", re.ASCII)
+
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", re.ASCII)
 _TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z", re.ASCII)
@@ -79,8 +84,12 @@ def format_number(value: Any) -> str:
 
 
 def guard_text(text: str) -> str:
-    """Prefix an apostrophe when a spreadsheet would read the text as a formula."""
-    if text and text[0] in FORMULA_LEADERS:
+    """Prefix an apostrophe when a spreadsheet would read the text as a formula.
+
+    A text that is a plain number keeps its leading minus: the spreadsheet
+    reads ``-1.0`` as the number it is, not as a formula.
+    """
+    if text and text[0] in FORMULA_LEADERS and not _PLAIN_NUMBER.fullmatch(text):
         return "'" + text
     return text
 
@@ -280,8 +289,13 @@ def format_row(file_name: str, row: Mapping[str, Any]) -> List[str]:
         kind_name, required = specs[column]
         value = row.get(column)
         if value is None:
-            if column == "conflict" or (column == "conflicts" and file_name == "coverage.csv"):
+            if column == "conflict":
                 cells.append("0")
+                continue
+            if column == "conflicts" and file_name == "coverage.csv":
+                # A property row leaves every metric-only column empty; the
+                # fill applies to metric rows only.
+                cells.append("" if row.get("field_type") == "property" else "0")
                 continue
             if required:
                 raise ValueError(f"{file_name} {column}: required value missing")
@@ -316,6 +330,7 @@ def _check_row(file_name: str, cells: Mapping[str, str]) -> None:
                 "requested_interval_seconds",
                 "actual_interval_seconds",
                 "largest_gap_seconds",
+                "conflicts",
             ):
                 if cells[column]:
                     raise ValueError(f"coverage.csv {column}: expected empty on a property row")
@@ -395,11 +410,17 @@ class TableWriter:
             self._buffered = 0
 
     def close(self) -> str:
-        """Flush and close; returns the SHA-256 of the file."""
+        """Flush and close; returns the SHA-256 of the file.
+
+        The handle closes even when the flush raises: cleanup must always be
+        able to delete the file, which Windows forbids while a handle is open.
+        """
         if self._handle is not None:
-            self._flush()
-            self._handle.close()
-            self._handle = None
+            try:
+                self._flush()
+            finally:
+                self._handle.close()
+                self._handle = None
         return self._sha.hexdigest()
 
 
@@ -455,7 +476,9 @@ def _check_cell(file_name: str, column: str, kind: str, text: str, cells: Mappin
         if text.startswith(FORMULA_LEADERS) or text.lstrip().startswith(FORMULA_LEADERS):
             return "cannot export text starting with a spreadsheet formula character"
     if _guarded(file_name, column) and text[0] in FORMULA_LEADERS:
-        return "starts with a formula character and has no leading apostrophe"
+        # A plain number keeps its leading minus; anything else needs the guard.
+        if not _PLAIN_NUMBER.fullmatch(text):
+            return "starts with a formula character and has no leading apostrophe"
     return None
 
 
@@ -475,28 +498,38 @@ def validate_csv_file(path: str, file_name: Optional[str] = None) -> int:
         head = raw.read(3)
     if head == b"\xef\xbb\xbf":
         raise ValueError(f"{name}: starts with a byte-order mark")
+    # A long property value writes fine but the csv module's default field
+    # limit (128KiB) refuses to read it back. Raise the limit for this read
+    # only - 4,000,000 characters at the widest four UTF-8 bytes each - and
+    # restore the process default afterwards.
+    limit = csv.field_size_limit()
+    if limit < 16_000_000:
+        csv.field_size_limit(16_000_000)
     rows = 0
-    with open(path, "r", encoding="utf-8", newline="") as handle:
-        reader = csv.reader(handle, strict=True)
-        header = next(reader, None)
-        if header != columns:
-            raise ValueError(f"{name}: header is {header}, expected {columns}")
-        for cells in reader:
-            line = reader.line_num
-            if len(cells) != len(columns):
-                raise ValueError(f"{name} line {line}: {len(cells)} cells, expected {len(columns)}")
-            by_column = dict(zip(columns, cells))
-            for column, (kind, required) in specs.items():
-                text = by_column[column]
-                if text == "" and required:
-                    raise ValueError(f"{name} line {line} {column}: required value missing")
-                problem = _check_cell(name, column, kind, text, by_column)
-                if problem:
-                    raise ValueError(f"{name} line {line} {column}: {problem}")
-            try:
-                _check_row(name, by_column)
-            except ValueError as error:
-                raise ValueError(f"line {line}: {error}") from None
-            rows += 1
+    try:
+        with open(path, "r", encoding="utf-8", newline="") as handle:
+            reader = csv.reader(handle, strict=True)
+            header = next(reader, None)
+            if header != columns:
+                raise ValueError(f"{name}: header is {header}, expected {columns}")
+            for cells in reader:
+                line = reader.line_num
+                if len(cells) != len(columns):
+                    raise ValueError(f"{name} line {line}: {len(cells)} cells, expected {len(columns)}")
+                by_column = dict(zip(columns, cells))
+                for column, (kind, required) in specs.items():
+                    text = by_column[column]
+                    if text == "" and required:
+                        raise ValueError(f"{name} line {line} {column}: required value missing")
+                    problem = _check_cell(name, column, kind, text, by_column)
+                    if problem:
+                        raise ValueError(f"{name} line {line} {column}: {problem}")
+                try:
+                    _check_row(name, by_column)
+                except ValueError as error:
+                    raise ValueError(f"line {line}: {error}") from None
+                rows += 1
+    finally:
+        csv.field_size_limit(limit)
     return rows
 

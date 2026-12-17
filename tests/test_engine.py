@@ -9,7 +9,7 @@ from uuid import UUID
 import pytest
 
 from ops_metric_harvest.session import Session
-from ops_metric_harvest.engine import Inventory, ExportPlan, export_object, metric_samples
+from ops_metric_harvest.engine import Inventory, ExportPlan, export_object, metric_samples, history, properties
 from ops_metric_harvest.oie_fixtures import EPOCH_MS
 from ops_metric_harvest.oie_csv import validate_csv_file
 from tests.fixtures.oie_http import serve_fixture
@@ -159,6 +159,184 @@ def test_uuid_identity_roundtrip_and_non_vmware_kind(connected):
     metrics, props, error = inv.fields(obj)
     assert error is None
     assert metrics and props
+
+
+def test_field_discovery_reads_the_real_statkeys_wrapper(connected):
+    session, _, _, _ = connected
+    inv = Inventory(session.client)
+    obj = next(o for o in inv.search('web-04') if o['resourceKey']['resourceKindKey'] == 'VirtualMachine')
+    metrics, _props, error = inv.fields(obj)
+    assert error is None
+    by_key = {m['key']: m for m in metrics}
+    # The wrapper decodes to real keys: the literal 'stat-key' is never a field, and
+    # a full instance key with colon and spaces survives discovery and fetches.
+    assert 'stat-key' not in by_key
+    full = 'virtualDisk:Aggregate of all instances|commandsAveraged_average'
+    group = by_key['virtualDisk:*|commandsAveraged_average']
+    assert group['keys'] == [full] and group['instances'] == ['Aggregate of all instances']
+    stats = history(session.client, obj, full, EPOCH_MS - 3600000, EPOCH_MS, 'NONE', None)
+    assert stats and all(len(stat['timestamps']) for stat in stats)
+
+
+def test_a_malformed_statkeys_answer_fails_field_discovery(connected):
+    session, _, _, control = connected
+    inv = Inventory(session.client)
+    obj = next(o for o in inv.search('web-04') if o['resourceKey']['resourceKindKey'] == 'VirtualMachine')
+    for malformed in ({'not': 'a wrapper'}, [None, {}], {'stat-key': [{'nope': 1}]}):
+        control['override'] = (lambda method, path, body: path.endswith('/statkeys') and path.startswith('/resources/'),
+                               malformed)
+        metrics, props, error = inv.fields(obj)
+        assert error is not None and not metrics and not props, malformed
+
+
+def test_property_fields_reads_the_real_envelope(connected):
+    session, _, _, _ = connected
+    inv = Inventory(session.client)
+    obj = next(o for o in inv.search('web-01') if o['resourceKey']['resourceKindKey'] == 'VirtualMachine')
+    metrics, props, error = inv.fields(obj)
+    # The {"property": [...], "resourceId"} envelope decodes without crashing.
+    assert error is None and props
+    by_key = {p['key']: p for p in props}
+    assert by_key['summary|guest|fullName']['value'] == 'Ubuntu 22.04.3 LTS'
+
+
+def test_latest_properties_write_strings_and_numbers_alike(connected):
+    session, _, _, _ = connected
+    obj = Inventory(session.client).search('web-01')[0]
+    got = properties(session.client, obj, ['summary|guest|fullName', 'config|hardware|numVirtualPhysDisk'])
+    # The real answer: the string property carries "values", the numeric one
+    # carries flat "data" floats. Both write their value and its timestamp.
+    assert got['summary|guest|fullName'] == ('Ubuntu 22.04.3 LTS', EPOCH_MS)
+    assert got['config|hardware|numVirtualPhysDisk'] == (2.0, EPOCH_MS)
+
+
+def test_stat_interval_seconds_reads_the_nested_interval_unit():
+    from ops_metric_harvest.engine import stat_interval_seconds
+    assert stat_interval_seconds({'intervalUnit': {'intervalType': 'MINUTES', 'quantifier': 5}}) == 300
+    assert stat_interval_seconds({'intervalUnit': {'intervalType': 'HOURS', 'quantifier': 1}}) == 3600
+    assert stat_interval_seconds({'intervalUnit': {'intervalType': 'DAYS', 'quantifier': 1}}) == 86400
+    # The older flat shape: a unit string whose quantifier counts that unit.
+    assert stat_interval_seconds({'intervalUnit': 'MINUTES', 'intervalQuantifier': 5}) == 300
+    assert stat_interval_seconds({'intervalUnit': 'HOURS', 'intervalQuantifier': 2}) == 7200
+    assert stat_interval_seconds({'intervalUnit': 'BOGUS', 'intervalQuantifier': 5}) is None
+    assert stat_interval_seconds({'rollUpType': 'NONE'}) is None
+
+
+def test_a_requested_cadence_goes_out_in_the_real_interval_vocabulary():
+    from ops_metric_harvest.engine import request_interval
+    assert request_interval(300) == ('MINUTES', 5)
+    assert request_interval(60) == ('MINUTES', 1)
+    assert request_interval(3600) == ('HOURS', 1)
+    assert request_interval(86400) == ('DAYS', 1)
+    assert request_interval(45) == ('SECONDS', 45)
+
+
+@pytest.mark.parametrize('interval, unit, quantifier', [(300, 'MINUTES', 5), (3600, 'HOURS', 1),
+                                                        (86400, 'DAYS', 1)])
+def test_the_rolled_request_sends_the_real_interval_fields_and_the_exact_key(connected, tmp_path,
+                                                                             interval, unit, quantifier):
+    session, _, _, control = connected
+    bodies = []
+    control['bodies'] = bodies
+    inv = Inventory(session.client)
+    obj = next(o for o in inv.search('web-01') if o['resourceKey']['resourceKindKey'] == 'VirtualMachine')
+    key = 'virtualDisk:Aggregate of all instances|commandsAveraged_average'
+    plan = ExportPlan(obj, ({'key': key, 'name': 'Virtual Disk Commands Averaged', 'unit': 'number/sec',
+                             'keys': [key], 'instances': ['Aggregate of all instances'], 'latest': {}},),
+                      (), EPOCH_MS - 86400000, EPOCH_MS, 'AVG', interval, str(tmp_path), 'interval')
+    result, _detail = export_object(session.client, plan)
+    assert result.status == 'COMPLETE'
+    # The request carries the cadence as intervalType/intervalQuantifier in the
+    # real vocabulary, and the stat key exactly as given, colon and spaces intact.
+    assert bodies
+    for body in bodies:
+        assert body['intervalType'] == unit and body['intervalQuantifier'] == quantifier
+        assert body['statKey'] == [key]
+
+
+def test_rolled_metrics_carry_the_interval_from_the_response(connected, tmp_path):
+    session, _, _, _ = connected
+    inv = Inventory(session.client)
+    obj = next(o for o in inv.search('web-01') if o['resourceKey']['resourceKindKey'] == 'VirtualMachine')
+    metric = next(m for m in inv.fields(obj)[0] if m['key'] == 'cpu|usage_average')
+    plan = ExportPlan(obj, (metric,), (), EPOCH_MS - 86400000, EPOCH_MS, 'AVG', 300,
+                      str(tmp_path), 'rolled')
+    result, _detail = export_object(session.client, plan)
+    metrics = read_zip(result)['metrics.csv']
+    # A rolled export never writes a blank interval: the response's own
+    # intervalUnit object says MINUTES 5, which is 300 seconds.
+    assert metrics and {r['interval_seconds'] for r in metrics} == {'300'}
+
+
+def test_the_old_statkeys_map_shape_still_decodes(connected):
+    session, _, _, control = connected
+    control['shapes'] = {'statkeys'}
+    inv = Inventory(session.client)
+    obj = next(o for o in inv.search('web-01') if o['resourceKey']['resourceKindKey'] == 'VirtualMachine')
+    metrics, props, error = inv.fields(obj)
+    assert error is None
+    by_key = {m['key']: m for m in metrics}
+    assert 'cpu|usage_average' in by_key
+    full = 'virtualDisk:Aggregate of all instances|commandsAveraged_average'
+    group = by_key['virtualDisk:*|commandsAveraged_average']
+    assert group['keys'] == [full] and group['instances'] == ['Aggregate of all instances']
+    control['shapes'] = set()
+
+
+def test_flat_rollup_metadata_writes_the_unit_times_the_quantifier(connected, tmp_path):
+    session, _, _, control = connected
+    inv = Inventory(session.client)
+    obj = next(o for o in inv.search('web-01') if o['resourceKey']['resourceKindKey'] == 'VirtualMachine')
+    control['override'] = (
+        lambda method, path, body: path == '/resources/stats/query',
+        {'values': [{'resourceId': obj['identifier'], 'stat-list': {'stat': [
+            {'statKey': {'key': 'cpu|usage_average'}, 'timestamps': [EPOCH_MS - 1],
+             'data': [17.5], 'rollUpType': 'AVG',
+             'intervalUnit': 'MINUTES', 'intervalQuantifier': 5}]}}]})
+    metric = next(m for m in inv.fields(obj)[0] if m['key'] == 'cpu|usage_average')
+    plan = ExportPlan(obj, (metric,), (), EPOCH_MS - 3600000, EPOCH_MS, 'AVG', 300,
+                      str(tmp_path), 'flat')
+    result, _detail = export_object(session.client, plan)
+    metrics = read_zip(result)['metrics.csv']
+    # The older flat metadata counts its quantifier in the unit it names:
+    # MINUTES 5 is 300 seconds, never the bare 5.
+    assert metrics and {r['interval_seconds'] for r in metrics} == {'300'}
+
+
+def test_a_get_properties_reply_without_the_envelope_fails_field_load(connected):
+    session, _, _, control = connected
+    inv = Inventory(session.client)
+    obj = next(o for o in inv.search('web-01') if o['resourceKey']['resourceKindKey'] == 'VirtualMachine')
+    control['override'] = (lambda method, path, body: path.endswith('/properties') and not path.startswith('/adapterkinds'),
+                           {'unexpected': []})
+    metrics, props, error = inv.fields(obj)
+    # A reply that is neither the envelope nor a bare list is a field-load
+    # error, never a silently emptied table.
+    assert error is not None and not props
+    control['override'] = None
+
+
+def test_a_mixed_host_answer_writes_a_string_row_and_a_number_row(connected, tmp_path):
+    session, _, _, _ = connected
+    inv = Inventory(session.client)
+    obj = next(o for o in inv.search('esx-harbor') if o['resourceKey']['resourceKindKey'] == 'HostSystem')
+    _metrics, props, error = inv.fields(obj)
+    assert error is None
+    by_key = {p['key']: p for p in props}
+    assert 'sys|shortVersion' in by_key and 'summary|numCpuCore' in by_key
+    plan = ExportPlan(obj, (), (by_key['sys|shortVersion'], by_key['summary|numCpuCore']),
+                      EPOCH_MS - 86400000, EPOCH_MS, 'NONE', None, str(tmp_path), 'host')
+    result, _detail = export_object(session.client, plan)
+    rows = read_zip(result)
+    by = {r['property_key']: r for r in rows['properties.csv']}
+    assert by['sys|shortVersion']['value'] == '9.1.0'
+    assert by['sys|shortVersion']['value_kind'] == 'text'
+    assert by['summary|numCpuCore']['value'] == '16.0'
+    assert by['summary|numCpuCore']['value_kind'] == 'number'
+    # Each row carries its own timestamp, and both pairs return.
+    assert all(r['source_timestamp'] for r in rows['properties.csv'])
+    assert {r['field_key']: r['outcome'] for r in rows['coverage.csv']} == {
+        'sys|shortVersion': 'returned', 'summary|numCpuCore': 'returned'}
 
 
 def test_samples_deduplicate_trim_and_keep_conflicts():

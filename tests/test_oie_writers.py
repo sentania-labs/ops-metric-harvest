@@ -167,6 +167,19 @@ def test_guard_prefixes_every_formula_leader(lead):
     assert guard_text("safe" + lead) == "safe" + lead
 
 
+def test_a_plain_number_keeps_its_leading_minus():
+    """Live bug: the API answered the string "-1.0" and the guard wrote
+    "'-1.0". A text that is a plain number - optional leading minus, digits,
+    optional .digits, optional exponent - is written as it is; anything else
+    that starts with a formula leader stays guarded."""
+    for text in ("-1.0", "-1", "-1.5e10", "-0.001", "-12E-3"):
+        assert guard_text(text) == text
+        kind, _t = classify_property_value(text)
+        assert kind == "text"  # the kind stays text; only the guard stands down
+    for text in ("-cmd|x", "-1.0cmd", "--1", "+1", "-.", "-1e", "=-1.0"):
+        assert guard_text(text).startswith("'")
+
+
 def test_guard_applies_to_exactly_the_contract_columns():
     dangerous = "=cmd|' /C calc'!A0"
     for file_name, columns in c.OIE_CSV_COLUMNS.items():
@@ -216,8 +229,12 @@ def test_safe_keys_are_not_renamed():
 def test_numeric_property_value_is_never_guarded_but_text_is():
     negative = dict(zip(c.OIE_CSV_COLUMNS["properties.csv"], format_row("properties.csv", property_row(value=-5))))
     assert negative["value"] == "-5" and negative["value_kind"] == "number"
+    # Live bug: the string "-5" is a plain number; the guard stands down and
+    # the kind stays text. Text that merely starts with a leader stays guarded.
     text = dict(zip(c.OIE_CSV_COLUMNS["properties.csv"], format_row("properties.csv", property_row(value="-5"))))
-    assert text["value"] == "'-5" and text["value_kind"] == "text"
+    assert text["value"] == "-5" and text["value_kind"] == "text"
+    guarded = dict(zip(c.OIE_CSV_COLUMNS["properties.csv"], format_row("properties.csv", property_row(value="-cmd|x"))))
+    assert guarded["value"] == "'-cmd|x" and guarded["value_kind"] == "text"
 
 
 def test_objects_identifiers_are_compact_json():
@@ -267,7 +284,7 @@ def test_a_property_coverage_row_leaves_metric_columns_empty():
                        samples=None, first_timestamp=None, last_timestamp=None, requested_rollup=None,
                        requested_interval_seconds=None, actual_interval_seconds=None, largest_gap_seconds=None)
     cells = dict(zip(c.OIE_CSV_COLUMNS["coverage.csv"], format_row("coverage.csv", row)))
-    assert cells["samples"] == "" and cells["conflicts"] == "0"
+    assert cells["samples"] == "" and cells["conflicts"] == ""
 
 
 def test_none_unit_and_instance_are_empty_not_text():
@@ -768,3 +785,29 @@ def test_fallback_publish_keeps_a_part_file_it_did_not_create(tmp_path, monkeypa
     with pytest.raises(FileExistsError):
         writer.finish("COMPLETE")
     assert other.read_text() == "another export's output"
+
+
+def test_close_closes_the_handle_even_when_a_flush_raises(tmp_path):
+    """Finding 6: if the flush fails, close() still closes the handle, so
+    cleanup can always delete the tmp file (Windows cannot delete an open
+    one); the error itself still propagates."""
+    path = tmp_path / "properties.csv"
+    writer = TableWriter("properties.csv", str(path))
+    writer.write(**property_row())
+
+    class Broken:
+        closed = False
+
+        def write(self, _data):
+            raise OSError("flush fails")
+
+        def close(self):
+            self.closed = True
+
+    broken = Broken()
+    writer._handle = broken
+    with pytest.raises(OSError):
+        writer.close()
+    assert broken.closed
+    assert writer._handle is None
+    os.remove(path)  # the tmp file is deletable: nothing holds it open

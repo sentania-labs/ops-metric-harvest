@@ -13,7 +13,7 @@ from ops_metric_harvest.client import OpsClientError, RequestCancelledError, Ses
 from ops_metric_harvest.engine import ExportPlan, Inventory
 from ops_metric_harvest.oie_run import RunSettings, ScaleRun, estimate
 from ops_metric_harvest.oie_csv import validate_csv_file
-from ops_metric_harvest.oie_fixtures import EPOCH_MS
+from ops_metric_harvest.oie_fixtures import EPOCH_MS, INTERVAL_MS
 from ops_metric_harvest.session import Session
 from tests.fixtures.oie_http import serve_fixture
 
@@ -217,6 +217,103 @@ def test_real_client_retry_and_property_only_without_history(tmp_path):
         session.logout()
 
 
+def test_discovery_reads_the_real_statkeys_wrapper_and_tells_empty_from_unsupported(tmp_path):
+    with serve_fixture() as (url, fixture, calls, control):
+        session = Session(url, retries=1)
+        session.login('invented-operator', 'invented-password', 'Local Users')
+        inv = Inventory(session.client)
+        obj = next(o for o in inv.search('web-04') if o['resourceKey']['resourceKindKey'] == 'VirtualMachine')
+        full = 'virtualDisk:Aggregate of all instances|commandsAveraged_average'
+        p = replace(plan(tmp_path), obj=obj, begin=EPOCH_MS - 86400000, end=EPOCH_MS,
+                    metrics=({'keys': ['disk|requests', 'cpu|readyPct', full], 'unit': '%'},))
+        run = ScaleRun.create(session.client, [p], RunSettings(1, 86400, 3, 0))
+        result = run.run(session.client)
+        assert result.status == 'COMPLETE'
+        # A listed key with no samples is empty; a key the object does not list is
+        # unsupported; a full instanced key is fetched under its exact name.
+        outcomes = {row['field_key']: row['outcome'] for row in run.coverage(latest=True)}
+        assert outcomes == {'disk|requests': 'empty', 'cpu|readyPct': 'unsupported', full: 'returned'}
+        assert ('POST', '/resources/stats/query') in calls
+        run.close()
+        session.logout()
+
+
+def test_a_malformed_statkeys_answer_fails_discovery_not_unsupported(tmp_path):
+    with serve_fixture() as (url, fixture, calls, control):
+        session = Session(url, retries=1)
+        session.login('invented-operator', 'invented-password', 'Local Users')
+        inv = Inventory(session.client)
+        obj = next(o for o in inv.search('web-04') if o['resourceKey']['resourceKindKey'] == 'VirtualMachine')
+        control['override'] = (lambda method, path, body: path.endswith('/statkeys'), {'not': 'a wrapper'})
+        p = replace(plan(tmp_path), obj=obj, begin=EPOCH_MS - 86400000, end=EPOCH_MS,
+                    metrics=({'keys': ['cpu|usage_average'], 'unit': '%'},))
+        run = ScaleRun.create(session.client, [p], RunSettings(1, 86400, 3, 0))
+        run.run(session.client)
+        assert [row['outcome'] for row in run.coverage(latest=True)] == ['failed']
+        assert ('POST', '/resources/stats/query') not in calls
+        run.close()
+        session.logout()
+
+
+def test_a_statkeys_list_with_entries_that_are_not_key_objects_fails(tmp_path):
+    with serve_fixture() as (url, fixture, calls, control):
+        session = Session(url, retries=1)
+        session.login('invented-operator', 'invented-password', 'Local Users')
+        inv = Inventory(session.client)
+        obj = next(o for o in inv.search('web-04') if o['resourceKey']['resourceKindKey'] == 'VirtualMachine')
+        control['override'] = (lambda method, path, body: path.endswith('/statkeys'), [None, {}])
+        p = replace(plan(tmp_path), obj=obj, begin=EPOCH_MS - 86400000, end=EPOCH_MS,
+                    metrics=({'keys': ['cpu|usage_average'], 'unit': '%'},))
+        run = ScaleRun.create(session.client, [p], RunSettings(1, 86400, 3, 0))
+        result = run.run(session.client)
+        assert [row['outcome'] for row in run.coverage(latest=True)] == ['failed']
+        assert result.status != 'COMPLETE'
+        run.close()
+        session.logout()
+
+
+def test_discovery_still_reads_the_old_statkeys_map_shape(tmp_path):
+    with serve_fixture() as (url, fixture, calls, control):
+        session = Session(url, retries=1)
+        session.login('invented-operator', 'invented-password', 'Local Users')
+        control['shapes'] = {'statkeys'}
+        inv = Inventory(session.client)
+        obj = next(o for o in inv.search('web-04') if o['resourceKey']['resourceKindKey'] == 'VirtualMachine')
+        p = replace(plan(tmp_path), obj=obj, begin=EPOCH_MS - 86400000, end=EPOCH_MS,
+                    metrics=({'keys': ['cpu|usage_average'], 'unit': '%'},))
+        run = ScaleRun.create(session.client, [p], RunSettings(1, 86400, 3, 0))
+        result = run.run(session.client)
+        assert result.status == 'COMPLETE'
+        assert [row['outcome'] for row in run.coverage(latest=True)] == ['returned']
+        run.close()
+        session.logout()
+
+
+def test_flat_rollup_metadata_writes_the_unit_times_the_quantifier(tmp_path):
+    with serve_fixture() as (url, fixture, calls, control):
+        session = Session(url, retries=1)
+        session.login('invented-operator', 'invented-password', 'Local Users')
+        inv = Inventory(session.client)
+        obj = next(o for o in inv.search('web-04') if o['resourceKey']['resourceKindKey'] == 'VirtualMachine')
+        control['override'] = (
+            lambda method, path, body: path == '/resources/stats/query',
+            {'values': [{'resourceId': obj['identifier'], 'stat-list': {'stat': [
+                {'statKey': {'key': 'cpu|usage_average'}, 'timestamps': [EPOCH_MS - 1],
+                 'data': [17.5], 'rollUpType': 'AVG',
+                 'intervalUnit': 'MINUTES', 'intervalQuantifier': 5}]}}]})
+        p = replace(plan(tmp_path), obj=obj, begin=EPOCH_MS - 3600000, end=EPOCH_MS,
+                    metrics=({'keys': ['cpu|usage_average'], 'unit': '%'},),
+                    rollup='AVG', interval=300)
+        run = ScaleRun.create(session.client, [p], RunSettings(1, 86400, 3, 0))
+        result = run.run(session.client)
+        metrics = rows(result, 'metrics.csv')
+        # The older flat metadata counts its quantifier in the unit it names:
+        # MINUTES 5 is 300 seconds, never the bare 5.
+        assert metrics and {r['interval_seconds'] for r in metrics} == {'300'}
+        run.close()
+        session.logout()
+
+
 def test_interrupt_keeps_every_pair_in_journal_then_resumes(tmp_path):
     client = Reads()
     run = ScaleRun.create(client, [plan(tmp_path, n) for n in (1, 2)], RunSettings(1, 2))
@@ -256,10 +353,13 @@ def test_real_fixture_boundary_conflict_and_retention_gaps(tmp_path):
         session = Session(url, retries=3)
         session.login('invented-operator', 'invented-password', 'Local Users')
         # IDs come from the fixture API. The fixture's documented 11th VM owns
-        # the changed sample at EPOCH_MS minus 12 hours.
+        # the changed sample stamped EPOCH_MS minus 12 hours (bucket end minus 1 ms).
+        # The run begins one shifted stamp before that point so the window edge
+        # lands on the sample: the runner retains it and the next window, which
+        # begins on it, re-reads a different value.
         identifier = fixture._public_ids['vm-0011']
         obj = Inventory(session.client).search(identifier)[0]
-        p = replace(plan(tmp_path), obj=obj, begin=EPOCH_MS-86400000, end=EPOCH_MS,
+        p = replace(plan(tmp_path), obj=obj, begin=EPOCH_MS - 86400000 + INTERVAL_MS - 1, end=EPOCH_MS,
                     metrics=({'keys': ['cpu|usage_average'], 'unit': '%'},))
         run = ScaleRun.create(session.client, [p], RunSettings(1, 43200, 3, 0))
         result = run.run(session.client)
@@ -271,13 +371,16 @@ def test_real_fixture_boundary_conflict_and_retention_gaps(tmp_path):
         run.close()
         identifier = fixture._public_ids['vm-0003']
         obj = Inventory(session.client).search(identifier)[0]
-        p = replace(p, obj=obj, stem='gap', begin=EPOCH_MS-30*86400000, rollup='AVG', interval=3600)
+        p = replace(p, obj=obj, stem='gap', begin=EPOCH_MS-30*86400000, rollup='AVG', interval=300)
         run = ScaleRun.create(session.client, [p], RunSettings(1, 86400, 3, 0))
         result = run.run(session.client)
         coverage = rows(result, 'coverage.csv')[0]
-        assert coverage['requested_interval_seconds'] == '3600'
+        # A MINUTES request keeps the collected 5-minute series, holes aside;
+        # the rolled rows carry the response's own cadence, never blank.
+        assert coverage['requested_interval_seconds'] == '300'
         assert coverage['actual_interval_seconds'] == '300'
         assert int(coverage['largest_gap_seconds']) > 3600
+        assert {r['interval_seconds'] for r in rows(result, 'metrics.csv')} == {'300'}
         run.close()
         session.logout()
 

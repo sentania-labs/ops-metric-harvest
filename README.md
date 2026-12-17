@@ -89,6 +89,8 @@ scope into an output folder:
 ops-metric-harvest clusters --server ops.example.test --csv clusters.csv
 ops-metric-harvest scope --server ops.example.test --out ./scope-out \
     --cluster vc-1/cluster-1 --cluster vc-2/cluster-2
+ops-metric-harvest run --server ops.example.test --out ./harvest-out \
+    --metrics metrics.csv --cluster vc-1/cluster-1 --days 2
 ```
 
 `clusters` prints vCenter, cluster name, managed object ID and Operations resource ID;
@@ -116,6 +118,32 @@ against. It fetches no metrics. A failed cluster query names the cluster on stde
 or an interactive prompt; there is no `--password` argument. Both commands take
 `--ca-bundle FILE` to trust a private CA and `--insecure` to skip certificate checks
 (one warning on stderr).
+
+`run` does the same walk, then fetches metrics. It reads the metrics file first: a CSV
+headed `ResourceKind,statKeys` whose first cell on a line is a resource kind and every
+cell after it is one stat key, kept exactly as written - keys hold `|`, `:` and spaces,
+as in `virtualDisk:Aggregate of all instances|commandsAveraged_average`. Blank lines and
+cells are skipped. It walks the scope exactly as `scope` does, writes the same four
+scope files, then plans the fetch: objects sort by ID and cut into chunks under a
+200,000-sample budget, one chunk per UTC day per kind is one unit, `--days N` days back
+from today at midnight UTC. The plan lands once in `./harvest-out/harvest.run/plan.json`
+with the server and tool version, and every unit is fetched into `harvest.run/units/` as
+one `metrics-<day>-<kind>-<chunk>.csv` plus a JSON sidecar with its row count, sha256
+and per-object stats. A unit that fails is counted and the run goes on; an expired
+session stops it and the rest are not attempted. This build writes those unit files and
+no ZIP yet: packing the run into `harvest.zip` is later work. `--name STEM` renames the
+stem; a run refuses to start when the stem's ZIPs or run folder already exist.
+
+`run --properties FILE` adds latest-property fetches. The properties file has the same
+shape as the metrics file, headed `ResourceKind,propertyKeys`, the first cell a resource
+kind and every cell after it one property key, kept exactly as written. Its keys are
+validated with the same contract check before sign-in. The plan gains one
+`props-<kind>-<chunk>` unit per chunk of at most 100 objects of that kind, after every
+metric unit; the units are fetched after all the metrics units into the same
+`harvest.run/units/` folder as one `props-<kind>-<chunk>.csv` of current values plus a
+JSON sidecar, and the units tally counts both kinds. `coverage.csv` carries one row per
+requested (object, property key): `returned`, `empty` or `unsupported`, or `denied` or
+`failed` when that unit did not come back, with every metric column left empty.
 
 ## Scope and validation
 

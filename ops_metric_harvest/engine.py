@@ -37,6 +37,37 @@ def split_key(key):
     return (category + sep + tail, instance) if colon else (key, '')
 
 
+def decode_stat_keys(answer):
+    """The stat keys one object lists, from the real ``{"stat-key": [{"key"}]}`` wrapper.
+
+    Instanced keys come back in full, colon and spaces included. The older shapes
+    are also accepted: a flat list of key strings, and the older map whose keys
+    are the stat keys. A malformed answer raises ``ValueError``: failed
+    discovery, never "unsupported".
+    """
+    if isinstance(answer, list):
+        if not all(isinstance(key, str) for key in answer):
+            raise ValueError('A flat statkeys list carries an entry that is not a key string')
+        return list(answer)
+    if isinstance(answer, dict):
+        if 'stat-key' in answer:
+            entries = answer['stat-key']
+            if not isinstance(entries, list):
+                raise ValueError('The "stat-key" wrapper does not hold a list')
+            keys = []
+            for entry in entries:
+                key = entry.get('key') if isinstance(entry, dict) else None
+                if not isinstance(key, str):
+                    raise ValueError('A statkeys entry carries no key')
+                keys.append(key)
+            return keys
+        # The older map shape: each stat key maps to a list of key entries.
+        if all(isinstance(entries, list) for entries in answer.values()):
+            return list(answer)
+        raise ValueError('Statkeys answer is not a {"stat-key": [...]} wrapper or a key map')
+    raise ValueError('Statkeys answer is not a {"stat-key": [...]} wrapper')
+
+
 def _reporter(obj):
     """The adapter instance that reports on an object.
 
@@ -54,6 +85,48 @@ def _reporter(obj):
 reporter = _reporter
 
 
+def stat_interval_seconds(stat):
+    """Seconds per sample of a rolled stat, from the real ``intervalUnit`` object.
+
+    ``{"intervalType": "MINUTES", "quantifier": 5}`` is 300 seconds; HOURS/1 is
+    3600 and DAYS/1 is 86400. The older flat shape counts its top-level
+    ``intervalQuantifier`` in the unit it names, so MINUTES 5 is 300 there too.
+    """
+    unit = stat.get('intervalUnit')
+    units = {'SECONDS': 1, 'MINUTES': 60, 'HOURS': 3600, 'DAYS': 86400}
+    if isinstance(unit, dict):
+        seconds = units.get(unit.get('intervalType'))
+        quantifier = unit.get('quantifier')
+        return seconds * int(quantifier) if seconds and quantifier else None
+    seconds = units.get(unit)
+    quantifier = stat.get('intervalQuantifier')
+    return seconds * int(quantifier) if seconds and quantifier else None
+
+
+def decode_latest_property(prop):
+    """``(value, timestamp)`` from one latest-property entry, both wire shapes.
+
+    The real answer carries the entry's ``timestamps`` beside parallel ``values``
+    strings or ``data`` floats - a string property has no ``data``, a numeric one
+    no ``values``. The older guessed shapes ride along: a plain string sample is
+    the value itself, and a dict sample carries its own ``data``/``values``.
+    A null sample carries no value.
+    """
+    stamps = prop.get('timestamps') or []
+    stamp = stamps[-1] if stamps else None
+    samples = prop.get('values')
+    if not samples:
+        data = prop.get('data')
+        return (data[-1] if data else None), stamp
+    sample = samples[-1]
+    if isinstance(sample, dict):
+        carried = sample.get('data', sample.get('values', [None]))
+        sample_stamps = sample.get('timestamps', [])
+        return (carried[-1] if carried else None,
+                sample_stamps[-1] if sample_stamps else stamp)
+    return (sample if isinstance(sample, str) else None), stamp
+
+
 def properties(client, obj, keys):
     data = client._request('POST', '/resources/properties/latest/query',
                            body={'resourceIds': [obj['identifier']], 'propertyKeys': keys})
@@ -65,21 +138,7 @@ def properties(client, obj, keys):
         entries += [(prop.get('statKey'), prop)
                     for prop in (row.get('property-contents') or {}).get('property-content', [])]
         for key, prop in entries:
-            samples = prop.get('values', [])
-            if not samples:
-                result[key] = (None, None)
-                continue
-            sample = samples[-1]
-            if not isinstance(sample, dict):
-                # A plain-string sample is the value itself; a null sample carries
-                # none. The sample-level timestamps sit on the property itself.
-                stamps = prop.get('timestamps', [])
-                result[key] = (sample if isinstance(sample, str) else None,
-                               stamps[-1] if stamps else None)
-                continue
-            values = sample.get('data', sample.get('values', [None]))
-            stamps = sample.get('timestamps', [])
-            result[key] = (values[-1] if values else None, stamps[-1] if stamps else None)
+            result[key] = decode_latest_property(prop)
     return result
 
 
@@ -175,7 +234,11 @@ class Inventory:
         check_cancel(stop)
         metrics = self.client._request('GET', path + '/statkeys').get('resourceTypeAttributes', [])
         check_cancel(stop)
-        keys = self.client._request('GET', '/resources/' + quote(obj['identifier'], safe='') + '/statkeys')
+        try:
+            keys = decode_stat_keys(self.client._request('GET', '/resources/' + quote(obj['identifier'], safe='') + '/statkeys'))
+        except ValueError as error:
+            # A malformed answer is failed discovery, never "unsupported".
+            return [], [], error
         catalog = {entry['key']: entry for entry in metrics}
         # Full keys are returned by the object, never invented from the catalogue.
         groups = {}
@@ -206,7 +269,9 @@ class Inventory:
             return metrics, self.property_fields(obj, stop), None
         except SessionExpiredError:
             raise
-        except OpsClientError as error:
+        except (OpsClientError, ValueError) as error:
+            # The metric fields stay available for retry; the property table is
+            # the part that failed.
             return metrics, [], error
 
     def property_fields(self, obj, stop=lambda: False):
@@ -216,7 +281,18 @@ class Inventory:
         props = self.client._request('GET', path + '/properties').get('resourceTypeAttributes', [])
         check_cancel(stop)
         actual = self.client._request('GET', '/resources/' + quote(obj['identifier'], safe='') + '/properties')
-        available = {p['name'] for p in actual}
+        # The real answer is an envelope: {"property": [{"name", "value"}], "resourceId"}.
+        # A reply that is neither the envelope nor the older bare list is a
+        # field-load error, never a silently emptied table.
+        if isinstance(actual, dict):
+            rows = actual.get('property')
+            if not isinstance(rows, list):
+                raise ValueError('Properties answer carries no "property" list')
+        elif isinstance(actual, list):
+            rows = actual
+        else:
+            raise ValueError('Properties answer is neither an envelope nor a list')
+        available = {p['name'] for p in rows}
         values = properties(self.client, obj, sorted(available)) if available else {}
         catalogue = {p['key']: p for p in props}
         prop_rows = []
@@ -235,11 +311,26 @@ class Inventory:
         return stats
 
 
+def request_interval(seconds):
+    """The ``(intervalType, quantifier)`` pair the real API asks a cadence in.
+
+    300 seconds goes out as ``MINUTES``/5, 3600 as ``HOURS``/1, 86400 as
+    ``DAYS``/1 - the largest unit that divides it exactly, ``SECONDS`` as the
+    remainder.
+    """
+    seconds = int(seconds)
+    for unit, unit_seconds in (('DAYS', 86400), ('HOURS', 3600), ('MINUTES', 60), ('SECONDS', 1)):
+        if seconds % unit_seconds == 0:
+            return unit, seconds // unit_seconds
+    return 'SECONDS', seconds
+
+
 def history(client, obj, key, begin, end, rollup, interval):
     body = {'resourceId': [obj['identifier']], 'statKey': [key], 'begin': begin, 'end': end,
             'rollUpType': rollup}
     if rollup != 'NONE':
-        body.update(intervalType='SECONDS', intervalQuantifier=interval)
+        unit, quantifier = request_interval(interval)
+        body.update(intervalType=unit, intervalQuantifier=quantifier)
     data = client._request('POST', '/resources/stats/query', body=body)
     stats = []
     for row in data.get('values', []):
@@ -331,11 +422,7 @@ def export_object(client, plan: ExportPlan, stop: Callable = lambda: False, prog
                             actual_rollup = stat.get('rollUpType')
                             if actual_rollup is None:
                                 raise ValueError('History response omitted rollUpType')
-                            seconds = None
-                            if actual_rollup != 'NONE':
-                                units = {'SECONDS': 1, 'MINUTES': 60, 'HOURS': 3600, 'DAYS': 86400}
-                                quant = stat.get('intervalQuantifier')
-                                seconds = quant * units[stat['intervalUnit']] if quant is not None else None
+                            seconds = stat_interval_seconds(stat) if actual_rollup != 'NONE' else None
                             writer.metric(**{'pass': 1}, object_id=obj['identifier'], stat_key=key,
                                 base_key=base, instance=instance, timestamp=stamp, value=value,
                                 unit=field['unit'], rollup=actual_rollup, interval_seconds=seconds, conflict=conflict)
