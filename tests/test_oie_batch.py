@@ -5285,3 +5285,37 @@ def test_a_run_with_no_flags_fetches_the_shipped_lists(clustered, tmp_path, caps
     lines = [line for line in (captured.out + captured.err).splitlines() if line.strip()]
     assert len(lines) == 1 and '--no-properties' in lines[0]
     assert calls[mark:] == []
+
+
+def test_the_shipped_lists_pass_the_validation_user_files_must():
+    """Rule 2: the shipped lists pass the SAME validation a user file must:
+    the real loader parses them, no key is refused by the coverage contract,
+    no wildcard key breaks the wildcard rules, and no kind repeats a key."""
+    import csv
+    import io
+    from ops_metric_harvest import defaults
+    from ops_metric_harvest.oie_batch import check_wildcard_key, load_metric_fields
+    from ops_metric_harvest.oie_csv import format_row
+    for name, header, field_type in ((defaults.METRICS, 'statKeys', 'metric'),
+                                     (defaults.PROPERTIES, 'propertyKeys', 'property')):
+        data = defaults.read(name)
+        rows = list(csv.reader(io.StringIO(data.decode('utf-8-sig'))))
+        assert rows and [cell.strip() for cell in rows[0]] == ['ResourceKind', header]
+        for row in rows[1:]:
+            if row and row[0].strip():
+                keys = row[1:]
+                # The loader would keep a repeated key once; a shipped list
+                # must not need that mercy.
+                assert len(keys) == len(set(keys)), f'{name}: {row[0]} repeats a key'
+        # The real loader: a refused file raises here.
+        fields = load_metric_fields(name, keys_header=header, data=data)
+        assert fields, f'{name}: the loader kept nothing'
+        for kind, keys in fields.items():
+            assert keys, f'{name}: {kind} carries no keys'
+            for key in keys:
+                if field_type == 'property':
+                    check_wildcard_key(key)  # a malformed wildcard raises
+                format_row('coverage.csv', {"pass": 1,
+                                            "object_id": "00000000-0000-4000-8000-000000000000",
+                                            "field_type": field_type, "field_key": key,
+                                            "outcome": "empty"})
