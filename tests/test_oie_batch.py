@@ -4643,12 +4643,14 @@ def test_resume_refuses_an_existing_package_and_clears_a_dead_packaging(clustere
     run_cmd = _cancelled_run(clustered, tmp_path, monkeypatch)
     out = tmp_path / 'harvest'
     capsys.readouterr()
-    # An existing COMPLETE ZIP refuses the resume, naming the file.
+    # An existing COMPLETE ZIP refuses the resume: one line naming the file,
+    # exit 2 (follow-up 4).
     (out / 'harvest.zip').write_bytes(b'not really a zip')
     code = cli.main([*run_cmd, '--resume'])
     captured = capsys.readouterr()
-    assert code == 1
-    assert 'harvest.zip' in (captured.out + captured.err)
+    assert code == 2
+    assert (captured.out + captured.err).strip() == \
+        'This run is already complete: harvest.zip exists.'
     (out / 'harvest.zip').unlink()
     # A packaging that dies the way a real one does on Ctrl-C: it leaves its
     # STEM.incomplete behind and the resume exits 1 with the one-line cause.
@@ -5732,3 +5734,36 @@ def test_sign_ins_counts_the_whole_run_across_resumes(clustered, tmp_path, capsy
     assert manifest['resumed'] == 2
     with open(tmp_path / 'harvest' / 'harvest.provenance.json', encoding='utf-8') as handle:
         assert json.load(handle)['sign_ins'] == 3
+
+
+def test_a_resume_of_a_complete_run_says_so_before_sign_in(clustered, tmp_path, capsys,
+                                                           monkeypatch):
+    """Follow-up 4: --resume when STEM.zip (COMPLETE) exists exits 2 with
+    'This run is already complete: STEM.zip exists.' - before sign-in, with
+    no request made."""
+    import time
+    from ops_metric_harvest import cli
+    from ops_metric_harvest.client import OpsClient
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    monkeypatch.setattr(time, 'time', lambda: EPOCH_MS / 1000)
+    run_cmd = ['run', '--server', url, '--user', USER, '--password-env',
+               'OMH_TEST_PASSWORD', '--out', str(tmp_path / 'harvest'),
+               '--metrics', _metrics_file(tmp_path), '--no-properties',
+               '--cluster', 'vc-harbor-01/Quay-A', '--days', '2', '--name', 'harvest']
+    real_request = _interrupt_after(monkeypatch, 1)
+    assert cli.main(run_cmd) == 130
+    monkeypatch.setattr(OpsClient, '_request', real_request)
+    capsys.readouterr()
+    assert cli.main([*run_cmd, '--resume']) == 0
+    capsys.readouterr()
+    assert (tmp_path / 'harvest' / 'harvest.zip').exists()
+    # The COMPLETE package refuses the resume: one line, exit 2, no request.
+    mark = len(calls)
+    code = cli.main([*run_cmd, '--resume'])
+    captured = capsys.readouterr()
+    assert code == 2
+    assert (captured.out + captured.err).strip() == \
+        'This run is already complete: harvest.zip exists.'
+    assert calls[mark:] == []

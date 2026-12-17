@@ -513,6 +513,11 @@ def _run(args):
     # Fix 1 (finding 4): a resume refuses only a COMPLETE package - the
     # PARTIAL ZIP a stopped run published is the one package a resume
     # REPLACES, so it no longer refuses the run.
+    if resume and os.path.lexists(os.path.join(out, f'{stem}.zip')):
+        # Follow-up 4: a COMPLETE package is not a stopped run to finish;
+        # the refusal names the file and comes before sign-in.
+        print(f'This run is already complete: {stem}.zip exists.', file=sys.stderr)
+        return 2
     refused = [f'{stem}.zip', f'{stem}-CANCELLED.zip']
     if not resume:
         refused += [f'{stem}-PARTIAL.zip', stem + INCOMPLETE_SUFFIX]
