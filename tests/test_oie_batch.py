@@ -5659,3 +5659,38 @@ def test_ctrl_c_prints_one_line_and_exits_130_in_every_phase(clustered, tmp_path
     # line the operator sees.
     assert (captured.out + captured.err).strip().splitlines()[-1] == RESUME_LINE
     monkeypatch.setattr(oie_batch, 'package_run', real_package)
+
+
+def test_objects_identifiers_write_in_one_fixed_key_order(tmp_path):
+    """Follow-up 2: the identifiers column of objects.csv carries ONE fixed
+    key order, so a fresh run and a resumed run - whose saved scope was
+    re-read from disk with keys in another order - write byte-identical
+    cells."""
+    import zipfile
+    from ops_metric_harvest import oie_batch
+    from ops_metric_harvest.oie_export import ExportWriter
+
+    def detail(identifiers):
+        return {"object_details": [
+            {"id": "00000000-0000-4000-8000-000000000001", "name": "vm-a",
+             "kind": "VirtualMachine", "adapter_kind": "VMWARE",
+             "identifiers": identifiers}]}
+
+    in_walk_order = [{"value": "7",
+                      "identifierType": {"name": "VMEntityObjectID", "dataType": "STRING",
+                                         "isPartOfUniqueness": False}}]
+    re_read_order = [{"identifierType": {"dataType": "STRING", "isPartOfUniqueness": False,
+                                         "name": "VMEntityObjectID"},
+                      "value": "7"}]
+    cells = []
+    for name, identifiers in (('walk', in_walk_order), ('resumed', re_read_order)):
+        out = tmp_path / name
+        with ExportWriter(str(out), 'harvest', files=['objects.csv']) as writer:
+            oie_batch._import_objects(writer, detail(identifiers))
+            writer.finish('COMPLETE')
+        with zipfile.ZipFile(out / 'harvest.zip') as archive:
+            cells.append(archive.read('objects.csv'))
+    assert cells[0] == cells[1], 'the fresh and the resumed cell differ'
+    row = cells[0].decode('utf-8').splitlines()[-1]
+    assert '""identifierType"":{""dataType"":""STRING"",""isPartOfUniqueness"":false,' \
+           '""name"":""VMEntityObjectID""},""value"":""7""' in row

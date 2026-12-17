@@ -1003,13 +1003,26 @@ def _import_scope_rows(writer: Any, run_dir: str) -> None:
             writer.root(**row)
 
 
+def _fixed_order(value: Any) -> Any:
+    """One fixed key order for a JSON column's value: every nested dict's
+    keys sorted, recursively. A fresh run writes identifiers in the order
+    the walk received them; a resumed run re-reads the saved scope, whose
+    sorted keys differ - the fixed order makes both cells byte-identical."""
+    if isinstance(value, dict):
+        return {key: _fixed_order(value[key]) for key in sorted(value)}
+    if isinstance(value, list):
+        return [_fixed_order(item) for item in value]
+    return value
+
+
 def _import_objects(writer: Any, prepared: Dict[str, Any]) -> None:
     """One objects.csv row per kept scope object, in id order.
 
     The source, identifiers, data status and selection the walk computed
     pass straight through; an entry without them keeps the old defaults.
     kind_name stays empty: the walk never fetched kind names and packaging
-    makes no new request to fill it.
+    makes no new request to fill it. The identifiers pass through ONE fixed
+    key order, so a fresh run and a resumed run write the same bytes.
     """
     for entry in prepared.get("object_details") or []:
         writer.object(object_id=entry["id"], name=entry["name"],
@@ -1018,7 +1031,7 @@ def _import_objects(writer: Any, prepared: Dict[str, Any]) -> None:
                       source_id=entry.get("source_id", ""),
                       source_name=entry.get("source_name", ""),
                       selected_as=entry.get("selected_as", "found_under"),
-                      identifiers=entry.get("identifiers") or [],
+                      identifiers=_fixed_order(entry.get("identifiers") or []),
                       data_status=entry.get("data_status", ""))
 
 
