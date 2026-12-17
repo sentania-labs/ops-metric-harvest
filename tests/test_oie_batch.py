@@ -5911,3 +5911,71 @@ def test_the_defaults_command_never_truncates_a_file_and_cleans_up_its_own(tmp_p
     # The pre-existing file is untouched, and no file of this call remains.
     assert (out / 'metrics.csv').read_text(encoding='utf-8') == 'stolen'
     assert not os.path.exists(out / 'properties.csv')
+
+
+def test_every_list_refusal_names_both_the_list_and_its_flag(clustered, tmp_path, capsys,
+                                                             monkeypatch):
+    """Fix 5 (finding 7): every resume refusal about a list names the list
+    AND its flag - changed shipped bytes, an unreadable shipped list, an
+    unreadable user file, a digest mismatch."""
+    import time
+    from ops_metric_harvest import cli, defaults
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    monkeypatch.setattr(time, 'time', lambda: EPOCH_MS / 1000)
+    run_cmd = ['run', '--server', url, '--user', USER, '--password-env',
+               'OMH_TEST_PASSWORD', '--out', str(tmp_path / 'harvest'),
+               '--cluster', 'vc-harbor-01/Quay-A', '--days', '2', '--name', 'harvest']
+
+    def interrupted_once(out_name='harvest'):
+        real_request = _interrupt_after(monkeypatch, 1)
+        assert cli.main([*run_cmd, '--out', str(tmp_path / out_name)]) == 130
+        from ops_metric_harvest.client import OpsClient
+        monkeypatch.setattr(OpsClient, '_request', real_request)
+        capsys.readouterr()
+        return [*run_cmd, '--out', str(tmp_path / out_name), '--resume']
+
+    # Changed shipped metrics bytes: the refusal names the list and the flag.
+    resume = interrupted_once()
+    real_metrics = defaults.read_metrics
+    monkeypatch.setattr(defaults, 'read_metrics',
+                        lambda: b'ResourceKind,statKeys\nHostSystem,sys|uptime\n')
+    code = cli.main(resume)
+    captured = capsys.readouterr()
+    monkeypatch.setattr(defaults, 'read_metrics', real_metrics)
+    assert code == 2
+    line = (captured.out + captured.err).strip()
+    assert '--metrics' in line and 'shipped metrics list' in line, line
+    capsys.readouterr()
+    # Unreadable shipped properties list: names the list and the flag.
+    resume = interrupted_once('unreadable')
+    real_props = defaults.read_properties
+
+    def dead_props():
+        raise FileNotFoundError('the shipped properties list is gone')
+
+    monkeypatch.setattr(defaults, 'read_properties', dead_props)
+    code = cli.main(resume)
+    captured = capsys.readouterr()
+    monkeypatch.setattr(defaults, 'read_properties', real_props)
+    assert code == 2
+    line = (captured.out + captured.err).strip()
+    assert '--properties' in line and 'shipped properties list' in line, line
+    capsys.readouterr()
+    # Unreadable user file: names the flag.
+    metrics = tmp_path / 'metrics.csv'
+    metrics.write_text('ResourceKind,statKeys\nVirtualMachine,cpu|usage_average\n',
+                       encoding='utf-8')
+    real_request = _interrupt_after(monkeypatch, 1)
+    user_run = [*run_cmd, '--out', str(tmp_path / 'user-file'), '--metrics', str(metrics)]
+    assert cli.main(user_run) == 130
+    from ops_metric_harvest.client import OpsClient
+    monkeypatch.setattr(OpsClient, '_request', real_request)
+    capsys.readouterr()
+    metrics.unlink()
+    code = cli.main([*user_run, '--resume'])
+    captured = capsys.readouterr()
+    assert code == 2
+    line = (captured.out + captured.err).strip()
+    assert '--metrics' in line and 'cannot be read' in line, line

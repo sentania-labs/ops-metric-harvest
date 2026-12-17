@@ -300,22 +300,23 @@ def _resume_problems(args, plan):
             continue
         if source == 'shipped':
             if path:
-                problems.append(f'{flag} names a file but the frozen plan used the '
-                                f'shipped list; start a fresh run.')
+                problems.append(f'{flag} names a file but the frozen plan used '
+                                f'the {label}; start a fresh run.')
                 continue
             try:
                 digest = hashlib.sha256(reader()).hexdigest()
             except Exception:
-                problems.append('the shipped list cannot be read; start a fresh run.')
+                problems.append(f'{flag}: the {label} cannot be read; '
+                                'start a fresh run.')
                 continue
             if digest != plan[key]:
-                problems.append(f'the {label} changed since the plan was frozen; '
-                                'start a fresh run.')
+                problems.append(f'{flag}: the {label} changed since the plan was '
+                                'frozen; start a fresh run.')
             continue
         try:
             digest = _file_digest(path) if path else None
         except OSError:
-            problems.append(f'{flag} cannot be read; start a fresh run.')
+            problems.append(f'{flag}: the file cannot be read; start a fresh run.')
             continue
         if digest != plan[key]:
             problems.append(f'{flag} does not match the frozen plan; start a fresh run.')
