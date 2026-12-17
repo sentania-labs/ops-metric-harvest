@@ -4418,8 +4418,7 @@ def test_a_cancelled_run_resumes_and_finishes(clustered, tmp_path, capsys, monke
         return real_request(self, method, path, params, body=body, **kwargs)
 
     monkeypatch.setattr(OpsClient, '_request', interrupted)
-    with pytest.raises(KeyboardInterrupt):
-        cli.main(run_cmd)
+    assert cli.main(run_cmd) == 130
     monkeypatch.setattr(OpsClient, '_request', real_request)
     run_dir = out / 'harvest.run'
     plan_bytes = (run_dir / 'plan.json').read_bytes()
@@ -4496,8 +4495,7 @@ def _cancelled_run(clustered, tmp_path, monkeypatch, *, out='harvest', days='2',
                'OMH_TEST_PASSWORD', '--out', str(tmp_path / out), '--metrics',
                metrics, '--no-properties', '--cluster', cluster, '--days', days, '--name', 'harvest']
     real_request = _interrupt_after(monkeypatch, 1)
-    with pytest.raises(KeyboardInterrupt):
-        cli.main(run_cmd)
+    assert cli.main(run_cmd) == 130
     from ops_metric_harvest.client import OpsClient
     monkeypatch.setattr(OpsClient, '_request', real_request)
     return run_cmd
@@ -4663,8 +4661,7 @@ def test_resume_refuses_an_existing_package_and_clears_a_dead_packaging(clustere
         raise KeyboardInterrupt  # the packaging step is where the operator stopped
 
     monkeypatch.setattr(oie_batch, 'package_run', dead_packaging)
-    with pytest.raises(KeyboardInterrupt):
-        cli.main([*run_cmd, '--resume'])
+    assert cli.main([*run_cmd, '--resume']) == 130
     monkeypatch.setattr(oie_batch, 'package_run', real_package)
     # The next resume removes the dead packaging's leftover and packages as a
     # normal run does: nothing blocks it, and the run has now been resumed
@@ -4711,8 +4708,7 @@ def test_a_unit_that_failed_without_a_sidecar_is_fetched_again_on_resume(cluster
                _metrics_file(tmp_path), '--no-properties', '--cluster', 'vc-harbor-01/Quay-A',
                '--days', '2', '--name', 'harvest']
     real_request = _interrupt_after(monkeypatch, 2)
-    with pytest.raises(KeyboardInterrupt):
-        cli.main(run_cmd)
+    assert cli.main(run_cmd) == 130
     from ops_metric_harvest.client import OpsClient
     monkeypatch.setattr(OpsClient, '_request', real_request)
     control['failure'] = None
@@ -4767,8 +4763,7 @@ def test_a_resumed_run_packages_exactly_what_an_uninterrupted_run_would(clustere
     capsys.readouterr()
     # Run B: cancelled after the first unit, then resumed to completion.
     real_request = _interrupt_after(monkeypatch, 1)
-    with pytest.raises(KeyboardInterrupt):
-        cli.main(run_cmd('broken'))
+    assert cli.main(run_cmd('broken')) == 130
     from ops_metric_harvest.client import OpsClient
     monkeypatch.setattr(OpsClient, '_request', real_request)
     capsys.readouterr()
@@ -4991,8 +4986,7 @@ def test_the_same_server_spelling_always_matches(clustered, tmp_path, capsys, mo
                _metrics_file(tmp_path), '--no-properties', '--cluster', 'vc-harbor-01/Quay-A',
                '--days', '2', '--name', 'harvest']
     real_request = _interrupt_after(monkeypatch, 1)
-    with pytest.raises(KeyboardInterrupt):
-        cli.main(run_cmd)
+    assert cli.main(run_cmd) == 130
     monkeypatch.setattr(OpsClient, '_request', real_request)
     capsys.readouterr()
     # The identical command line with --resume: no refusal, a finished run.
@@ -5037,8 +5031,7 @@ def test_the_plan_digests_the_bytes_it_parsed(clustered, tmp_path, capsys, monke
                str(metrics), '--cluster', 'vc-harbor-01/Quay-A', '--days', '2',
                '--name', 'harvest']
     real_request = _interrupt_after(monkeypatch, 1)
-    with pytest.raises(KeyboardInterrupt):
-        cli.main(run_cmd)
+    assert cli.main(run_cmd) == 130
     monkeypatch.setattr(OpsClient, '_request', real_request)
     monkeypatch.setattr(oie_batch, 'load_metric_fields', real_load)
     assert edited  # the edit happened during the fresh run
@@ -5071,8 +5064,7 @@ def test_an_interrupted_resume_still_counts(clustered, tmp_path, capsys, monkeyp
         plan = json.load(handle)
     # Resume #1: cancelled during collection, before any packaging.
     real_request = _interrupt_after(monkeypatch, 1)
-    with pytest.raises(KeyboardInterrupt):
-        cli.main([*run_cmd, '--resume'])
+    assert cli.main([*run_cmd, '--resume']) == 130
     monkeypatch.setattr(OpsClient, '_request', real_request)
     # The count rode in the run folder from the START: resume #1 is counted
     # even though it died mid-fetch.
@@ -5254,9 +5246,9 @@ def test_a_run_with_no_flags_fetches_the_shipped_lists(clustered, tmp_path, caps
     # lists - the shipped keys of every kind the estate holds, and the
     # shipped properties beside them.
     real_request = _interrupt_after(monkeypatch, 1)
-    with pytest.raises(KeyboardInterrupt):
-        cli.main(run_cmd('harvest'))
+    assert cli.main(run_cmd('harvest')) == 130
     monkeypatch.setattr(OpsClient, '_request', real_request)
+    capsys.readouterr()
     plan = plan_of('harvest')
     kinds = {unit['kind'] for unit in plan['units']}
     assert kinds and kinds <= set(shipped['metrics.csv'])
@@ -5270,9 +5262,9 @@ def test_a_run_with_no_flags_fetches_the_shipped_lists(clustered, tmp_path, caps
     # --no-properties: the one way to skip property fetching; the metrics
     # list is still the shipped one.
     real_request = _interrupt_after(monkeypatch, 1)
-    with pytest.raises(KeyboardInterrupt):
-        cli.main(run_cmd('noprops', '--no-properties'))
+    assert cli.main(run_cmd('noprops', '--no-properties')) == 130
     monkeypatch.setattr(OpsClient, '_request', real_request)
+    capsys.readouterr()
     plan = plan_of('noprops')
     assert {unit['kind'] for unit in plan['units']} <= set(shipped['metrics.csv'])
     assert not plan.get('prop_units')
@@ -5337,8 +5329,7 @@ def test_the_plan_records_which_lists_it_used(clustered, tmp_path, capsys, monke
                'OMH_TEST_PASSWORD', '--out', str(tmp_path / 'harvest'),
                '--cluster', 'vc-harbor-01/Quay-A', '--days', '2', '--name', 'harvest']
     real_request = _interrupt_after(monkeypatch, 1)
-    with pytest.raises(KeyboardInterrupt):
-        cli.main(run_cmd)
+    assert cli.main(run_cmd) == 130
     monkeypatch.setattr(OpsClient, '_request', real_request)
     plan_path = tmp_path / 'harvest' / 'harvest.run' / 'plan.json'
     with open(plan_path, encoding='utf-8') as handle:
@@ -5377,8 +5368,7 @@ def test_a_newer_tool_with_a_changed_shipped_list_is_refused_by_name(
                'OMH_TEST_PASSWORD', '--out', str(tmp_path / 'harvest'),
                '--cluster', 'vc-harbor-01/Quay-A', '--days', '2', '--name', 'harvest']
     real_request = _interrupt_after(monkeypatch, 1)
-    with pytest.raises(KeyboardInterrupt):
-        cli.main(run_cmd)
+    assert cli.main(run_cmd) == 130
     monkeypatch.setattr(OpsClient, '_request', real_request)
     plan_path = tmp_path / 'harvest' / 'harvest.run' / 'plan.json'
     with open(plan_path, encoding='utf-8') as handle:
@@ -5423,8 +5413,7 @@ def test_a_resume_without_the_flags_keeps_the_plans_own_lists(clustered, tmp_pat
                '--metrics', metrics, '--no-properties',
                '--cluster', 'vc-harbor-01/Quay-A', '--days', '2', '--name', 'harvest']
     real_request = _interrupt_after(monkeypatch, 1)
-    with pytest.raises(KeyboardInterrupt):
-        cli.main(run_cmd)
+    assert cli.main(run_cmd) == 130
     monkeypatch.setattr(OpsClient, '_request', real_request)
     with open(tmp_path / 'harvest' / 'harvest.run' / 'plan.json', encoding='utf-8') as handle:
         plan = json.load(handle)
@@ -5580,3 +5569,93 @@ def test_a_run_with_no_flags_completes_with_units_for_the_kinds_and_unsupported_
             assert row['field_key'] in union_metrics
         elif row['field_type'] == 'property':
             assert row['field_key'] in shipped_properties
+
+
+def test_ctrl_c_prints_one_line_and_exits_130_in_every_phase(clustered, tmp_path, capsys,
+                                                             monkeypatch):
+    """Follow-up 1: Ctrl-C in any phase of run prints ONE line and exits
+    130 - 'Interrupted.' while no plan exists, 'Interrupted. Finish this run
+    with --resume.' once the plan does. Never a traceback."""
+    import time
+    from ops_metric_harvest import cli, oie_batch, oie_headless
+    from ops_metric_harvest.client import OpsClient
+    url, fixture, calls, control = clustered
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    monkeypatch.setattr(time, 'time', lambda: EPOCH_MS / 1000)
+    fixture.throttle_served = True
+    real_request = OpsClient._request
+    RESUME_LINE = 'Interrupted. Finish this run with --resume.'
+
+    def run_cmd(out_name, *extra):
+        return ['run', '--server', url, '--user', USER, '--password-env',
+                'OMH_TEST_PASSWORD', '--out', str(tmp_path / out_name),
+                '--cluster', 'vc-harbor-01/Quay-A', '--days', '2', '--name', 'harvest',
+                *extra]
+
+    def stop_when(predicate):
+        """Interrupt the run on the first request the predicate accepts."""
+        def interrupted(self, method, path, params=None, body=None, **kwargs):
+            if predicate(path):
+                raise KeyboardInterrupt('the operator pressed Ctrl-C')
+            return real_request(self, method, path, params, body=body, **kwargs)
+        monkeypatch.setattr(OpsClient, '_request', interrupted)
+
+    def check(out_name, message):
+        code = cli.main(run_cmd(out_name))
+        captured = capsys.readouterr()
+        assert code == 130, (captured.out + captured.err)
+        assert 'Traceback' not in captured.out + captured.err
+        assert (captured.out + captured.err).strip() == message
+        capsys.readouterr()
+        monkeypatch.setattr(OpsClient, '_request', real_request)
+
+    # Scope walk: no plan exists yet, so the line is 'Interrupted.' only.
+    real_walk = oie_headless.walk_scope
+
+    def dead_walk(*a, **k):
+        raise KeyboardInterrupt('the operator pressed Ctrl-C')
+
+    monkeypatch.setattr(oie_headless, 'walk_scope', dead_walk)
+    code = cli.main(run_cmd('walk'))
+    captured = capsys.readouterr()
+    assert code == 130
+    assert (captured.out + captured.err).strip() == 'Interrupted.'
+    monkeypatch.setattr(oie_headless, 'walk_scope', real_walk)
+    # Discovery: the plan exists, so the line names --resume.
+    stop_when(lambda path: '/statkeys' in path)
+    check('discovery', RESUME_LINE)
+    # Metrics: the stats queries interrupt.
+    stop_when(lambda path: path == '/resources/stats/query')
+    check('metrics', RESUME_LINE)
+    # Properties: the latest-property queries interrupt - the ones the
+    # property units make, after the plan exists (the scope walk itself
+    # queries latest properties too, and that is the walk's phase).
+    props = tmp_path / 'props.csv'
+    props.write_text('ResourceKind,propertyKeys\nVirtualMachine,summary|hostname\n',
+                     encoding='utf-8')
+    plan_file = tmp_path / 'props' / 'harvest.run' / 'plan.json'
+    stop_when(lambda path: path == '/resources/properties/latest/query'
+             and plan_file.exists())
+    code = cli.main(run_cmd('props', '--metrics', _metrics_file(tmp_path),
+                            '--properties', str(props)))
+    captured = capsys.readouterr()
+    assert code == 130, captured.out + captured.err
+    assert (captured.out + captured.err).strip() == RESUME_LINE
+    capsys.readouterr()
+    monkeypatch.setattr(OpsClient, '_request', real_request)
+    # Packaging: the writer dies under the operator's hand.
+    real_package = oie_batch.package_run
+
+    def dead_package(*a, **k):
+        raise KeyboardInterrupt('the operator pressed Ctrl-C')
+
+    monkeypatch.setattr(oie_batch, 'package_run', dead_package)
+    code = cli.main(run_cmd('pack', '--metrics', _metrics_file(tmp_path),
+                            '--no-properties'))
+    captured = capsys.readouterr()
+    assert code == 130, captured.out + captured.err
+    assert 'Traceback' not in captured.out + captured.err
+    # The run's own progress lines come first; the interruption is the last
+    # line the operator sees.
+    assert (captured.out + captured.err).strip().splitlines()[-1] == RESUME_LINE
+    monkeypatch.setattr(oie_batch, 'package_run', real_package)

@@ -1033,7 +1033,19 @@ def main(argv=None):
     if args.command == 'scope':
         return _scope(args)
     if args.command == 'run':
-        return _run(args)
+        # Follow-up 1: Ctrl-C in any phase prints ONE line and exits 130 -
+        # never a traceback. Once the plan exists the run can be finished
+        # with --resume; before it (the scope walk) there is nothing to
+        # resume, so the line says 'Interrupted.' only.
+        try:
+            return _run(args)
+        except KeyboardInterrupt:
+            planned = os.path.join(args.out, args.name + '.run', 'plan.json')
+            if os.path.exists(planned):
+                print('Interrupted. Finish this run with --resume.', file=sys.stderr)
+            else:
+                print('Interrupted.', file=sys.stderr)
+            return 130
     from ops_metric_harvest.gui.app import run_gui
     return run_gui(theme=getattr(args, 'theme', 'light'), screenshot=getattr(args, 'screenshot', None))
 
