@@ -176,7 +176,8 @@ def build_plan(objects: List[Dict[str, Any]], fields: Dict[str, List[str]], now_
     return plan
 
 
-def fetch_metric_unit(client: Any, unit: Dict[str, Any], directory: str) -> Dict[str, Any]:
+def fetch_metric_unit(client: Any, unit: Dict[str, Any], directory: str,
+                      plan_id: Optional[str] = None) -> Dict[str, Any]:
     """Fetch one unit and write it: ``<unit>.csv``, then ``<unit>.json`` last.
 
     Exactly one POST /resources/stats/query. Only rows whose object and key the
@@ -256,6 +257,10 @@ def fetch_metric_unit(client: Any, unit: Dict[str, Any], directory: str) -> Dict
         sidecar = {"rows": writer.rows, "sha256": digest, "pairs": pairs,
                    "response_bytes": len(json.dumps(answer).encode("utf-8")),
                    "seconds": seconds}
+        if plan_id is not None:
+            # Fix 4 (finding 3): the sidecar is bound to the plan that
+            # fetched it - a sidecar from another plan is not done.
+            sidecar["plan_id"] = plan_id
         with open(json_tmp, "w", encoding="utf-8") as handle:
             json.dump(sidecar, handle, sort_keys=True)
             handle.write("\n")
@@ -290,7 +295,8 @@ def _wildcard_pattern(key: str) -> Tuple[str, str]:
 
 
 def _fetch_wildcard_unit(client: Any, unit: Dict[str, Any], directory: str,
-                         secrets: Optional[List[str]]) -> Dict[str, Any]:
+                         secrets: Optional[List[str]],
+                         plan_id: Optional[str] = None) -> Dict[str, Any]:
     """One GET /resources/{id}/properties per object, in order; no POST.
 
     Every answered property whose name matches one of the unit's wildcard
@@ -354,6 +360,10 @@ def _fetch_wildcard_unit(client: Any, unit: Dict[str, Any], directory: str,
         sidecar = {"rows": rows, "requests": requests, "sha256": digest, "pairs": pairs,
                    "response_bytes": response_bytes,
                    "seconds": time.perf_counter() - started}
+        if plan_id is not None:
+            # Fix 4 (finding 3): the sidecar is bound to the plan that
+            # fetched it - a sidecar from another plan is not done.
+            sidecar["plan_id"] = plan_id
         with open(json_tmp, "w", encoding="utf-8") as handle:
             json.dump(sidecar, handle, sort_keys=True)
             handle.write("\n")
@@ -377,7 +387,8 @@ def _fetch_wildcard_unit(client: Any, unit: Dict[str, Any], directory: str,
 
 
 def fetch_property_unit(client: Any, unit: Dict[str, Any], directory: str,
-                        observed_at: Any, secrets: Optional[List[str]] = None) -> Dict[str, Any]:
+                        observed_at: Any, secrets: Optional[List[str]] = None,
+                        plan_id: Optional[str] = None) -> Dict[str, Any]:
     """Fetch one property unit and write it: ``<unit>.csv``, then ``<unit>.json``
     last.
 
@@ -396,7 +407,7 @@ def fetch_property_unit(client: Any, unit: Dict[str, Any], directory: str,
     is taken at each object's own request, not passed in.
     """
     if unit.get("wildcard"):
-        return _fetch_wildcard_unit(client, unit, directory, secrets)
+        return _fetch_wildcard_unit(client, unit, directory, secrets, plan_id)
     body = {"resourceIds": list(unit["objects"]), "propertyKeys": list(unit["keys"])}
     stem = os.path.join(directory, unit["id"])
     csv_tmp, json_tmp, csv_path, json_path = stem + ".csv.tmp", stem + ".json.tmp", stem + ".csv", stem + ".json"
@@ -454,6 +465,10 @@ def fetch_property_unit(client: Any, unit: Dict[str, Any], directory: str,
         sidecar = {"rows": writer.rows, "sha256": digest, "pairs": pairs,
                    "response_bytes": len(json.dumps(answer).encode("utf-8")),
                    "seconds": seconds}
+        if plan_id is not None:
+            # Fix 4 (finding 3): the sidecar is bound to the plan that
+            # fetched it - a sidecar from another plan is not done.
+            sidecar["plan_id"] = plan_id
         with open(json_tmp, "w", encoding="utf-8") as handle:
             json.dump(sidecar, handle, sort_keys=True)
             handle.write("\n")
@@ -558,7 +573,8 @@ def run_metric_units(client: Any, plan: Dict[str, Any], directory: str,
     for number, unit in enumerate(units, start=1):
         try:
             sidecar = _fetch_with_one_relogin(
-                relogin, lambda: fetch_metric_unit(client, unit, directory))
+                relogin, lambda: fetch_metric_unit(client, unit, directory,
+                                                   plan_id=plan.get('plan_id')))
         except _UnitExpired:
             # The token is gone and no second sign-in is left for this unit:
             # it failed and the rest are not attempted. All carry "expired".
@@ -606,7 +622,7 @@ def run_property_units(client: Any, plan: Dict[str, Any], directory: str,
             _fetch_with_one_relogin(
                 relogin,
                 lambda: fetch_property_unit(client, unit, directory, int(time.time() * 1000),
-                                            secrets=secrets))
+                                            secrets=secrets, plan_id=plan.get('plan_id')))
         except _UnitExpired:
             failed += 1
             for later in units[number - 1:]:
@@ -624,13 +640,16 @@ def run_property_units(client: Any, plan: Dict[str, Any], directory: str,
     return {"done": done, "failed": failed, "not_attempted": not_attempted, "errors": errors}
 
 
-def unit_sidecar(unit: Dict[str, Any], units_dir: str) -> Optional[Dict[str, Any]]:
+def unit_sidecar(unit: Dict[str, Any], units_dir: str,
+                 plan_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
     """The unit's sidecar when its data file verifies, else None: not done.
 
     The packager's own check (``_check_fragment``), applied to one unit: the
     sidecar must exist and read as a JSON object, the CSV must exist, and the
     CSV's sha256 must equal the sidecar's. A unit answered with nothing is
-    done - its sidecar simply carries zero rows.
+    done - its sidecar simply carries zero rows. When ``plan_id`` is given,
+    the sidecar must also carry exactly that plan's id (fix 4, finding 3):
+    a sidecar from another plan, or with none, is not done.
     """
     sidecar_path = os.path.join(units_dir, unit["id"] + ".json")
     csv_path = os.path.join(units_dir, unit["id"] + ".csv")
@@ -641,6 +660,8 @@ def unit_sidecar(unit: Dict[str, Any], units_dir: str) -> Optional[Dict[str, Any
         return None
     if not isinstance(sidecar, dict) or not os.path.isfile(csv_path):
         return None
+    if plan_id is not None and sidecar.get("plan_id") != plan_id:
+        return None
     digest = hashlib.sha256()
     with open(csv_path, "rb") as handle:
         while chunk := handle.read(65536):
@@ -650,10 +671,12 @@ def unit_sidecar(unit: Dict[str, Any], units_dir: str) -> Optional[Dict[str, Any
     return sidecar
 
 
-def unit_is_done(unit: Dict[str, Any], units_dir: str) -> bool:
+def unit_is_done(unit: Dict[str, Any], units_dir: str,
+                 plan_id: Optional[str] = None) -> bool:
     """Whether the unit counts as done: its sidecar exists and matches its
-    data file. A missing, unreadable or mismatched sidecar is not done."""
-    return unit_sidecar(unit, units_dir) is not None
+    data file (and the given plan's id, when one is given). A missing,
+    unreadable or mismatched sidecar is not done."""
+    return unit_sidecar(unit, units_dir, plan_id) is not None
 
 
 def clear_temp_files(directory: str) -> None:

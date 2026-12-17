@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import sys
+import uuid
 
 from ops_metric_harvest.oie_contract import validate_recipe
 from ops_metric_harvest.version import __version__
@@ -240,21 +241,27 @@ def _selectors_digest(selectors):
 
 def _resume_problems(args, plan):
     """The frozen inputs a resume must match, checked before sign-in: one
-    line per mismatched argument, naming it. A field the plan does not record
-    cannot be checked - an older plan - and is skipped."""
+    line per mismatched argument, naming it. Fix 4 (finding 3): a field the
+    plan does not record is a refusal that names it, never a silent skip -
+    an old plan cannot be checked and does not resume."""
     problems = []
     # Fix 3 (finding 10): the server is compared in its NORMALIZED form, the
     # same one the client froze into the plan, so a trailing slash or the
     # /suite-api/api suffix on the command line always matches.
     from ops_metric_harvest.client import normalize_server
-    server = plan.get('server')
-    if server is not None and normalize_server(args.server) != server:
+    if 'server' not in plan:
+        problems.append('the frozen plan does not record --server; start a fresh run.')
+    elif normalize_server(args.server) != plan['server']:
         problems.append('--server does not match the frozen plan; start a fresh run.')
-    if 'days' in plan and plan['days'] != args.days:
+    if 'days' not in plan:
+        problems.append('the frozen plan does not record --days; start a fresh run.')
+    elif plan['days'] != args.days:
         problems.append('--days does not match the frozen plan; start a fresh run.')
     for flag, path, key in (('--metrics', args.metrics, 'metrics_sha256'),
                             ('--properties', args.properties, 'properties_sha256')):
         if key not in plan:
+            problems.append(f'the frozen plan does not record the {flag} digest; '
+                            'start a fresh run.')
             continue
         try:
             digest = _file_digest(path) if path else None
@@ -265,10 +272,20 @@ def _resume_problems(args, plan):
             problems.append(f'{flag} does not match the frozen plan; start a fresh run.')
     # Fix 2 (finding 6): the selection is compared through the digest the
     # plan froze - before sign-in, like every other comparison.
-    if 'selectors_sha256' in plan and plan['selectors_sha256'] != _selectors_digest(args.cluster):
+    if 'selectors_sha256' not in plan:
+        problems.append('the frozen plan does not record the --cluster selection; '
+                        'start a fresh run.')
+    elif plan['selectors_sha256'] != _selectors_digest(args.cluster):
         problems.append('--cluster does not match the frozen plan; start a fresh run.')
-    version = plan.get('tool_version')
-    if version and str(version).split('.')[0] != __version__.split('.')[0]:
+    if 'run_started_at' not in plan:
+        problems.append('the frozen plan does not record run_started_at; '
+                        'start a fresh run.')
+    if 'plan_id' not in plan:
+        problems.append('the frozen plan does not record plan_id; start a fresh run.')
+    if 'tool_version' not in plan:
+        problems.append('the frozen plan does not record the tool version; '
+                        'start a fresh run.')
+    elif str(plan['tool_version']).split('.')[0] != __version__.split('.')[0]:
         problems.append('the tool changed version family since the plan was frozen; '
                         'start a fresh run.')
     return problems
@@ -431,6 +448,13 @@ def _run(args):
             print(f'nothing to resume: {out}/{stem}.run has no saved scope record.',
                   file=sys.stderr)
             return 2
+        # Fix 4 (finding 3): the saved scope record belongs to THIS plan or
+        # it refuses - a record restored from another run's folder must not
+        # lend its scope to this plan's units.
+        if not isinstance(prepared, dict) or prepared.get('plan_id') != plan.get('plan_id'):
+            print(f'nothing to resume: {out}/{stem}.run has a saved scope record '
+                  'that does not belong to this plan.', file=sys.stderr)
+            return 2
         # Rule 9: the ORIGINAL start time the plan froze, when it froze
         # one; a plan without it packages without one.
         frozen_start = plan.get('run_started_at')
@@ -454,8 +478,10 @@ def _run(args):
         clear_temp_files(units_dir)
         clear_temp_files(os.path.join(run_path, 'statkeys'))
         all_units = list(plan['units']) + list(plan.get('prop_units') or [])
-        done_units = [unit for unit in all_units if unit_is_done(unit, units_dir)]
-        pending_units = [unit for unit in all_units if not unit_is_done(unit, units_dir)]
+        done_units = [unit for unit in all_units
+                      if unit_is_done(unit, units_dir, plan['plan_id'])]
+        pending_units = [unit for unit in all_units
+                         if not unit_is_done(unit, units_dir, plan['plan_id'])]
         for unit in pending_units:
             clear_unit_files(unit, units_dir)
         resume_state = (prepared, done_units, pending_units)
@@ -546,13 +572,13 @@ def _run(args):
             summary = run_metric_units(
                 client,
                 {**plan, 'units': [unit for unit in plan['units']
-                                   if not unit_is_done(unit, units_dir)]},
+                                   if not unit_is_done(unit, units_dir, plan['plan_id'])]},
                 units_dir, progress=on_progress, relogin=re_sign_in)
             # Batch part 4 and Finding 5, as the fresh run: properties after
             # metrics, and nothing at all when the metric phase stopped on an
             # expiry. Only the units without a sidecar are fetched.
             pending_props = [unit for unit in plan.get('prop_units') or []
-                             if not unit_is_done(unit, units_dir)]
+                             if not unit_is_done(unit, units_dir, plan['plan_id'])]
             if any(cause == "expired" for cause in summary["errors"].values()):
                 prop_summary = {"done": 0, "failed": 0, "not_attempted": len(pending_props),
                                 "errors": {unit["id"]: "expired" for unit in pending_props}}
@@ -565,7 +591,7 @@ def _run(args):
             done_ids = {unit['id'] for unit in done_units}
             summary['done'] += len(done_units) + prop_summary['done']
             summary['samples'] += sum(
-                int((unit_sidecar(unit, units_dir) or {}).get('rows') or 0)
+                int((unit_sidecar(unit, units_dir, plan['plan_id']) or {}).get('rows') or 0)
                 for unit in plan['units'] if unit['id'] in done_ids)
             summary['failed'] += prop_summary['failed']
             summary['not_attempted'] += prop_summary['not_attempted']
@@ -610,6 +636,11 @@ def _run(args):
                 return 1
             _clear_stale_scope_files(out, names=(f'{stem}.vm-crosswalk.csv',
                                                  f'{stem}.provenance.json'))
+            # Fix 4 (finding 3): a random id binds this plan to every artifact
+            # it leaves behind - the saved scope record and every unit
+            # sidecar - so a run folder restored from another run's pieces
+            # can never pass a resume's checks.
+            plan_id = uuid.uuid4().hex
             prepared = walk_scope(client, clusters, payloads, out,
                                   tables_directory=os.path.join(run_dir, 'scope'),
                                   crosswalk_name=f'{stem}.vm-crosswalk.csv')
@@ -619,7 +650,8 @@ def _run(args):
             # The scope record the run saves for itself: `--resume` packages
             # from this frozen scope, never from a re-walk.
             with open(os.path.join(run_dir, 'scope.json'), 'w', encoding='utf-8') as handle:
-                json.dump(_redact(prepared, secrets), handle, sort_keys=True)
+                json.dump(_redact({**prepared, 'plan_id': plan_id}, secrets), handle,
+                          sort_keys=True)
             if prepared['scope_status'] != 'COMPLETE':
                 for label in prepared['failed_clusters']:
                     print(f'Scope incomplete for {label}', file=sys.stderr)
@@ -628,8 +660,10 @@ def _run(args):
             plan = build_plan(prepared['object_details'], fields, int(time.time() * 1000),
                               days=args.days, property_fields=property_fields)
             plan['server'], plan['tool_version'] = client.server, __version__
-            # What a resume must be checked against: the original start time,
-            # the selection and the two input files' digests.
+            # What a resume must be checked against: the plan's own id, the
+            # original start time, the selection and the two input files'
+            # digests.
+            plan['plan_id'] = plan_id
             plan['run_started_at'] = run_started_at
             plan['selectors'] = list(selectors)
             # Fix 2 (finding 6): the selection's digest, so a resume compares

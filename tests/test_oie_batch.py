@@ -4546,32 +4546,89 @@ def test_resume_with_a_changed_plan_argument_is_refused_by_name(clustered, tmp_p
     assert calls[mark:] == []
 
 
-def test_a_plan_without_the_new_recorded_fields_still_resumes(clustered, tmp_path, capsys,
-                                                              monkeypatch):
-    """Rule 3's tail: the fields a resume checks were not all recorded when
-    the plan was frozen. A plan missing them cannot be checked for them and
-    is not refused for it - but a plan with no saved scope record has
-    nothing to package from, and that is a usage error too."""
+def test_a_plan_missing_a_compared_field_is_refused_by_name(clustered, tmp_path, capsys,
+                                                            monkeypatch):
+    """Fix 4 (finding 3): a comparison field missing from the plan is a
+    refusal that NAMES it, never a silent skip. And the saved scope record
+    must carry the plan's id: one from another plan, or with none, refuses
+    the resume - before sign-in, changing nothing."""
     from ops_metric_harvest import cli
     url, fixture, calls, control = clustered
     fixture.throttle_served = True
     run_cmd = _cancelled_run(clustered, tmp_path, monkeypatch)
     out = tmp_path / 'harvest'
     run_dir = out / 'harvest.run'
+    plan_path = run_dir / 'plan.json'
+    original = json.loads(plan_path.read_text(encoding='utf-8'))
+    capsys.readouterr()
+
+    def refused_without(key, named):
+        plan = dict(original)
+        plan.pop(key)
+        plan_path.write_text(json.dumps(plan, sort_keys=True) + '\n', encoding='utf-8')
+        mark = len(calls)
+        code = cli.main([*run_cmd, '--resume'])
+        captured = capsys.readouterr()
+        assert code == 2, captured.out + captured.err
+        assert named in (captured.out + captured.err)
+        assert calls[mark:] == []
+        assert not (out / 'harvest.zip').exists()
+
+    refused_without('metrics_sha256', '--metrics')
+    refused_without('properties_sha256', '--properties')
+    refused_without('selectors_sha256', '--cluster')
+    refused_without('run_started_at', 'run_started_at')
+    refused_without('plan_id', 'plan_id')
+    plan_path.write_text(json.dumps(original, sort_keys=True) + '\n', encoding='utf-8')
+    # The saved scope record belongs to the plan or refuses: another plan's
+    # record, or none at all, is refused before sign-in.
+    scope_path = run_dir / 'scope.json'
+    scope = json.loads(scope_path.read_text(encoding='utf-8'))
+    for broken in ({**scope, 'plan_id': 'another-plan'}, {k: v for k, v in scope.items()
+                                                          if k != 'plan_id'}):
+        scope_path.write_text(json.dumps(broken, sort_keys=True), encoding='utf-8')
+        mark = len(calls)
+        code = cli.main([*run_cmd, '--resume'])
+        captured = capsys.readouterr()
+        assert code == 2, captured.out + captured.err
+        assert 'scope' in (captured.out + captured.err)
+        assert calls[mark:] == []
+    scope_path.write_text(json.dumps(scope, sort_keys=True), encoding='utf-8')
+
+
+def test_a_sidecar_from_another_plan_is_not_done(clustered, tmp_path, capsys, monkeypatch):
+    """Fix 4 (finding 3): every unit sidecar carries the plan's id, and a
+    sidecar with another or no plan_id is NOT done: the resume removes it
+    and fetches the unit again, however good its digest looks."""
+    import zipfile
+    from ops_metric_harvest import cli
+    from ops_metric_harvest.oie_batch import unit_is_done, unit_sidecar
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    run_cmd = _cancelled_run(clustered, tmp_path, monkeypatch)
+    run_dir = tmp_path / 'harvest' / 'harvest.run'
+    units_dir = run_dir / 'units'
     with open(run_dir / 'plan.json', encoding='utf-8') as handle:
         plan = json.load(handle)
-    for key in ('run_started_at', 'selectors', 'metrics_sha256', 'properties_sha256'):
-        plan.pop(key, None)
-    with open(run_dir / 'plan.json', 'w', encoding='utf-8') as handle:
-        json.dump(plan, handle, sort_keys=True)
-        handle.write('\n')
-    # No scope record: nothing to resume from, one line, exit 2.
-    (run_dir / 'scope.json').unlink()
+    first = plan['units'][0]
+    sidecar_path = units_dir / (first['id'] + '.json')
+    sidecar = json.loads(sidecar_path.read_text(encoding='utf-8'))
+    assert sidecar['plan_id'] == plan['plan_id']
+    # The helper: another plan's id, or no check at all, decides it.
+    assert unit_is_done(first, str(units_dir)) is True
+    assert unit_is_done(first, str(units_dir), plan_id='another-plan') is False
+    # A sidecar holding another plan's id: the resume refetches its unit.
+    sidecar['plan_id'] = 'another-plan'
+    sidecar_path.write_text(json.dumps(sidecar, sort_keys=True) + '\n', encoding='utf-8')
+    assert unit_sidecar(first, str(units_dir), plan_id=plan['plan_id']) is None
+    assert unit_is_done(first, str(units_dir), plan_id=plan['plan_id']) is False
+    capsys.readouterr()
     code = cli.main([*run_cmd, '--resume'])
     captured = capsys.readouterr()
-    assert code == 2
-    assert 'resume' in (captured.out + captured.err)
-    assert not (out / 'harvest.zip').exists()
+    assert code == 0, captured.out + captured.err
+    assert 'resuming: 0 units already done, 4 to fetch.' in captured.out.splitlines()
+    with zipfile.ZipFile(tmp_path / 'harvest' / 'harvest.zip') as archive:
+        assert json.loads(archive.read('manifest.json'))['status'] == 'COMPLETE'
 
 
 def test_resume_refuses_an_existing_package_and_clears_a_dead_packaging(clustered, tmp_path,
