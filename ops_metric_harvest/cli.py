@@ -353,6 +353,13 @@ def _run(args):
         print(f'stem {stem!r}: use letters, digits, dot, dash, underscore and space only',
               file=sys.stderr)
         return 1
+    # Rule 1: the two property flags are opposites - --properties names a
+    # file, --no-properties skips the phase. Both together is a usage error,
+    # caught before sign-in like every other one.
+    if getattr(args, 'no_properties', False) and args.properties:
+        print('--no-properties and --properties contradict each other; give one.',
+              file=sys.stderr)
+        return 1
     from ops_metric_harvest.oie_export import INCOMPLETE_SUFFIX
     # The resume flag: `--resume` finishes an unfinished run in OUT. With no
     # frozen plan to finish it is a usage error - caught before sign-in, like
@@ -375,23 +382,31 @@ def _run(args):
                 print(f'refusing to resume: {sub} is a symlink; '
                       'a resume never writes through one.', file=sys.stderr)
                 return 2
-    # Step 3.1: the metrics file is read before signing in. A resume never
+    # Step 3.1: the metrics list is read before signing in. A resume never
     # reads the input files: _resume_problems checks the digests the plan
-    # froze against the files' bytes.
+    # froze against the bytes on disk - or, for a shipped list, against the
+    # list this tool ships.
+    from ops_metric_harvest import defaults
     fields, property_fields = None, None
     metrics_digest = properties_digest = None
     if not resume:
-        # Fix 5 (finding 9): each input file is read ONCE - the bytes parsed
-        # are the bytes the plan digests, so an edit between parse and digest
+        # Rule 1: with no --metrics the run fetches the list shipped inside
+        # the package; with --properties (or no --properties and no
+        # --no-properties) it fetches the shipped properties list.
+        # Fix 5 (finding 9): each input is read ONCE - the bytes parsed are
+        # the bytes the plan digests, so an edit between parse and digest
         # can never bind the plan to one content and its digest to another.
+        if args.metrics:
+            try:
+                with open(args.metrics, 'rb') as handle:
+                    metrics_bytes = handle.read()
+            except OSError as exc:
+                print(str(exc).splitlines()[0], file=sys.stderr)
+                return 1
+        else:
+            metrics_bytes = defaults.read_metrics()
         try:
-            with open(args.metrics, 'rb') as handle:
-                metrics_bytes = handle.read()
-        except OSError as exc:
-            print(str(exc).splitlines()[0], file=sys.stderr)
-            return 1
-        try:
-            fields = load_metric_fields(args.metrics, data=metrics_bytes)
+            fields = load_metric_fields(args.metrics or defaults.METRICS, data=metrics_bytes)
         except ValueError as exc:
             print(str(exc).splitlines()[0], file=sys.stderr)
             return 1
@@ -410,18 +425,23 @@ def _run(args):
                     print(f'The metrics file holds an invalid stat key for {kind}: {exc}',
                           file=sys.stderr)
                     return 1
-        # Batch part 4: the properties file is read and its keys checked with the
-        # same contract check, before any folder is created or sign-in happens.
-        if args.properties:
+        # Batch part 4: the properties list is read and its keys checked with
+        # the same contract check, before any folder is created or sign-in
+        # happens. --no-properties is the one way to skip the phase.
+        if not getattr(args, 'no_properties', False):
+            if args.properties:
+                try:
+                    with open(args.properties, 'rb') as handle:
+                        properties_bytes = handle.read()
+                except OSError as exc:
+                    print(str(exc).splitlines()[0], file=sys.stderr)
+                    return 1
+            else:
+                properties_bytes = defaults.read_properties()
             try:
-                with open(args.properties, 'rb') as handle:
-                    properties_bytes = handle.read()
-            except OSError as exc:
-                print(str(exc).splitlines()[0], file=sys.stderr)
-                return 1
-            try:
-                property_fields = load_metric_fields(args.properties, keys_header='propertyKeys',
-                                                     data=properties_bytes)
+                property_fields = load_metric_fields(
+                    args.properties or defaults.PROPERTIES, keys_header='propertyKeys',
+                    data=properties_bytes)
             except ValueError as exc:
                 print(str(exc).splitlines()[0], file=sys.stderr)
                 return 1
@@ -885,10 +905,14 @@ def main(argv=None):
     run.add_argument('--insecure', action='store_true',
                      help='Skip TLS certificate checks (one warning on stderr)')
     run.add_argument('--out', required=True, help='Output folder')
-    run.add_argument('--metrics', required=True, metavar='FILE',
-                     help='CSV headed ResourceKind,statKeys listing what to fetch')
+    run.add_argument('--metrics', metavar='FILE',
+                     help='CSV headed ResourceKind,statKeys listing what to fetch; '
+                          'the shipped list when absent')
     run.add_argument('--properties', metavar='FILE',
-                     help='CSV headed ResourceKind,propertyKeys listing latest properties to fetch')
+                     help='CSV headed ResourceKind,propertyKeys listing latest properties '
+                          'to fetch; the shipped list when absent')
+    run.add_argument('--no-properties', action='store_true',
+                     help='Skip property fetching entirely')
     run.add_argument('--cluster', action='append',
                      help='Resource ID, vcenter/cluster or vcenter/object ID; repeatable')
     run.add_argument('--days', type=int, default=30, help='Days of history to fetch')
