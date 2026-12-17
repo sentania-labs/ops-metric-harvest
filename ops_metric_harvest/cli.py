@@ -287,8 +287,8 @@ def _resume_problems(args, plan):
         source = plan[source_key]
         if source == 'none':
             if path:
-                problems.append(f'{flag} names a file but the frozen plan fetched no '
-                                'properties; start a fresh run.')
+                problems.append(f'{flag} names a file but the frozen plan skipped '
+                                'that phase; start a fresh run.')
             continue
         if source == 'shipped':
             if path:
