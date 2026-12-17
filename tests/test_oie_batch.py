@@ -5523,3 +5523,60 @@ def test_the_defaults_command_writes_the_shipped_lists_without_a_server(tmp_path
     assert len(lines) == 1 and 'exists' in lines[0]
     assert (out / defaults.PROPERTIES).read_text(encoding='utf-8') == 'do not touch\n'
     assert not (out / defaults.METRICS).exists()
+
+
+def test_a_run_with_no_flags_completes_with_units_for_the_kinds_and_unsupported_rows_for_the_rest(
+        clustered, tmp_path, capsys, monkeypatch):
+    """Rule 8: through `run` with neither flag the run finishes COMPLETE
+    against the fake - units for the shipped kinds the fake holds, and
+    coverage rows `unsupported` (not errors) for the shipped keys the fake
+    does not collect."""
+    import csv as csvmod
+    import io as iomod
+    import zipfile
+    from ops_metric_harvest import cli, defaults
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    out = tmp_path / 'harvest'
+    assert cli.main(['run', '--server', url, '--user', USER, '--password-env',
+                     'OMH_TEST_PASSWORD', '--out', str(out),
+                     '--cluster', 'vc-harbor-01/Quay-A', '--days', '1',
+                     '--name', 'harvest']) == 0
+    captured = capsys.readouterr()
+    lines = [line for line in captured.out.splitlines() if line.strip()]
+    assert lines[-1] == f'packaged: {out / "harvest.zip"} (COMPLETE)'
+    # Units exist for the shipped kinds the fake holds, with the shipped keys.
+    with open(out / 'harvest.run' / 'plan.json', encoding='utf-8') as handle:
+        plan = json.load(handle)
+    shipped = {}
+    for row in list(csvmod.reader(iomod.StringIO(
+            defaults.read_metrics().decode('utf-8-sig'))))[1:]:
+        if row and row[0].strip():
+            shipped[row[0]] = row[1:]
+    kinds = {unit['kind'] for unit in plan['units']}
+    assert {'VirtualMachine', 'HostSystem', 'ClusterComputeResource'} <= kinds
+    assert kinds <= set(shipped)
+    for unit in plan['units']:
+        assert unit['keys'] == shipped[unit['kind']]
+    # Coverage: the fake lacks shipped keys, so rows exist marked
+    # 'unsupported' - and nothing failed or was denied: COMPLETE holds.
+    with zipfile.ZipFile(out / 'harvest.zip') as archive:
+        rows = list(csvmod.DictReader(iomod.StringIO(
+            archive.read('coverage.csv').decode('utf-8'))))
+    assert rows
+    outcomes = {row['outcome'] for row in rows}
+    assert outcomes <= {'returned', 'empty', 'unsupported'}, outcomes
+    assert 'unsupported' in outcomes, 'the fake lacks shipped keys, yet nothing is unsupported'
+    # Every requested key on a coverage row comes from a shipped list.
+    shipped_properties = set()
+    for row in list(csvmod.reader(iomod.StringIO(
+            defaults.read_properties().decode('utf-8-sig'))))[1:]:
+        if row and row[0].strip():
+            shipped_properties.update(row[1:])
+    union_metrics = {key for keys in shipped.values() for key in keys}
+    for row in rows:
+        if row['field_type'] == 'metric':
+            assert row['field_key'] in union_metrics
+        elif row['field_type'] == 'property':
+            assert row['field_key'] in shipped_properties
