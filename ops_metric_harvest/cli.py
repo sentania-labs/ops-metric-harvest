@@ -332,6 +332,17 @@ def _resume_problems(args, plan):
     return problems
 
 
+def _source_label(source, file_name, version):
+    """Rule 4: which list a phase used, for the manifest and the provenance -
+    the shipped list names this tool's version; a user file names its BASE
+    name, never its full path."""
+    if source == 'shipped':
+        return f'shipped (tool {version})'
+    if source == 'user':
+        return os.path.basename(file_name or '') or 'user file'
+    return 'none'
+
+
 def _build_relogin(client, args, secrets, sign_ins):
     """The run's re-sign-in callback, from the client and the credentials the
     first sign-in already held: no prompt and no file.
@@ -426,6 +437,10 @@ def _run(args):
     metrics_source = 'user' if args.metrics else 'shipped'
     properties_source = ('none' if getattr(args, 'no_properties', False)
                          else ('user' if args.properties else 'shipped'))
+    # Rule 4: the base names ride in the plan so the manifest and the
+    # provenance can name a user file without a path.
+    metrics_file = os.path.basename(args.metrics) if args.metrics else None
+    properties_file = os.path.basename(args.properties) if args.properties else None
     if not resume:
         # Rule 1: with no --metrics the run fetches the list shipped inside
         # the package; with --properties (or no --properties and no
@@ -762,8 +777,15 @@ def _run(args):
             prepared = walk_scope(client, clusters, payloads, out,
                                   tables_directory=os.path.join(run_dir, 'scope'),
                                   crosswalk_name=f'{stem}.vm-crosswalk.csv')
-            write_provenance(out, _redact(scope_provenance(client, clusters, selectors, prepared),
-                                          secrets),
+            # Rule 4: the provenance says which list each phase used -
+            # shipped (naming this tool's version) or the user file's base
+            # name, never a path.
+            provenance = scope_provenance(client, clusters, selectors, prepared)
+            provenance['metrics_source'] = _source_label(metrics_source, metrics_file,
+                                                         __version__)
+            provenance['properties_source'] = _source_label(properties_source,
+                                                            properties_file, __version__)
+            write_provenance(out, _redact(provenance, secrets),
                              file_name=f'{stem}.provenance.json')
             # The scope record the run saves for itself: `--resume` packages
             # from this frozen scope, never from a re-walk.
@@ -795,6 +817,10 @@ def _run(args):
             # user file the plan never named.
             plan['metrics_source'] = metrics_source
             plan['properties_source'] = properties_source
+            # Rule 4: the base names, so the manifest can name a user file
+            # without a path; null when the phase used the shipped list.
+            plan['metrics_file'] = metrics_file
+            plan['properties_file'] = properties_file
             with open(os.path.join(run_dir, 'plan.json'), 'w', encoding='utf-8') as handle:
                 json.dump(_redact(plan, secrets), handle, sort_keys=True)
                 handle.write('\n')

@@ -1090,6 +1090,17 @@ def _record_zip_in_provenance(out: str, stem: str, result: Any,
         raise
 
 
+def _source_label(plan: Dict[str, Any], phase: str) -> str:
+    """Rule 4: which list the plan says a phase used - 'shipped (tool X)' or
+    the user file's base name, never its path."""
+    source = plan.get(f'{phase}_source')
+    if source == 'shipped':
+        return f"shipped (tool {plan.get('tool_version') or 'unknown'})"
+    if source == 'user':
+        return os.path.basename(plan.get(f'{phase}_file') or '') or 'user file'
+    return 'none'
+
+
 def package_run(out: str, stem: str, plan: Dict[str, Any], prepared: Dict[str, Any],
                 selectors: List[str], coverage_rows: List[Dict[str, Any]],
                 expired: bool = False, secrets: Optional[List[str]] = None,
@@ -1123,6 +1134,10 @@ def package_run(out: str, stem: str, plan: Dict[str, Any], prepared: Dict[str, A
                 "clusters": selectors,
                 "metric_units": len(plan.get("units") or []),
                 "property_units": len(plan.get("prop_units") or [])}
+    # Rule 4: the manifest names which list each phase used - the shipped
+    # list with this run's tool version, a user file by BASE name only.
+    run_info["metrics_source"] = _source_label(plan, "metrics")
+    run_info["properties_source"] = _source_label(plan, "properties")
     # When the run started (before sign-in) and when its last unit finished,
     # in the contract's timestamp format.
     if run_started_at is not None:

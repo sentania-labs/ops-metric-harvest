@@ -5454,3 +5454,49 @@ def test_a_resume_without_the_flags_keeps_the_plans_own_lists(clustered, tmp_pat
     captured = capsys.readouterr()
     assert code == 0, captured.out + captured.err
     assert 'resuming:' in captured.out
+
+
+def test_the_manifest_and_provenance_name_which_lists_the_run_used(clustered, tmp_path, capsys,
+                                                                   monkeypatch):
+    """Rule 4: the manifest and the provenance say WHICH list each phase
+    used - 'shipped (tool <version>)' for the shipped list, the user file's
+    BASE NAME for a file, never its full path."""
+    import zipfile
+    from ops_metric_harvest import __version__, cli
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    shipped_label = f'shipped (tool {__version__})'
+    # A run with no flags: both lists shipped.
+    assert cli.main(['run', '--server', clustered[0], '--user', USER, '--password-env',
+                     'OMH_TEST_PASSWORD', '--out', str(tmp_path / 'harvest'),
+                     '--cluster', 'vc-harbor-01/Quay-A', '--days', '1',
+                     '--name', 'harvest']) == 0
+    capsys.readouterr()
+    with zipfile.ZipFile(tmp_path / 'harvest' / 'harvest.zip') as archive:
+        manifest = json.loads(archive.read('manifest.json'))
+    assert manifest['metrics_source'] == shipped_label
+    assert manifest['properties_source'] == shipped_label
+    with open(tmp_path / 'harvest' / 'harvest.provenance.json', encoding='utf-8') as handle:
+        provenance = json.load(handle)
+    assert provenance['metrics_source'] == shipped_label
+    assert provenance['properties_source'] == shipped_label
+    # A run with both user files: the base names, never the paths.
+    metrics = _metrics_file(tmp_path)
+    props = tmp_path / 'props.csv'
+    props.write_text('ResourceKind,propertyKeys\n'
+                     'VirtualMachine,summary|hostname\n', encoding='utf-8')
+    assert cli.main(['run', '--server', clustered[0], '--user', USER, '--password-env',
+                     'OMH_TEST_PASSWORD', '--out', str(tmp_path / 'files'),
+                     '--metrics', metrics, '--properties', str(props),
+                     '--cluster', 'vc-harbor-01/Quay-A', '--days', '1',
+                     '--name', 'files']) == 0
+    capsys.readouterr()
+    with zipfile.ZipFile(tmp_path / 'files' / 'files.zip') as archive:
+        raw = archive.read('manifest.json').decode('utf-8')
+        manifest = json.loads(raw)
+    assert manifest['metrics_source'] == 'metrics.csv'
+    assert manifest['properties_source'] == 'props.csv'
+    assert str(tmp_path) not in raw
+    with open(tmp_path / 'files' / 'files.provenance.json', encoding='utf-8') as handle:
+        provenance = json.load(handle)
+    assert provenance['metrics_source'] == 'metrics.csv'
+    assert provenance['properties_source'] == 'props.csv'
