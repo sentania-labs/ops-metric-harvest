@@ -1035,7 +1035,8 @@ def _record_scope(writer: Any, prepared: Dict[str, Any]) -> None:
 def _record_zip_in_provenance(out: str, stem: str, result: Any,
                               sign_ins: Optional[int] = None,
                               secrets: Optional[List[str]] = None,
-                              resumed: Optional[int] = None) -> None:
+                              resumed: Optional[int] = None,
+                              run_started_at: Optional[int] = None) -> None:
     """The run's provenance record gains the ZIP's file name and status, and
     the number of sign-ins the run needed (the first one included).
     Nothing else in OUT is touched: the crosswalk, the run folder and its
@@ -1062,6 +1063,10 @@ def _record_zip_in_provenance(out: str, stem: str, result: Any,
         provenance["sign_ins"] = sign_ins
     if resumed is not None:
         provenance["resumed"] = resumed
+    # Fix 6 (finding 8): the manifest's start time rides in the provenance
+    # too - the same run, from the same original start, however many resumes.
+    if run_started_at is not None:
+        provenance["run_started_at"] = format_timestamp(run_started_at)
     held = [s for s in (secrets or []) if s]
     if held:
         provenance = redact_secrets(provenance, held)
@@ -1142,5 +1147,5 @@ def package_run(out: str, stem: str, plan: Dict[str, Any], prepared: Dict[str, A
             else "COMPLETE"
         result = writer.finish(status, "the session expired" if expired else "")
         _record_zip_in_provenance(out, stem, result, sign_ins, secrets=held,
-                                  resumed=resumed)
+                                  resumed=resumed, run_started_at=run_started_at)
         return result

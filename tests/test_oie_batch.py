@@ -5046,3 +5046,43 @@ def test_the_plan_digests_the_bytes_it_parsed(clustered, tmp_path, capsys, monke
     assert code == 2, captured.out + captured.err
     assert '--metrics' in (captured.out + captured.err)
     assert calls[mark:] == []
+
+
+def test_an_interrupted_resume_still_counts(clustered, tmp_path, capsys, monkeypatch):
+    """Fix 6 (finding 8): `resumed` is incremented and written atomically at
+    the START of each resume, so a resume interrupted before it packaged
+    still counts - and the provenance carries the original run_started_at,
+    as the manifest does."""
+    import zipfile
+    from ops_metric_harvest import cli
+    from ops_metric_harvest.client import OpsClient
+    from ops_metric_harvest.oie_csv import format_timestamp
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    run_cmd = _cancelled_run(clustered, tmp_path, monkeypatch)
+    out = tmp_path / 'harvest'
+    run_dir = out / 'harvest.run'
+    with open(run_dir / 'plan.json', encoding='utf-8') as handle:
+        plan = json.load(handle)
+    # Resume #1: cancelled during collection, before any packaging.
+    real_request = _interrupt_after(monkeypatch, 1)
+    with pytest.raises(KeyboardInterrupt):
+        cli.main([*run_cmd, '--resume'])
+    monkeypatch.setattr(OpsClient, '_request', real_request)
+    # The count rode in the run folder from the START: resume #1 is counted
+    # even though it died mid-fetch.
+    assert (run_dir / 'resumed').read_text(encoding='utf-8').strip() == '1'
+    # Resume #2 finishes the run.
+    capsys.readouterr()
+    code = cli.main([*run_cmd, '--resume'])
+    captured = capsys.readouterr()
+    assert code == 0, captured.out + captured.err
+    with zipfile.ZipFile(out / 'harvest.zip') as archive:
+        manifest = json.loads(archive.read('manifest.json'))
+    assert manifest['status'] == 'COMPLETE'
+    assert manifest['resumed'] == 2
+    assert manifest['run_started_at'] == format_timestamp(plan['run_started_at'])
+    with open(out / 'harvest.provenance.json', encoding='utf-8') as handle:
+        provenance = json.load(handle)
+    assert provenance['resumed'] == 2
+    assert provenance['run_started_at'] == format_timestamp(plan['run_started_at'])

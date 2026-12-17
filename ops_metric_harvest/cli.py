@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import sys
+import tempfile
 import uuid
 
 from ops_metric_harvest.oie_contract import validate_recipe
@@ -503,7 +504,29 @@ def _run(args):
                          if not unit_is_done(unit, units_dir, plan['plan_id'])]
         for unit in pending_units:
             clear_unit_files(unit, units_dir)
-        resume_state = (prepared, done_units, pending_units)
+        # Fix 6 (finding 8): the resume count is incremented and written ATOMICALLY
+        # AT THE START of the resume, not after collection - an interrupted resume
+        # that never packaged still counts. The write uses a temp file + rename, so
+        # a crash mid-write leaves either the old count or the new one, never a half.
+        counter_path = os.path.join(run_path, 'resumed')
+        try:
+            with open(counter_path, encoding='utf-8') as handle:
+                times = int(handle.read().strip() or 0)
+        except (OSError, ValueError):
+            times = 0
+        times += 1
+        fd, tmp = tempfile.mkstemp(dir=run_path, prefix='resumed.', suffix='.tmp')
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+                handle.write(f'{times}\n')
+            os.replace(tmp, counter_path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        resume_state = (prepared, done_units, pending_units, times)
     try:
         os.makedirs(out, exist_ok=True)
     except OSError as exc:
@@ -583,7 +606,7 @@ def _run(args):
             # and packaging-junk cleanup already ran. Rule 2: the frozen plan
             # and the saved scope record are the resumed run's whole world -
             # no inventory, no walk, no re-plan.
-            prepared, done_units, pending_units = resume_state
+            prepared, done_units, pending_units, resumed = resume_state
             # Rule 10: one line names what is done and what is still to fetch.
             print(f'resuming: {len(done_units)} units already done, '
                   f'{len(pending_units)} to fetch.')
@@ -615,19 +638,6 @@ def _run(args):
             summary['failed'] += prop_summary['failed']
             summary['not_attempted'] += prop_summary['not_attempted']
             summary['errors'].update(prop_summary['errors'])
-            # Rule 9: how many times this run has been resumed, this one
-            # included. The count rides in the run folder, so a run resumed
-            # again keeps counting.
-            counter = os.path.join(run_path, 'resumed')
-            try:
-                with open(counter, encoding='utf-8') as handle:
-                    times = int(handle.read().strip() or 0)
-            except (OSError, ValueError):
-                times = 0
-            times += 1
-            with open(counter, 'w', encoding='utf-8') as handle:
-                handle.write(f'{times}\n')
-            resumed = times
         else:
             inventory, payloads = cluster_inventory(client)
             if selectors:
