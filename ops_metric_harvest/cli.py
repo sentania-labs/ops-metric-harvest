@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 import tempfile
@@ -12,6 +13,13 @@ import uuid
 
 from ops_metric_harvest.oie_contract import validate_recipe
 from ops_metric_harvest.version import __version__
+
+# Fix 7 (finding 1): the shapes the planner's unit ids and the inventory's
+# object ids always have. A resume refuses a saved-plan id outside them:
+# slashes, a leading dot or an empty id can name no path the planner made.
+_UNIT_ID = re.compile(r'metrics-\d{4}-\d{2}-\d{2}-[A-Za-z0-9_-]+-\d{3}'
+                      r'|props[w]?-[A-Za-z0-9_-]+-\d{3}')
+_OBJECT_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]*')
 
 
 def _plain_http_allowed(server: str) -> bool:
@@ -357,6 +365,16 @@ def _run(args):
     if resume and not os.path.isfile(os.path.join(run_path, 'plan.json')):
         print(f'nothing to resume: {out}/{stem}.run has no plan.json.', file=sys.stderr)
         return 2
+    if resume:
+        # Fix 7 (finding 1): a symlink anywhere on the resume's write path
+        # would send cleanup and packaging somewhere else - refuse before
+        # sign-in: STEM.run itself, or its units, statkeys or scope folder.
+        for sub in (run_path, os.path.join(run_path, 'units'),
+                    os.path.join(run_path, 'statkeys'), os.path.join(run_path, 'scope')):
+            if os.path.islink(sub):
+                print(f'refusing to resume: {sub} is a symlink; '
+                      'a resume never writes through one.', file=sys.stderr)
+                return 2
     # Step 3.1: the metrics file is read before signing in. A resume never
     # reads the input files: _resume_problems checks the digests the plan
     # froze against the files' bytes.
@@ -458,6 +476,20 @@ def _run(args):
             for problem in problems:
                 print(problem, file=sys.stderr)
             return 2
+        # Fix 7 (finding 1): unit ids and object ids read from the saved plan
+        # must match the patterns the planner and the inventory always make -
+        # an id carrying a slash or a dot-dot could direct cleanup or a
+        # statkeys cache write outside the run folder.
+        for unit in list(plan.get('units') or []) + list(plan.get('prop_units') or []):
+            if not _UNIT_ID.fullmatch(str(unit.get('id') or '')):
+                print(f'refusing to resume: the frozen plan holds a unit id the '
+                      f'planner never made: {unit.get("id")!r}', file=sys.stderr)
+                return 2
+            for object_id in unit.get('objects') or []:
+                if not _OBJECT_ID.fullmatch(str(object_id)):
+                    print(f'refusing to resume: the frozen plan holds an object id '
+                          f'the inventory never made: {object_id!r}', file=sys.stderr)
+                    return 2
         # Fix 2 (finding 6): the saved scope record is checked here too -
         # before sign-in and before ANYTHING is deleted. A resume packages
         # from this frozen scope, never from a re-walk.

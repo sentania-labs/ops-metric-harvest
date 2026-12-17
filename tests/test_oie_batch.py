@@ -5086,3 +5086,68 @@ def test_an_interrupted_resume_still_counts(clustered, tmp_path, capsys, monkeyp
         provenance = json.load(handle)
     assert provenance['resumed'] == 2
     assert provenance['run_started_at'] == format_timestamp(plan['run_started_at'])
+
+
+def test_a_resume_refuses_symlinked_paths_and_ids_the_planner_never_made(
+        clustered, tmp_path, capsys, monkeypatch):
+    """Fix 7 (finding 1): a symlink at STEM.run or its units/statkeys/scope
+    folder, and a unit or object id in the saved plan the planner never
+    made, refuse the resume BEFORE sign-in - one line, exit 2, nothing
+    fetched and nothing outside the run touched."""
+    from ops_metric_harvest import cli
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    run_cmd = _cancelled_run(clustered, tmp_path, monkeypatch)
+    out = tmp_path / 'harvest'
+    run_dir = out / 'harvest.run'
+    plan_path = run_dir / 'plan.json'
+    original = json.loads(plan_path.read_text(encoding='utf-8'))
+    capsys.readouterr()
+
+    def refused(named):
+        mark = len(calls)
+        code = cli.main([*run_cmd, '--resume'])
+        captured = capsys.readouterr()
+        assert code == 2, captured.out + captured.err
+        assert named in (captured.out + captured.err)
+        assert calls[mark:] == []
+        return captured
+
+    # The units folder is a symlink to a sibling: refused, the sibling untouched.
+    sibling = tmp_path / 'sibling-units'
+    sibling.mkdir()
+    (run_dir / 'units').rename(run_dir / 'units-real')
+    (run_dir / 'units').symlink_to(sibling)
+    refused('units')
+    assert list(sibling.iterdir()) == []
+    (run_dir / 'units').unlink()
+    (run_dir / 'units-real').rename(run_dir / 'units')
+    # The statkeys folder the same way.
+    (run_dir / 'statkeys').rename(run_dir / 'statkeys-real')
+    (run_dir / 'statkeys').symlink_to(sibling)
+    refused('statkeys')
+    assert list(sibling.iterdir()) == []
+    (run_dir / 'statkeys').unlink()
+    (run_dir / 'statkeys-real').rename(run_dir / 'statkeys')
+    # STEM.run itself is a symlink: the plan check passes THROUGH it; refuse.
+    run_dir.rename(out / 'harvest.run-real')
+    run_dir.symlink_to(out / 'harvest.run-real')
+    refused('harvest.run')
+    run_dir.unlink()
+    (out / 'harvest.run-real').rename(run_dir)
+    # Unit ids and object ids from the saved plan must match the planner's
+    # patterns: an id carrying slashes could direct cleanup outside the run.
+    for mutation, named in (
+            ({'units': [{**original['units'][0], 'id': '../escape'}]
+              + original['units'][1:]}, '../escape'),
+            ({'units': [{**original['units'][0], 'objects': ['../evil']}]
+              + original['units'][1:]}, '../evil')):
+        plan_path.write_text(json.dumps({**original, **mutation}, sort_keys=True),
+                             encoding='utf-8')
+        refused(named)
+    plan_path.write_text(json.dumps(original, sort_keys=True), encoding='utf-8')
+    # The plan is intact again: the resume runs to completion.
+    code = cli.main([*run_cmd, '--resume'])
+    captured = capsys.readouterr()
+    assert code == 0, captured.out + captured.err
+    assert (out / 'harvest.zip').exists()
