@@ -4995,3 +4995,54 @@ def test_the_same_server_spelling_always_matches(clustered, tmp_path, capsys, mo
     captured = capsys.readouterr()
     assert code == 0, captured.out + captured.err
     assert (tmp_path / 'harvest' / 'harvest.zip').exists()
+
+
+def test_the_plan_digests_the_bytes_it_parsed(clustered, tmp_path, capsys, monkeypatch):
+    """Fix 5 (finding 9): the digest the plan records is of the SAME bytes
+    that were parsed - each input file is read once. A file edited between
+    the parse and a second read cannot bind the plan to one content while
+    its digest describes another."""
+    import time
+    import ops_metric_harvest.oie_batch as oie_batch
+    from ops_metric_harvest import cli
+    from ops_metric_harvest.client import OpsClient
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    metrics = tmp_path / 'metrics.csv'
+    metrics.write_text('ResourceKind,statKeys\nVirtualMachine,cpu|usage_average\n'
+                       'HostSystem,cpu|usage_average\n', encoding='utf-8')
+    monkeypatch.setenv('OMH_TEST_PASSWORD', PASSWORD)
+    monkeypatch.setattr(time, 'time', lambda: EPOCH_MS / 1000)
+    real_load = oie_batch.load_metric_fields
+    edited = []
+
+    def load_and_edit(path, *args, **kwargs):
+        fields = real_load(path, *args, **kwargs)
+        if not edited and path == str(metrics):
+            edited.append(True)
+            # The operator edits the file WHILE the run parses it: the plan
+            # must digest the bytes it actually parsed, not what follows.
+            with open(path, 'w', encoding='utf-8') as handle:
+                handle.write('ResourceKind,statKeys\nVirtualMachine,cpu|ready\n')
+        return fields
+
+    monkeypatch.setattr(oie_batch, 'load_metric_fields', load_and_edit)
+    run_cmd = ['run', '--server', url, '--user', USER, '--password-env',
+               'OMH_TEST_PASSWORD', '--out', str(tmp_path / 'harvest'), '--metrics',
+               str(metrics), '--cluster', 'vc-harbor-01/Quay-A', '--days', '2',
+               '--name', 'harvest']
+    real_request = _interrupt_after(monkeypatch, 1)
+    with pytest.raises(KeyboardInterrupt):
+        cli.main(run_cmd)
+    monkeypatch.setattr(OpsClient, '_request', real_request)
+    monkeypatch.setattr(oie_batch, 'load_metric_fields', real_load)
+    assert edited  # the edit happened during the fresh run
+    capsys.readouterr()
+    # Resume with the EDITED file: the plan's digest is of the bytes it
+    # parsed, so the resume is refused - --metrics named, before sign-in.
+    mark = len(calls)
+    code = cli.main([*run_cmd, '--resume'])
+    captured = capsys.readouterr()
+    assert code == 2, captured.out + captured.err
+    assert '--metrics' in (captured.out + captured.err)
+    assert calls[mark:] == []

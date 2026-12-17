@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import io
 import json
 import os
 import tempfile
@@ -52,7 +53,8 @@ def check_wildcard_key(key: Any) -> None:
                      'group:*|leaf - a non-empty group, ":*|" and a non-empty leaf')
 
 
-def load_metric_fields(path: str, keys_header: str = 'statKeys') -> Dict[str, List[str]]:
+def load_metric_fields(path: str, keys_header: str = 'statKeys',
+                       data: Optional[bytes] = None) -> Dict[str, List[str]]:
     """``{kind: [keys]}`` from a CSV headed ``ResourceKind,<keys_header>``.
 
     The metrics file names its key column ``statKeys`` and the properties file
@@ -61,9 +63,16 @@ def load_metric_fields(path: str, keys_header: str = 'statKeys') -> Dict[str, Li
     ``|``, ``:`` and spaces. Blank lines and blank cells are skipped and a
     repeated key for a kind is kept once, in order. A missing header, or a file
     where no kind carries keys, is a one-line error.
+
+    ``data``, when given, is the file's bytes to parse instead of re-opening
+    ``path`` (fix 5, finding 9): the caller then digests exactly the bytes it
+    parsed, and a second read can never see different content.
     """
-    with open(path, newline='', encoding='utf-8-sig') as handle:
-        rows = list(csv.reader(handle))
+    if data is None:
+        with open(path, newline='', encoding='utf-8-sig') as handle:
+            rows = list(csv.reader(handle))
+    else:
+        rows = list(csv.reader(io.StringIO(data.decode('utf-8-sig'), newline='')))
     if not rows or [cell.strip() for cell in rows[0]] != ['ResourceKind', keys_header]:
         raise ValueError(f'The metrics file must start with the header ResourceKind,{keys_header}')
     fields: Dict[str, List[str]] = {}

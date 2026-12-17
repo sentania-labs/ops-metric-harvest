@@ -360,12 +360,23 @@ def _run(args):
     # reads the input files: _resume_problems checks the digests the plan
     # froze against the files' bytes.
     fields, property_fields = None, None
+    metrics_digest = properties_digest = None
     if not resume:
+        # Fix 5 (finding 9): each input file is read ONCE - the bytes parsed
+        # are the bytes the plan digests, so an edit between parse and digest
+        # can never bind the plan to one content and its digest to another.
         try:
-            fields = load_metric_fields(args.metrics)
-        except (OSError, ValueError) as exc:
+            with open(args.metrics, 'rb') as handle:
+                metrics_bytes = handle.read()
+        except OSError as exc:
             print(str(exc).splitlines()[0], file=sys.stderr)
             return 1
+        try:
+            fields = load_metric_fields(args.metrics, data=metrics_bytes)
+        except ValueError as exc:
+            print(str(exc).splitlines()[0], file=sys.stderr)
+            return 1
+        metrics_digest = hashlib.sha256(metrics_bytes).hexdigest()
         # Finding 4: every key is checked against the coverage contract before
         # sign-in, so a formula-leading key never reaches a written coverage.csv.
         from ops_metric_harvest.oie_csv import format_row
@@ -384,10 +395,18 @@ def _run(args):
         # same contract check, before any folder is created or sign-in happens.
         if args.properties:
             try:
-                property_fields = load_metric_fields(args.properties, keys_header='propertyKeys')
-            except (OSError, ValueError) as exc:
+                with open(args.properties, 'rb') as handle:
+                    properties_bytes = handle.read()
+            except OSError as exc:
                 print(str(exc).splitlines()[0], file=sys.stderr)
                 return 1
+            try:
+                property_fields = load_metric_fields(args.properties, keys_header='propertyKeys',
+                                                     data=properties_bytes)
+            except ValueError as exc:
+                print(str(exc).splitlines()[0], file=sys.stderr)
+                return 1
+            properties_digest = hashlib.sha256(properties_bytes).hexdigest()
             for kind in sorted(property_fields):
                 for key in property_fields[kind]:
                     try:
@@ -669,8 +688,9 @@ def _run(args):
             # Fix 2 (finding 6): the selection's digest, so a resume compares
             # it before sign-in - no redaction and no server in the loop.
             plan['selectors_sha256'] = _selectors_digest(selectors)
-            plan['metrics_sha256'] = _file_digest(args.metrics)
-            plan['properties_sha256'] = _file_digest(args.properties) if args.properties else None
+            # Fix 5 (finding 9): the digests of the bytes the run parsed.
+            plan['metrics_sha256'] = metrics_digest
+            plan['properties_sha256'] = properties_digest
             with open(os.path.join(run_dir, 'plan.json'), 'w', encoding='utf-8') as handle:
                 json.dump(_redact(plan, secrets), handle, sort_keys=True)
                 handle.write('\n')
