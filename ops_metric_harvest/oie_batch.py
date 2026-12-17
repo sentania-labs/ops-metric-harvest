@@ -672,9 +672,15 @@ def unit_sidecar(unit: Dict[str, Any], units_dir: str,
     if plan_id is not None and sidecar.get("plan_id") != plan_id:
         return None
     digest = hashlib.sha256()
-    with open(csv_path, "rb") as handle:
-        while chunk := handle.read(65536):
-            digest.update(chunk)
+    try:
+        with open(csv_path, "rb") as handle:
+            while chunk := handle.read(65536):
+                digest.update(chunk)
+    except OSError:
+        # Fix 8 (finding 7): a data file that cannot be OPENED or READ while
+        # checking the unit is not done - the resume refetches it - never a
+        # crash: the same verdict as a missing file or a mismatched digest.
+        return None
     if digest.hexdigest() != sidecar.get("sha256"):
         return None
     return sidecar

@@ -5151,3 +5151,62 @@ def test_a_resume_refuses_symlinked_paths_and_ids_the_planner_never_made(
     captured = capsys.readouterr()
     assert code == 0, captured.out + captured.err
     assert (out / 'harvest.zip').exists()
+
+
+def test_an_unreadable_unit_file_means_not_done_never_a_crash(clustered, tmp_path,
+                                                              capsys, monkeypatch):
+    """Fix 8 (finding 7): an error OPENING or READING a unit's files while
+    checking it means the unit is NOT done - the resume refetches it - and
+    never a traceback. The sidecar's own read and the CSV's digest read are
+    both covered."""
+    import builtins
+    import zipfile
+    from ops_metric_harvest import cli
+    from ops_metric_harvest.oie_batch import unit_is_done
+    url, fixture, calls, control = clustered
+    fixture.throttle_served = True
+    run_cmd = _cancelled_run(clustered, tmp_path, monkeypatch)
+    run_dir = tmp_path / 'harvest' / 'harvest.run'
+    units_dir = run_dir / 'units'
+    with open(run_dir / 'plan.json', encoding='utf-8') as handle:
+        plan = json.load(handle)
+    first = plan['units'][0]
+    assert unit_is_done(first, str(units_dir)) is True
+    real_open = builtins.open
+
+    def read_error(path, *args, **kwargs):
+        if str(path).endswith('.csv'):
+            raise OSError('input/output error')
+        return real_open(path, *args, **kwargs)
+
+    # The CSV cannot be read at all: not done, no crash.
+    monkeypatch.setattr(builtins, 'open', read_error)
+    assert unit_is_done(first, str(units_dir)) is False
+    # A sidecar that fails to open mid-read the same way.
+    def sidecar_read_error(path, *args, **kwargs):
+        if str(path).endswith('.json') and '.run/units/' in str(path):
+            raise OSError('input/output error')
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, 'open', sidecar_read_error)
+    assert unit_is_done(first, str(units_dir)) is False
+    # And the resume itself survives the unreadable file without a traceback:
+    # the single-shot guard fires on the done-check only, then the unit is
+    # cleaned and refetched like any not-done unit.
+    fired = []
+
+    def one_shot_error(path, *args, **kwargs):
+        p = str(path)
+        if '.run/units/' in p and p.endswith('.csv') and not fired:
+            fired.append(p)
+            raise OSError('input/output error')
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, 'open', one_shot_error)
+    code = cli.main([*run_cmd, '--resume'])
+    captured = capsys.readouterr()
+    assert fired, 'the done-check never read the unit CSV'
+    assert code == 0, captured.out + captured.err
+    assert 'Traceback' not in captured.out + captured.err
+    with zipfile.ZipFile(tmp_path / 'harvest' / 'harvest.zip') as archive:
+        assert json.loads(archive.read('manifest.json'))['status'] == 'COMPLETE'
