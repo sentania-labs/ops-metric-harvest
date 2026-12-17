@@ -89,8 +89,9 @@ scope into an output folder:
 ops-metric-harvest clusters --server ops.example.test --csv clusters.csv
 ops-metric-harvest scope --server ops.example.test --out ./scope-out \
     --cluster vc-1/cluster-1 --cluster vc-2/cluster-2
+ops-metric-harvest defaults --out ./key-lists
 ops-metric-harvest run --server ops.example.test --out ./harvest-out \
-    --metrics metrics.csv --cluster vc-1/cluster-1 --days 2
+    --cluster vc-1/cluster-1 --days 2
 ```
 
 `clusters` prints vCenter, cluster name, managed object ID and Operations resource ID;
@@ -119,23 +120,43 @@ or an interactive prompt; there is no `--password` argument. Both commands take
 `--ca-bundle FILE` to trust a private CA and `--insecure` to skip certificate checks
 (one warning on stderr).
 
-`run` does the same walk, then fetches metrics. It reads the metrics file first: a CSV
-headed `ResourceKind,statKeys` whose first cell on a line is a resource kind and every
-cell after it is one stat key, kept exactly as written - keys hold `|`, `:` and spaces,
-as in `virtualDisk:Aggregate of all instances|commandsAveraged_average`. Blank lines and
+`run` does the same walk, then fetches metrics. With neither `--metrics` nor
+`--properties` it fetches the key lists the package ships;
+`ops-metric-harvest defaults --out DIR` writes the shipped `metrics.csv` and
+`properties.csv` to DIR for editing and refuses to overwrite an existing file.
+`--metrics FILE` replaces the metrics list: a CSV headed `ResourceKind,statKeys`
+whose first cell on a line is a resource kind and every cell after it is one stat
+key, kept exactly as written - keys hold `|`, `:` and spaces, as in
+`virtualDisk:Aggregate of all instances|commandsAveraged_average`. Blank lines and
 cells are skipped. It walks the scope exactly as `scope` does, writes the same four
 scope files, then plans the fetch: objects sort by ID and cut into chunks under a
 200,000-sample budget, one chunk per UTC day per kind is one unit, `--days N` days back
 from today at midnight UTC. The plan lands once in `./harvest-out/harvest.run/plan.json`
-with the server and tool version, and every unit is fetched into `harvest.run/units/` as
-one `metrics-<day>-<kind>-<chunk>.csv` plus a JSON sidecar with its row count, sha256
-and per-object stats. A unit that fails is counted and the run goes on; an expired
-session stops it and the rest are not attempted. This build writes those unit files and
-no ZIP yet: packing the run into `harvest.zip` is later work. `--name STEM` renames the
-stem; a run refuses to start when the stem's ZIPs or run folder already exist.
+with the server, the tool version and which key list each phase used, and every unit
+is fetched into `harvest.run/units/` as one `metrics-<day>-<kind>-<chunk>.csv` plus a
+JSON sidecar with its row count, sha256 and per-object stats. A unit that fails is
+counted and the run goes on; an expired session stops it and the rest are not
+attempted. When the last unit finishes the run publishes `harvest.zip`: the unit
+files, the scope files, `coverage.csv`, a read-me and `manifest.json`, which names
+the key lists the run used - the shipped list with its tool version, or a user
+file by base name. A run that stopped on a failed unit or an incomplete scope
+publishes `harvest-PARTIAL.zip` instead, and its read-me and manifest say why.
+`--resume` finishes a stopped run in the same folder: it re-checks the frozen
+plan - server, `--days`, the `--cluster` selection and both key lists - fetches
+only the units without a sidecar, then packages the run exactly as an
+uninterrupted one would. The shipped lists are re-digested against the tool the
+resume runs, so a newer tool whose shipped list changed refuses the resume,
+naming the list; a user file must match byte for byte. Mid-run, an expired
+session signs the run in again with the same credentials it already holds - no
+prompt, no file - and every sign-in is counted in the manifest and the
+provenance. `--name STEM` renames the stem; a run refuses to start when the
+stem's ZIPs or run folder already exist.
 
-`run --properties FILE` adds latest-property fetches. The properties file has the same
-shape as the metrics file, headed `ResourceKind,propertyKeys`, the first cell a resource
+`run --properties FILE` adds latest-property fetches; with neither `--properties`
+nor `--no-properties` the run fetches the shipped properties list, and
+`--no-properties` skips property fetching entirely. `--properties FILE` together
+with `--no-properties` is a usage error. The properties file has the same shape
+as the metrics file, headed `ResourceKind,propertyKeys`, the first cell a resource
 kind and every cell after it one property key, kept exactly as written. Its keys are
 validated with the same contract check before sign-in. The plan gains one
 `props-<kind>-<chunk>` unit per chunk of at most 100 objects of that kind, after every

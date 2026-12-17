@@ -1371,6 +1371,7 @@ def test_readme_documents_only_the_headless_commands_and_runs_when_pasted(estate
                 'examples/sample-recipe.json': str(root / 'examples' / 'sample-recipe.json'),
                 'clusters.csv': str(tmp_path / 'clusters.csv'),
                 'metrics.csv': str(metrics),
+                './key-lists': str(tmp_path / 'key-lists'),
                 './scope-out': str(tmp_path / 'scope-out'),
                 './harvest-out': str(tmp_path / 'harvest-out'),
                 'vc-1/cluster-1': 'vc-harbor-01/Quay-A',
@@ -1399,3 +1400,15 @@ def test_readme_documents_only_the_headless_commands_and_runs_when_pasted(estate
     units = list((tmp_path / 'harvest-out' / 'harvest.run' / 'units').iterdir())
     assert units and all(name.endswith(('.csv', '.json')) for name in
                          (path.name for path in units))
+
+
+def test_readme_run_section_describes_the_defaults_and_the_resume():
+    """Rule 7: the README's run section matches the tool - the shipped
+    defaults, the three list flags, the defaults command, the ZIPs, --resume
+    and the sign-in-again - and no stale sentence saying no ZIP is written."""
+    from pathlib import Path
+    text = (Path(__file__).resolve().parents[1] / 'README.md').read_text(encoding='utf-8')
+    assert 'no ZIP yet' not in text, 'the README still says no ZIP is written'
+    for phrase in ('ops-metric-harvest defaults', '--no-properties', '--resume',
+                   '-PARTIAL.zip', 'ships', 'signs the run in again'):
+        assert phrase in text, f'the run section does not mention {phrase!r}'
